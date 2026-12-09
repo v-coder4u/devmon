@@ -14,6 +14,8 @@ const OTHER_GROUP = `${OS_NAME} + other apps`;
 
 const ME = os.userInfo().username;
 const HOME = os.homedir();
+// where Claude Code keeps session transcripts (tests point this at a temp folder)
+const CLAUDE_PROJECTS = process.env.CLAUDE_PROJECTS || path.join(HOME, '.claude/projects');
 // Where settings, logs and history live: DEVMON_HOME, else next to server.js if a config.json is already there (older installs), else ~/.devmon
 const STATE_DIR = process.env.DEVMON_HOME || (fs.existsSync(path.join(__dirname, 'config.json')) ? __dirname : path.join(HOME, '.devmon'));
 fs.mkdirSync(STATE_DIR, { recursive: true });
@@ -652,19 +654,21 @@ function promptText(o) {
   if (!t || /^\s*</.test(t) || /^\[Request interrupted|^This session is being continued/.test(t)) return null;
   return t.replace(/\s+/g, ' ').trim().slice(0, 160);
 }
+// A typed prompt is a short "user" line; tool output also comes back as "user" lines, often megabytes long.
+const mayBePrompt = (l) => l.length < 64 * 1024 && l.includes('"type":"user"') && !l.includes('"tool_result"');
 // Walk the file backwards in 1 MB chunks (tool output makes tails huge) until a typed prompt shows up.
-function lastPrompt(file, size) {
+function lastPrompt(file, size, from = 0) {
   const fd = fs.openSync(file, 'r'); let pos = size, carry = Buffer.alloc(0), found = null;
   try {
-    while (pos > 0 && !found && size - pos < 24 * MB) {
-      const len = Math.min(MB, pos); pos -= len;
+    while (pos > from && !found && size - pos < 8 * MB) {
+      const len = Math.min(MB, pos - from); pos -= len;
       const chunk = Buffer.alloc(len); fs.readSync(fd, chunk, 0, len, pos);
       let buf = Buffer.concat([chunk, carry]);
-      const nl = pos > 0 ? buf.indexOf(10) : -1;
+      const nl = pos > from ? buf.indexOf(10) : -1;
       carry = nl >= 0 ? buf.subarray(0, nl) : Buffer.alloc(0);
       const lines = buf.subarray(nl + 1).toString('utf8').split('\n');
       for (let i = lines.length - 1; i >= 0 && !found; i--) {
-        if (!lines[i].includes('"type":"user"')) continue;
+        if (!mayBePrompt(lines[i])) continue;
         try { found = promptText(JSON.parse(lines[i])); } catch {}
       }
     }
@@ -672,9 +676,23 @@ function lastPrompt(file, size) {
   return found;
 }
 let sessCache = { t: 0, list: [] };
-function sessions() {
-  if (Date.now() - sessCache.t < 15000) return sessCache.list;
-  const base = path.join(HOME, '.claude/projects'); const files = [];
+// What we learned from each session file, keyed by path. A file that hasn't changed is not read again, and a file
+// that grew is only searched in its new part (falling back to the last prompt we already had).
+const SESS_FILES = new Map();
+function sessionInfo(f) {
+  const old = SESS_FILES.get(f.full);
+  if (old && old.size === f.size && old.mtime === f.mtime) return old;
+  let cwd = old?.cwd || '', first = old?.first || null;
+  if (!old) for (const l of readChunk(f.full, 0, 256 * 1024).split('\n')) { if (l.length > 64 * 1024) continue; try { const o = JSON.parse(l); if (!cwd && o.cwd) cwd = o.cwd; first ||= promptText(o); if (cwd && first) break; } catch {} }
+  const grew = old && f.size > old.size;
+  const last = lastPrompt(f.full, f.size, grew ? old.size : 0) || (grew ? old.last : null);
+  const info = { size: f.size, mtime: f.mtime, cwd, first, last };
+  SESS_FILES.set(f.full, info);
+  return info;
+}
+function sessions(fresh = false) {
+  if (!fresh && Date.now() - sessCache.t < 15000) return sessCache.list;
+  const base = CLAUDE_PROJECTS; const files = [];
   for (const d of fs.existsSync(base) ? fs.readdirSync(base) : []) {
     const dir = path.join(base, d);
     let ents; try { ents = fs.readdirSync(dir); } catch { continue; }
@@ -682,10 +700,10 @@ function sessions() {
   }
   files.sort((a, b) => b.mtime - a.mtime);
   const out = [];
+  const keep = new Set(files.slice(0, 40).map((f) => f.full));
+  for (const k of SESS_FILES.keys()) if (!keep.has(k)) SESS_FILES.delete(k);
   for (const f of files.slice(0, 40)) {
-    let cwd = '', first = null, last = null;
-    for (const l of readChunk(f.full, 0, 256 * 1024).split('\n')) { try { const o = JSON.parse(l); if (!cwd && o.cwd) cwd = o.cwd; first ||= promptText(o); if (cwd && first) break; } catch {} }
-    last = lastPrompt(f.full, f.size);
+    const { cwd, first, last } = sessionInfo(f);
     if (!first && !last) continue;
     out.push({ id: f.id, mtime: f.mtime, size: f.size, cwd, first, last,
       cmd: `cd ${JSON.stringify(cwd || HOME)} && claude --resume ${f.id}` });
@@ -781,7 +799,7 @@ function addEvent(e) {
 }
 function sessionFor(cwd, before) {
   if (!cwd) return null;
-  const dir = path.join(HOME, '.claude/projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+  const dir = path.join(CLAUDE_PROJECTS, cwd.replace(/[^a-zA-Z0-9]/g, '-'));
   let best = null;
   try {
     for (const f of fs.readdirSync(dir)) {
@@ -1286,6 +1304,6 @@ if (require.main === module) start();
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, promptContext, statusLineText, level, newer,
-  settingsView, saveSettings, CONFIG_FILE, STATE_DIR,
+  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };
