@@ -36,7 +36,7 @@ npx devmon-mac install
 Or from a clone:
 
 ```sh
-git clone <this repo> devmon && cd devmon
+git clone https://github.com/v-coder4u/devmon.git && cd devmon
 node server.js          # foreground, http://localhost:7777
 ./install.sh            # start at login + menu-bar icon
 ```
