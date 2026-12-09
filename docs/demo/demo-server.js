@@ -48,22 +48,22 @@ function stats() {
   const detected = [
     { id: 'auto-57001', name: 'docs-site (Node)', label: 'docs-site', port: 4321, ports: [4321], cwd: `${H}/code/docs-site`, project: `${H}/code/docs-site`, cmd: 'npm run dev', kind: 'node', detected: true, exists: true, running: true, starting: false, managed: false, capMb: null, rss: 290 * MB, cpu: 1.4, pids: [57001], growth: null },
   ];
-  const groups = [['Java / Spring', 1480, 12.5, 1], ['Claude Code', 2360, 4.4, 2], ['Next.js', 1600, 19.6, 3], ['Chrome', 2150, 9.8, 24], ['Editors / IDE', 1240, 2.1, 9], ['macOS + other apps', 2900, 11, 410], ['Node (other)', 690, 1.5, 6], ['Playwright browsers', 410, 0, 1], ['MCP servers', 330, 0.2, 3], ['Postgres', 260, 0.3, 8]]
+  const groups = [['Java / Spring', 1480, 12.5, 1], ['Claude Code', 2360, 4.4, 2], ['Next.js', 1600, 19.6, 3], ['Chrome', 2150, 9.8, 24], ['Editors / IDE', 1240, 2.1, 9], ['macOS + other apps', 2900, 11, 410], ['Node (other)', 690, 1.5, 6], ['Playwright browsers', 410, 0, 1], ['MCP servers', 330, 0.2, 3], ['Postgres', 260, 0.3, 8], ['Build daemons', 720, 0.1, 1], ['Arc', 640, 2.2, 11]]
     .map(([name, rss, cpu, count]) => ({ name, rss: rss * MB, cpu, count })).sort((a, b) => b.rss - a.rss);
   const used = total * 0.86;
   return {
-    t: now, host: 'demo-mac', demo: true,
+    t: now, host: 'demo-mac', platform: 'darwin', osName: 'macOS', demo: true, version: require('../../package.json').version, port: 7777,
     mem: { total, used, app: 8.9 * GB, wired: 2.4 * GB, compressed: 2.5 * GB, cached: 1.6 * GB, compressedStored: 6.8 * GB, swapTotal: 3 * GB, swapUsed: 1.9 * GB, freePct: 21 },
     cpu: { cores: [62, 48, 71, 35, 29, 22, 18, 12, 40, 33], avg: 37, load: [4.12, 3.6, 3.01] },
     disk: { total: 494 * GB, used: 391 * GB, avail: 103 * GB },
-    forecast: { availSlopeMbMin: -164, minutesLeft: 14 },
+    forecast: { availSlopeMbMin: -164, trendMinutes: 14, minutesLeft: 14 },
     top, claude,
     leaks: [top[2], claude[0]],
     orphans: [top[6]],
     groups, services, detected,
     autoCleanup: false, notifyOn: true, autoRestart: true, guardClaude: true,
     profiles: [{ id: 'full', name: 'API + web', services: ['api', 'web'] }, { id: 'admin', name: 'API + admin', services: ['api', 'admin'] }, { id: 'none', name: 'Stop all', services: [] }],
-    profileJob: null,
+    profileJob: null, thresholds: { warnFreePct: 25, criticalFreePct: 12, warnMinutes: 20, criticalMinutes: 5, alertMinutes: 10 },
     hist,
     events: [
       { t: now - 47 * MIN, kind: 'claude', pid: 38102, title: 'Claude session ended (~/code/shop/web)', cwd: `${H}/code/shop/web`, rss: 2.1 * GB, growth: 41, likely: true,
@@ -72,9 +72,12 @@ function stats() {
         top: [{ name: 'claude', group: 'Claude Code', rss: 2.1 * GB }, { name: 'java', group: 'Java / Spring', rss: 1.6 * GB }, { name: 'next-server (v15.1.0)', group: 'Next.js', rss: 1.4 * GB }] },
       { t: now - 3 * 60 * MIN, kind: 'restart', title: 'Restarted shop-web (Next.js)', likely: false, reason: 'it was at 2.9 GB (limit 2048 MB) and growing 38 MB/min' },
     ],
+    notices: [], notifyVia: 'menu-bar app',
     claudeHooks: { statusLine: true, guard: true, prompt: true },
+    agentHooks: { claude: { name: 'Claude Code', present: true, guard: true, prompt: true, statusLine: true }, codex: { name: 'Codex', present: true, guard: true, prompt: true }, gemini: { name: 'Gemini CLI', present: true, guard: false, prompt: false } },
+    agents: [p(60211, 'codex', 'Other AI agents', 310, 1.2, { cwd: `${H}/code/shop/web`, idleMin: 3, etime: '00:41:12', command: 'codex', agent: 'Codex' })],
     hookCalls: { pretool: 214, prompt: 37, lastPretool: now - 40000, lastPrompt: now - 95000 },
-    blocked: [{ t: now - 6 * MIN, cmd: 'npm run build', what: 'a Next.js production build', freePct: 9 }, { t: now - 52 * MIN, cmd: './mvnw verify', what: 'a Maven build/test run', freePct: 7 }],
+    blocked: [{ t: now - 6 * MIN, cmd: 'npm run build', what: 'a production build', freePct: 9, agent: 'Claude' }, { t: now - 19 * MIN, cmd: 'pnpm test', what: 'a JS test run', freePct: 10, agent: 'Codex' }, { t: now - 52 * MIN, cmd: './mvnw verify', what: 'a Maven build/test run', freePct: 7 }],
   };
 }
 
@@ -90,11 +93,15 @@ function range(r) {
 
 const fixed = {
   '/api/caches': () => [
-    { path: `${H}/code/shop/web/.next/cache`, kind: 'Next.js build cache', project: 'web', size: 1.4 * GB },
+    { path: `${H}/code/shop/web/.next/cache`, kind: 'Next.js build cache', project: 'shop/web', size: 1.4 * GB },
     { path: `${H}/.npm/_cacache`, kind: 'npm download cache', project: '~', size: 980 * MB },
-    { path: `${H}/code/shop/admin/.next/dev`, kind: 'Next.js dev-server cache', project: 'admin', size: 610 * MB },
+    { path: `${H}/code/shop/admin/.next/dev`, kind: 'Next.js dev-server cache', project: 'shop/admin', size: 610 * MB },
+    { path: `${H}/.gradle/caches`, kind: 'Gradle caches', project: '~', size: 2.3 * GB },
+    { path: `${H}/code/shop/web/node_modules/.vite`, kind: 'Vite dependency cache', project: 'shop/web', size: 96 * MB },
     { path: `${H}/Library/Caches/ms-playwright-mcp`, kind: 'Playwright MCP profiles', project: '~', size: 240 * MB },
-  ],
+    { path: `${H}/Library/Caches/Google/Chrome`, kind: 'Chrome cache', project: '~', size: 1.02 * GB },
+    { path: `${H}/code/shop/android/.gradle`, kind: 'Gradle project cache', project: 'shop/android', size: 32 * MB },
+  ].map((c) => ({ ...require('../../lib/cache-info.js').cacheInfo(c.kind), ...c })),
   '/api/sessions': () => {
     const now = Date.now();
     return [
@@ -109,13 +116,18 @@ const fixed = {
     redis: { used: '3.21M', peak: '5.02M', maxmemory: '256.00M', policy: 'allkeys-lru' },
     docker: [{ name: 'shop-redis', mem: '12.4MiB / 7.6GiB', cpu: '0.21%' }, { name: 'shop-mailpit', mem: '18.9MiB / 7.6GiB', cpu: '0.05%' }],
   }),
-  '/api/chrome/tabs': () => ({ running: true, tabs: [
+  '/api/browser/tabs': () => ({ running: true, browser: 'Google Chrome', name: 'Chrome', rss: 2150 * MB,
+    browsers: [{ app: 'Google Chrome', name: 'Chrome', rss: 2150 * MB }, { app: 'Arc', name: 'Arc', rss: 640 * MB }], tabs: [
     { id: 1, title: 'Shop: Products', url: 'http://localhost:3000/products', w: 0, local: true, dup: false },
     { id: 2, title: 'Shop: Products', url: 'http://localhost:3000/products', w: 0, local: true, dup: true },
     { id: 3, title: 'Swagger UI', url: 'http://localhost:8080/swagger-ui/index.html', w: 0, local: true, dup: false },
     { id: 4, title: 'Next.js Docs: Caching', url: 'https://nextjs.org/docs/app/building-your-application/caching', w: 1, local: false, dup: false },
   ] }),
   '/api/events': () => stats().events,
+  '/api/config': () => ({ port: 7777, savedPort: 7777, file: '~/.devmon/config.json', version: '0.2.0', notify: true, autoCleanup: false, autoRestart: true, guardClaude: true, checkUpdates: true,
+    thresholds: { warnFreePct: 25, criticalFreePct: 12, warnMinutes: 20, criticalMinutes: 5, alertMinutes: 10 }, appGroups: [{ pattern: 'acme-agent', name: 'Acme tools' }], extraCaches: [{ path: '~/.cache/acme', label: 'Acme build cache' }], guardCommands: [{ pattern: '\\bmake release\\b', label: 'a release build', gb: 2 }], root: '',
+    services: stats().services.map(({ id, name, port, capMb, cwd }) => ({ id, name, port, capMb, cwd, kind: id === 'api' ? 'java' : 'node', cmd: id === 'api' ? './mvnw spring-boot:run "-Dspring-boot.run.jvmArguments=-Xmx{cap}m"' : 'npm run dev', env: id === 'api' ? { SPRING_PROFILES_ACTIVE: 'local' } : {} })),
+    profiles: stats().profiles, postgres: { user: '', db: 'shop', port: '', psql: '', hasPassword: false } }),
   '/api/log': () => '> shop-web@0.1.0 dev\n> next dev -p 3000\n\n  ▲ Next.js 15.1.0\n  - Local: http://localhost:3000\n\n ✓ Ready in 2.1s\n ○ Compiling /products ...\n ✓ Compiled /products in 3.4s\n',
 };
 

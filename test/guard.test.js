@@ -1,0 +1,109 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { loadServer, fakeSnapshot } = require('./helpers');
+
+const m = loadServer('guard');
+const decide = (command, snap) => { m.setSnapshot(snap); return m.preToolDecision({ tool_input: { command } }, 0); };
+const denied = (d) => d?.hookSpecificOutput?.permissionDecision === 'deny';
+
+test('lets everything through while memory is fine', () => {
+  for (const cmd of ['npm run build', './mvnw verify', 'ls -la']) assert.equal(decide(cmd, fakeSnapshot({ freePct: 60 })), null, cmd);
+});
+
+test('holds back heavy commands when memory is low', () => {
+  const low = fakeSnapshot({ freePct: 8 });
+  const heavy = ['npm run build', 'pnpm build', 'npx next build', './mvnw -q verify', './gradlew assemble', 'npx vite build', 'go test ./...',
+    'cargo build --release', 'xcodebuild -scheme App', 'npm test', 'npx playwright test', 'docker compose up', 'pytest -x', 'flutter build ios'];
+  for (const cmd of heavy) {
+    const d = decide(cmd, low);
+    assert.ok(denied(d), `expected "${cmd}" to be held back`);
+    assert.match(d.hookSpecificOutput.permissionDecisionReason, /DEVMON_FORCE=1/);
+  }
+  for (const cmd of ['ls -la', 'git status', 'cat package.json', 'npm install lodash']) assert.equal(decide(cmd, low), null, cmd);
+});
+
+test('holds back heavy commands when memory is about to run out, even with free % left', () => {
+  assert.ok(denied(decide('npm run build', fakeSnapshot({ freePct: 35, minutesLeft: 6 }))));
+  assert.equal(decide('npm run build', fakeSnapshot({ freePct: 35, minutesLeft: 30 })), null);
+});
+
+test('DEVMON_FORCE=1 overrides the guard', () => {
+  assert.equal(decide('DEVMON_FORCE=1 npm run build', fakeSnapshot({ freePct: 5 })), null);
+});
+
+test('can be turned off', () => {
+  m.saveSettings({ guardClaude: false });
+  assert.equal(decide('npm run build', fakeSnapshot({ freePct: 5 })), null);
+  m.saveSettings({ guardClaude: true });
+});
+
+test('uses custom thresholds and custom commands from settings', () => {
+  const r = m.saveSettings({
+    thresholds: { warnFreePct: 50, criticalFreePct: 40, warnMinutes: 20, criticalMinutes: 5, alertMinutes: 10 },
+    guardCommands: [{ pattern: '\\bmake release\\b', label: 'a release build', gb: 2 }],
+  });
+  assert.equal(r.ok, true, r.msg);
+  const snap = fakeSnapshot({ freePct: 30 }); // fine by default (12%), critical with the custom 40%
+  assert.ok(denied(decide('make release', snap)));
+  assert.match(decide('make release', snap).systemMessage, /a release build/);
+  assert.equal(m.level(snap), 'bad');
+  assert.equal(m.level(fakeSnapshot({ freePct: 45 })), 'warn');
+  m.saveSettings({ thresholds: { warnFreePct: 25, criticalFreePct: 12, warnMinutes: 20, criticalMinutes: 5, alertMinutes: 10 }, guardCommands: [] });
+});
+
+test('adds a low-memory note to prompts only when memory is tight', () => {
+  m.setSnapshot(fakeSnapshot({ freePct: 60 }));
+  assert.equal(m.promptContext(0), null);
+  m.setSnapshot(fakeSnapshot({ freePct: 8 }));
+  const ctx = m.promptContext(0).hookSpecificOutput.additionalContext;
+  assert.match(ctx, /critically low/);
+  assert.match(ctx, /16 GB/); // the Mac's real size, not a fixed number
+});
+
+test('status line reports memory', () => {
+  m.setSnapshot(fakeSnapshot({ freePct: 30 }));
+  assert.match(m.statusLineText(0), /RAM \d+%.*30% free/);
+});
+
+test('answers Codex in Claude format and Gemini CLI in its own', () => {
+  const { forAgent, commandOf } = loadServer('agents');
+  const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'low memory' }, systemMessage: 'held back' };
+  assert.equal(forAgent('codex', 'guard', deny), JSON.stringify(deny));
+  assert.equal(forAgent('codex', 'guard', null), '');
+  assert.deepEqual(JSON.parse(forAgent('gemini', 'guard', deny)), { decision: 'deny', reason: 'low memory', systemMessage: 'held back' });
+  assert.equal(forAgent('gemini', 'guard', null), '{}');
+  const ctx = { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'memory is low' } };
+  assert.deepEqual(JSON.parse(forAgent('gemini', 'prompt', ctx)), { hookSpecificOutput: { hookEventName: 'BeforeAgent', additionalContext: 'memory is low' } });
+  assert.equal(commandOf({ tool_input: { command: 'npm run build' } }), 'npm run build');
+  assert.equal(commandOf({ tool_input: { cmd: 'mvn package' } }), 'mvn package');
+  assert.equal(commandOf({}), '');
+});
+
+test('a falling trend alone does not raise the alarm while plenty of memory is free', () => {
+  const { setSnapshot, level, preToolDecision, statusLineText } = loadServer('trend');
+  const build = { tool_input: { command: 'npm run build' } };
+  setSnapshot(fakeSnapshot({ freePct: 51, minutesLeft: 9 })); // a burst: steep trend, half the memory free
+  assert.equal(level(fakeSnapshot({ freePct: 51, minutesLeft: 9 })), 'ok');
+  assert.equal(preToolDecision(build, 1), null);
+  assert.doesNotMatch(statusLineText(1), /runs out/);
+  setSnapshot(fakeSnapshot({ freePct: 30, minutesLeft: 4 })); // getting low and falling fast
+  assert.equal(level(fakeSnapshot({ freePct: 30, minutesLeft: 4 })), 'bad');
+  assert.notEqual(preToolDecision(build, 1), null);
+});
+
+test('names heavy commands by what they are, across stacks', () => {
+  const { HEAVY } = loadServer('heavy');
+  const what = (cmd) => (HEAVY.find(([re]) => re.test(cmd)) || [])[1];
+  assert.equal(what('pnpm run build'), 'a production build'); // not every build is Next.js
+  assert.equal(what('npx next build'), 'a Next.js production build');
+  assert.equal(what('yarn dev'), 'a dev server');
+  assert.equal(what('dotnet test'), 'a .NET build/run');
+  assert.equal(what('sbt clean test'), 'a Scala build');
+  assert.equal(what('swift build -c release'), 'a Swift build');
+  assert.equal(what('bazel build //...'), 'a Bazel/Buck build');
+  assert.equal(what('cargo clippy --all'), 'a Rust check');
+  assert.equal(what('mix test'), 'an Elixir build/test run');
+  assert.equal(what('vendor/bin/phpunit'), 'a PHP test run');
+  assert.equal(what('npx tsc --noEmit'), 'a TypeScript type check');
+  for (const light of ['ls -la', 'git status', 'cat tsconfig.json', 'npx tsc --version', 'npm view next version']) assert.equal(what(light), undefined, light);
+});

@@ -1,13 +1,17 @@
 #!/usr/bin/env node
-// DevMon — local memory/CPU monitor + dev-server manager for macOS. Zero dependencies.
-// Run:  node server.js   → http://localhost:7777
+// DevMon — local memory/CPU monitor + dev-server manager for macOS and Linux. Zero dependencies.
+// Run:  node server.js   → http://localhost:7777 (or the "port" in config.json)
 const http = require('http');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
+const IS_LINUX = process.platform === 'linux';
+const LINUX = require('./lib/linux.js');
+const { cacheInfo } = require('./lib/cache-info.js'); // Linux counterparts of the macOS readings below
+const OS_NAME = IS_LINUX ? 'Linux' : 'macOS';
+const OTHER_GROUP = `${OS_NAME} + other apps`;
 
-const PORT = +process.env.PORT || 7777;
 const ME = os.userInfo().username;
 const HOME = os.homedir();
 // Where settings, logs and history live: DEVMON_HOME, else next to server.js if a config.json is already there (older installs), else ~/.devmon
@@ -26,21 +30,31 @@ const DEFAULT_CONFIG = {
   autoRestart: false,          // restart a dev server that is well over its limit AND still growing
   guardClaude: true,           // Claude Code hook: refuse heavy commands (builds/tests) when memory is low
   notify: true,
+  port: 7777,                  // dashboard + API port (the Claude hooks and menu-bar icon follow it)
+  checkUpdates: true,          // once a day, ask GitHub whether a newer DevMon release exists (the only request DevMon makes to the internet)
   // Servers DevMon can start for you. Running dev servers are also found automatically; "Save" one in the page to add it here.
   // { id, name, cwd (absolute, ~/..., or relative to "root"), port, capMb, kind: 'node'|'java'|'other', cmd ({cap} = capMb), env }
   services: [],
   profiles: [{ id: 'none', name: 'Stop all', services: [] }],
+  // When DevMon calls memory "tight" (warn) or "critical", and when it notifies and holds back heavy commands (alertMinutes).
+  thresholds: { warnFreePct: 25, criticalFreePct: 12, warnMinutes: 20, criticalMinutes: 5, alertMinutes: 10 },
+  // Extra commands the Claude Code guard treats as heavy: { pattern: regex source, label, gb: memory it usually needs }
+  guardCommands: [],
+  appGroups: [], // [{ pattern, name }]: your own "By app" groups, checked before the built-in ones
+  extraCaches: [], // [{ path, label }]: ~/… or /… = a shared cache; anything else = a folder inside each project
   // Postgres panel: psql is found automatically; set user/db/password only if the defaults don't connect. false = hide.
   postgres: {},
 };
 function loadConfig() {
   try {
     const c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-    return { ...DEFAULT_CONFIG, ...c, postgres: c.postgres === false ? false : { ...(c.postgres || {}) } };
+    return { ...DEFAULT_CONFIG, ...c, thresholds: { ...DEFAULT_CONFIG.thresholds, ...(c.thresholds || {}) }, postgres: c.postgres === false ? false : { ...(c.postgres || {}) } };
   } catch { fs.writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULT_CONFIG, null, 2)); return structuredClone(DEFAULT_CONFIG); }
 }
 let config = loadConfig();
 const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+const PORT = +process.env.PORT || +config.port || 7777;
+const VERSION = (() => { try { return require('./package.json').version; } catch { return '0.0.0'; } })();
 
 function run(cmd, args, timeout = 8000, env) {
   return new Promise((res) =>
@@ -51,6 +65,7 @@ const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { 
 
 // ---------- memory / cpu / disk ----------
 async function memory() {
+  if (IS_LINUX) return LINUX.memory();
   const [vm, sw, mp] = await Promise.all([run('vm_stat', []), run('sysctl', ['vm.swapusage']), run('memory_pressure', ['-Q'])]);
   const ps = +(vm.out.match(/page size of (\d+)/) || [0, 16384])[1];
   const p = {};
@@ -80,52 +95,92 @@ function cpu() {
   return { cores, avg: Math.round(cores.reduce((a, b) => a + b, 0) / cores.length), load: os.loadavg() };
 }
 async function disk() {
-  const r = await run('df', ['-k', '/System/Volumes/Data']);
+  const r = await run('df', IS_LINUX ? ['-kP', '/'] : ['-k', '/System/Volumes/Data']);
   const f = (r.out.trim().split('\n')[1] || '').split(/\s+/);
   return { total: +f[1] * 1024, used: +f[2] * 1024, avail: +f[3] * 1024 };
 }
 
 // ---------- processes ----------
+const BROWSERS = [['Google Chrome', 'Chrome'], ['Brave Browser', 'Brave'], ['Microsoft Edge', 'Edge'], ['Arc', 'Arc'], ['Chromium', 'Chromium'], ['Safari', 'Safari'], ['Firefox', 'Firefox']];
+// Leftovers DevMon may stop as a group. "Build daemons" are idle Gradle/Kotlin daemons that keep 0.5–1 GB each.
+const STOPPABLE_GROUPS = ['Playwright browsers', 'Test workers', 'Build daemons'];
+const ORPHAN_GROUPS = ['Playwright browsers', 'Test workers'];
+// the user's own groups (config.appGroups), compiled once per config
+let groupRules = { from: null, list: [] };
+function customGroup(cmd) {
+  const src = config.appGroups || [];
+  if (groupRules.from !== src) groupRules = { from: src, list: src.map((g) => { try { return [new RegExp(g.pattern, 'i'), g.name]; } catch { return null; } }).filter(Boolean) };
+  for (const [re, name] of groupRules.list) if (re.test(cmd)) return name;
+  return null;
+}
 function classify(cmd) {
+  const mine = customGroup(cmd);
+  if (mine) return mine;
   const c = cmd.toLowerCase();
-  {
-    const exe0 = path.basename(cmd.split(/\s+/)[0] || '');
-    if (/^-?(zsh|bash|sh|fish|login|tmux)$/.test(exe0)) return 'Shells';
-  }
-  if (/ms-playwright|playwright.*chrom|chrom.*--remote-debugging-pipe/.test(c)) return 'Playwright browsers';
   const exe = path.basename(cmd.split(/\s+/)[0] || '');
   if (/^-?(zsh|bash|sh|fish|login|tmux)$/.test(exe)) return 'Shells';
+  if (/ms-playwright|playwright.*chrom|chrom.*--remote-debugging-pipe|puppeteer/.test(c)) return 'Playwright browsers';
   if (exe === 'claude' || /^\S*node\S*\s+\S*@anthropic-ai\/claude-code/.test(cmd)) return 'Claude Code';
-  if (/mcp/.test(c) && /node|npm|npx|python|uv/.test(c)) return 'MCP servers';
-  if (/surefire|jest-worker|vitest|\/jest\b|playwright test|tinypool/.test(c)) return 'Test workers';
+  if (/^(codex|gemini|aider|opencode|cursor-agent|goose|amp)$/.test(exe) || /@openai\/codex|@google\/gemini-cli|\/bin\/aider\b|opencode-ai/.test(c)) return 'Other AI agents';
+  if (/mcp/.test(c) && /node|npm|npx|python|uv|bun|deno/.test(c)) return 'MCP servers';
+  if (/surefire|failsafe|jest-worker|vitest|\/jest\b|playwright test|tinypool|pytest|rspec|go-build.*\.test\b/.test(c)) return 'Test workers';
+  if (/gradledaemon|gradle-launcher|kotlincompiledaemon|kotlin-daemon/.test(c)) return 'Build daemons';
   if (/\bjava\b|\/java |jdk|openjdk/.test(c)) return 'Java / Spring';
   if (/next-server|next dev|next\/dist|turbopack/.test(c)) return 'Next.js';
-  if (/google chrome|chromium/.test(c)) return 'Chrome';
-  if (/(^|\/)node(\s|$)|npm|npx|tsserver|esbuild/.test(c)) return 'Node (other)';
+  if (/\bvite\b|webpack|rollup|parcel|esbuild|rspack|turbo\b|nuxt|astro|remix|svelte-kit|@angular\/cli|ng serve/.test(c)) return 'Vite / bundlers';
+  for (const [app, name] of BROWSERS) if (c.includes(`/${app.toLowerCase()}.app/`) || c.includes(`${app.toLowerCase()} helper`)) return name;
+  if (IS_LINUX) { // Linux browsers have no .app bundle: go by executable name
+    const linuxBrowser = { chrome: 'Chrome', 'google-chrome': 'Chrome', chromium: 'Chromium', 'chromium-browser': 'Chromium', brave: 'Brave', 'brave-browser': 'Brave', msedge: 'Edge', firefox: 'Firefox', 'firefox-bin': 'Firefox' }[exe];
+    if (linuxBrowser) return linuxBrowser;
+    if (/^(code|cursor|windsurf|zed|zeditor|sublime_text|idea|webstorm|pycharm|goland|rider|studio)$/.test(exe) || /\/usr\/share\/code\/|jetbrains/.test(c)) return 'Editors / IDE';
+  }
+  if (/(^|\/)(bun|deno)(\s|$)/.test(c)) return 'Bun / Deno';
+  if (/(^|\/)node(\s|$)|npm|npx|pnpm|yarn|tsserver/.test(c)) return 'Node (other)';
+  if (/(^|\/)python[\d.]*(\s|$)|uvicorn|gunicorn|celery|jupyter/.test(c)) return 'Python';
+  if (/(^|\/)ruby(\s|$)|rails|puma|sidekiq|bundle exec/.test(c)) return 'Ruby';
+  if (/(^|\/)(php|php-fpm)(\s|$)|artisan/.test(c)) return 'PHP';
+  if (/beam\.smp|elixir|\bmix\b/.test(c)) return 'Elixir';
+  if (/(^|\/)dotnet(\s|$)|omnisharp|microsoft\.codeanalysis|\/dotnet\/sdk\//.test(c)) return '.NET';
+  if (/(^|\/)(sbt|bloop|metals)(\s|$)|sbt-launch/.test(c)) return 'Java / Spring';
+  if (/sourcekit-lsp|swift-frontend|(^|\/)swift-build(\s|$)/.test(c)) return 'Swift';
+  if (/dart(aotruntime)?\b.*(flutter|analysis_server|frontend_server)|flutter_tools/.test(c)) return 'Flutter / Dart';
+  if (/\bgo-build|gopls|\/go\/bin\/|\bair\b/.test(c)) return 'Go';
+  if (/rust-analyzer|cargo|rustc/.test(c)) return 'Rust';
   if (/postgres/.test(c)) return 'Postgres';
-  if (/redis-server/.test(c)) return 'Redis';
-  if (/visual studio code|code helper|cursor|intellij|idea/.test(c)) return 'Editors / IDE';
-  if (/docker|qemu|colima|com\.apple\.virtualization/.test(c)) return 'Docker / VMs';
-  return 'macOS + other apps';
+  if (/redis-server|valkey-server/.test(c)) return 'Redis';
+  if (/mysqld|mongod|mariadbd/.test(c)) return 'Other databases';
+  if (/simulator\.app|launchd_sim|qemu-system.*android|emulator64|\bemulator\b.*-avd/.test(c)) return 'Simulators / emulators';
+  if (/visual studio code|code helper|cursor|windsurf|zed\.app|intellij|idea|webstorm|pycharm|goland|rider|android studio|xcode\.app|sublime/.test(c)) return 'Editors / IDE';
+  if (/docker|qemu|colima|orbstack|podman|com\.apple\.virtualization/.test(c)) return 'Docker / VMs';
+  return OTHER_GROUP;
 }
 async function psList() {
-  const r = await run('ps', ['-axww', '-o', 'pid=,ppid=,pgid=,rss=,%cpu=,etime=,user=,command=']);
+  const r = await run('ps', IS_LINUX ? LINUX.PS_ARGS : ['-axww', '-o', 'pid=,ppid=,pgid=,rss=,%cpu=,etime=,user=,command=']);
+  return parsePs(r.out, IS_LINUX ? String(process.getuid()) : ME);
+}
+// ps output → processes. The 7th column is the user name on macOS and the numeric uid on Linux; `me` is the matching value.
+function parsePs(text, me) {
   const list = [];
-  for (const l of r.out.split('\n')) {
+  for (const l of text.split('\n')) {
     const m = l.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+(\S+)\s+(\S+)\s+(.*)$/);
     if (!m) continue;
     const command = m[8];
     const app = command.match(/\/Contents\/MacOS\/(.+?)(?= -|$)/);
     let name = app ? app[1] : path.basename(command.split(/\s+/)[0] || '');
-    if (/Google Chrome Helper/.test(command)) name = 'Chrome Helper' + (/Renderer/.test(command) ? ' (tab)' : '');
+    const helper = command.match(/(Google Chrome|Brave Browser|Microsoft Edge|Arc|Chromium) Helper/);
+    if (helper) name = helper[1].replace(/^Google /, '') + ' Helper' + (/Renderer/.test(command) ? ' (tab)' : '');
     if (name.length > 40) name = name.slice(0, 40) + '…';
-    list.push({ pid: +m[1], ppid: +m[2], pgid: +m[3], rss: +m[4] * 1024, cpu: +m[5], etime: m[6], user: m[7], command, name, group: classify(command), mine: m[7] === ME });
+    list.push({ pid: +m[1], ppid: +m[2], pgid: +m[3], rss: +m[4] * 1024, cpu: +m[5], etime: m[6], user: m[7], command, name, group: classify(command), mine: m[7] === me });
   }
   return list;
 }
 let portCache = { t: 0, map: {} };
 async function ports(force) {
   if (!force && Date.now() - portCache.t < 10000) return portCache.map;
+  if (IS_LINUX) {
+    const ss = await run('ss', ['-Htlnp']);
+    if (ss.ok) { portCache = { t: Date.now(), map: LINUX.parseSs(ss.out) }; return portCache.map; }
+  }
   const r = await run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn']);
   const map = {}; let pid;
   for (const l of r.out.split('\n')) {
@@ -140,6 +195,7 @@ const cwdMap = {};
 async function cwds(pids) {
   const need = pids.filter((p) => !(p in cwdMap));
   if (!need.length) return;
+  if (IS_LINUX) { for (const p of need) cwdMap[p] = LINUX.cwdOf(p); return; }
   const r = await run('lsof', ['-a', '-p', need.join(','), '-d', 'cwd', '-Fn']);
   let pid;
   for (const l of r.out.split('\n')) {
@@ -152,19 +208,39 @@ async function cwds(pids) {
 const svcDir = (s) => path.resolve(ROOT || HOME, String(s.cwd || '').replace(/^~(?=\/|$)/, HOME));
 
 // ---------- auto-detect dev servers that DevMon doesn't manage ----------
-const MARKERS = ['package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'pyproject.toml', 'requirements.txt', 'manage.py', 'Gemfile', 'go.mod', 'Cargo.toml', 'composer.json', 'mix.exs', 'deno.json'];
-const NOT_DEV = new Set(['Claude Code', 'MCP servers', 'Chrome', 'Editors / IDE', 'Docker / VMs', 'Postgres', 'Redis', 'Shells', 'Playwright browsers', 'Test workers']);
+const MARKERS = ['package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'build.sbt', 'pyproject.toml', 'requirements.txt', 'manage.py', 'Gemfile', 'go.mod', 'Cargo.toml',
+  'composer.json', 'mix.exs', 'deno.json', 'Package.swift', 'pubspec.yaml', 'global.json'];
+const MARKER_EXT = /\.(csproj|fsproj|sln)$/; // .NET projects are named after the project
+const hasMarker = (d) => MARKERS.some((m) => fs.existsSync(path.join(d, m))) || (() => { try { return fs.readdirSync(d).some((f) => MARKER_EXT.test(f)); } catch { return false; } })();
+const NOT_DEV = new Set(['Claude Code', 'Other AI agents', 'MCP servers', ...BROWSERS.map(([, n]) => n), 'Editors / IDE', 'Docker / VMs', 'Postgres', 'Redis', 'Other databases', 'Shells', 'Playwright browsers', 'Test workers', 'Build daemons', 'Simulators / emulators']);
 const projCache = new Map();
 function projectRoot(dir) {
   if (!dir || dir === '/' || !dir.startsWith(HOME + '/') || dir.startsWith(path.join(HOME, 'Library') + '/')) return null;
   if (projCache.has(dir)) return projCache.get(dir);
   let d = dir, found = null;
-  for (let i = 0; i < 5 && d.length > HOME.length; i++, d = path.dirname(d)) if (MARKERS.some((m) => fs.existsSync(path.join(d, m)))) { found = d; break; }
+  for (let i = 0; i < 5 && d.length > HOME.length; i++, d = path.dirname(d)) if (hasMarker(d)) { found = d; break; }
   projCache.set(dir, found);
   return found;
 }
 const interactiveShell = (cmd) => /^-?\S*\b(zsh|bash|sh|fish|login|tmux)\s*(-l|-i|--login)?\s*$/.test(cmd.trim());
-function kindOf(group) { return group === 'Java / Spring' ? 'java' : /Next|Node/.test(group) ? 'node' : 'other'; }
+const FRAMEWORKS = [
+  [/next[- ]server|next dev|next\/dist/, 'Next.js'], [/nuxt/, 'Nuxt'], [/astro/, 'Astro'], [/remix|react-router dev/, 'Remix'], [/svelte-kit|sveltekit/, 'SvelteKit'],
+  [/@angular\/cli|ng serve/, 'Angular'], [/\bvite\b/, 'Vite'], [/webpack/, 'webpack'], [/expo|metro|react-native/, 'React Native'], [/storybook/, 'Storybook'],
+  [/nest(js)?\b.*start|@nestjs/, 'NestJS'], [/spring-boot|springframework|org\.springframework/, 'Spring Boot'], [/quarkus/, 'Quarkus'], [/micronaut/, 'Micronaut'],
+  [/manage\.py runserver|django/, 'Django'], [/flask/, 'Flask'], [/uvicorn|fastapi/, 'FastAPI'], [/gunicorn/, 'Gunicorn'], [/streamlit/, 'Streamlit'], [/jupyter/, 'Jupyter'],
+  [/rails|puma/, 'Rails'], [/artisan serve|laravel/, 'Laravel'], [/phx\.server|phoenix/, 'Phoenix'], [/\bhugo\b/, 'Hugo'], [/jekyll/, 'Jekyll'],
+  [/(^|\/)bun\b/m, 'Bun'], [/(^|\/)deno\b/m, 'Deno'], [/dotnet (watch|run)|aspnetcore|\.web\.dll/, 'ASP.NET'], [/flutter/, 'Flutter'], [/vapor/, 'Vapor'],
+];
+const GROUP_LABEL = { 'Java / Spring': 'Java', 'Node (other)': 'Node', 'Vite / bundlers': 'Node', 'Bun / Deno': 'Bun' };
+function frameworkOf(commands, group, project) {
+  const c = commands.toLowerCase();
+  for (const [re, name] of FRAMEWORKS) if (re.test(c)) return name;
+  if (group === 'Go' || fs.existsSync(path.join(project, 'go.mod'))) return 'Go';
+  if (group === 'Rust' || fs.existsSync(path.join(project, 'Cargo.toml'))) return 'Rust';
+  if (group === '.NET') return '.NET';
+  return GROUP_LABEL[group] || (group === OTHER_GROUP ? 'server' : group);
+}
+function kindOf(group) { return group === 'Java / Spring' ? 'java' : /Next|Node|Vite/.test(group) ? 'node' : 'other'; }
 async function detectServers(list, pm, known) {
   const byPid = new Map(list.map((p) => [p.pid, p]));
   const cand = Object.entries(pm).map(([pid, ports]) => [byPid.get(+pid), ports.map(Number).filter((n) => n >= 1024)])
@@ -191,7 +267,7 @@ async function detectServers(list, pm, known) {
     let growth = null;
     for (const t of tree) { const h = PROC_HIST.get(t.pid); const g = h && slopeMbPerMin(h.samples); if (g != null) growth = (growth || 0) + g; }
     const port = Math.min(...ports);
-    const fw = listener.group === 'Next.js' ? 'Next.js' : listener.group === 'Java / Spring' ? 'Java' : /node|npm|npx|vite|bun|deno/.test(listener.command) ? 'Node' : /python|uvicorn|gunicorn|flask|django/i.test(listener.command) ? 'Python' : /ruby|rails|puma/.test(listener.command) ? 'Ruby' : listener.name;
+    const fw = frameworkOf(tree.map((t) => t.command).join('\n'), listener.group, project);
     return {
       id: 'auto-' + root.pid, name: `${path.basename(project)} (${fw})`, label: path.basename(project), port, ports: [...new Set(ports)].sort((a, b) => a - b),
       cwd: cwdMap[root.pid] || project, project, cmd: root.command, kind: kindOf(listener.group), detected: true,
@@ -265,7 +341,7 @@ async function startService(id) {
   if (!fs.existsSync(cwd)) return { ok: false, msg: 'Folder not found: ' + cwd };
   const fd = fs.openSync(path.join(LOG_DIR, s.id + '.log'), 'w');
   const env = { ...process.env, ...(s.env || {}) };
-  if (s.kind === 'node') env.NODE_OPTIONS = `--max-old-space-size=${s.capMb}`;
+  if (s.kind === 'node') env.NODE_OPTIONS = [s.env?.NODE_OPTIONS, `--max-old-space-size=${s.capMb}`].filter(Boolean).join(' '); // keep the user's own options
   const cmd = s.cmd.replaceAll('{cap}', s.capMb);
   const child = spawn('/bin/zsh', ['-lc', cmd], { cwd, env, detached: true, stdio: ['ignore', fd, fd] });
   child.unref(); fs.closeSync(fd);
@@ -341,7 +417,7 @@ async function sample() {
     PROC_HIST.set(p.pid, h);
   }
 
-  await cwds(list.filter((p) => p.group === 'Claude Code' && p.mine).map((p) => p.pid));
+  await cwds(list.filter((p) => (p.group === 'Claude Code' || p.group === 'Other AI agents') && p.mine).map((p) => p.pid));
 
   const decorate = (p) => {
     const h = PROC_HIST.get(p.pid);
@@ -352,6 +428,7 @@ async function sample() {
       xmx: xmx && xmx[1], heapMb: heap && +heap[1],
       growth: h ? slopeMbPerMin(h.samples) : null,
       idleMin: Math.round((now - (LAST_ACTIVE.get(p.pid) ?? now)) / 60000),
+      ...(p.group === 'Other AI agents' ? { agent: agentName(p.command) } : {}),
     };
   };
   const groups = {};
@@ -367,19 +444,23 @@ async function sample() {
   const live = new Set(list.map((p) => p.pid));
   for (const k in cwdMap) if (!live.has(+k)) delete cwdMap[k];
   snap = {
-    t: now, host: os.hostname(), mem, cpu: c, disk: dk,
-    forecast: { availSlopeMbMin: availSlope, minutesLeft },
+    t: now, host: os.hostname(), platform: process.platform, osName: OS_NAME, mem, cpu: c, disk: dk,
+    // minutesLeft = urgent only (see minsLeft); trendMinutes = the raw trend, shown as information
+    forecast: { availSlopeMbMin: availSlope, trendMinutes: minutesLeft, minutesLeft: minsLeft({ mem, forecast: { minutesLeft } }) },
     top: byRss.slice(0, 60).map(decorate),
     claude: mine.filter((p) => p.group === 'Claude Code'),
+    // other coding agents: only the top process of each session (their helpers are children of it)
+    agents: mine.filter((p) => p.group === 'Other AI agents' && !mine.some((q) => q.pid === p.ppid && q.group === 'Other AI agents')),
     leaks: mine.filter((p) => p.growth != null && p.growth > 15 && p.rss > 250 * MB).sort((a, b) => b.growth - a.growth).slice(0, 8),
-    orphans: mine.filter((p) => p.ppid === 1 && ['Playwright browsers', 'Test workers'].includes(p.group)),
+    orphans: mine.filter((p) => p.ppid === 1 && ORPHAN_GROUPS.includes(p.group)),
     groups: Object.values(groups).sort((a, b) => b.rss - a.rss),
     services, detected: await detectServers(list, pm, new Set(services.flatMap((x) => x.pids))),
     autoCleanup: config.autoCleanup, notifyOn: config.notify, autoRestart: config.autoRestart, guardClaude: config.guardClaude,
-    profiles: config.profiles, profileJob,
+    notices: NOTICES, notifyVia: notifyVia(), // recent notifications (the menu-bar app shows them) and how they are sent
+    profiles: config.profiles, profileJob, thresholds: config.thresholds, version: VERSION, update: updateInfo, port: PORT,
     hist: SYS_HIST.slice(-120),
     events: EVENTS.slice(-30).reverse(),
-    claudeHooks: claudeHooksInstalled(), hookCalls: HOOK_CALLS, blocked: BLOCKED.slice(-10).reverse(),
+    claudeHooks: claudeHooksInstalled(), agentHooks: agentHooks(), hookCalls: HOOK_CALLS, blocked: BLOCKED.slice(-10).reverse(),
   };
   const prev = prevSnap; prevSnap = snap;
   persistHistory(snap);
@@ -393,8 +474,9 @@ let lastNotify = 0, lastAuto = 0;
 const short = (p) => (p || '').replace(/^\/Users\/[^/]+/, '~');
 async function guard(s) {
   const m = s.mem;
-  const critical = m.freePct >= 0 && m.freePct < 12;
-  const soon = s.forecast.minutesLeft != null && s.forecast.minutesLeft < 10;
+  const T = config.thresholds;
+  const critical = m.freePct >= 0 && m.freePct < T.criticalFreePct;
+  const soon = minsLeft(s) != null && minsLeft(s) < T.alertMinutes;
   const bigClaude = [...s.claude].sort((a, b) => b.rss - a.rss)[0];
   if ((critical || soon) && config.autoCleanup && Date.now() - lastAuto > 2 * 60000) {
     lastAuto = Date.now();
@@ -412,7 +494,23 @@ async function guard(s) {
   }
   if (msg) { lastNotify = Date.now(); notify(msg); }
 }
-function notify(msg) { run('osascript', ['-e', `display notification ${JSON.stringify(msg)} with title "DevMon" sound name "Funk"`]); }
+// Notifications. On macOS the menu-bar app shows them when it can (clicking opens the dashboard): it polls
+// /api/stats?client=bar&notify=granted and picks them up from snap.notices. Without it: terminal-notifier
+// (also opens the dashboard), else osascript, whose notifications belong to Script Editor and open it when clicked.
+const NOTICES = []; let noticeId = Date.now();
+const BAR = { t: 0, notify: 'unknown' };
+const barNotifies = () => BAR.notify === 'granted' && Date.now() - BAR.t < 20000;
+const terminalNotifier = () => ['/opt/homebrew/bin/terminal-notifier', '/usr/local/bin/terminal-notifier'].find((p) => fs.existsSync(p));
+function notifyVia() { return IS_LINUX ? 'notify-send' : barNotifies() ? 'menu-bar app' : terminalNotifier() ? 'terminal-notifier' : 'osascript'; }
+function notify(msg) {
+  NOTICES.push({ id: ++noticeId, t: Date.now(), msg });
+  while (NOTICES.length > 20) NOTICES.shift();
+  const via = notifyVia();
+  if (via === 'notify-send') run('notify-send', ['-a', 'DevMon', 'DevMon', msg]); // libnotify; does nothing if it isn't installed
+  else if (via === 'terminal-notifier') run(terminalNotifier(), ['-title', 'DevMon', '-message', msg, '-open', `http://localhost:${PORT}`, '-group', 'devmon', '-sound', 'Funk']);
+  else if (via === 'osascript') run('osascript', ['-e', `display notification ${JSON.stringify(msg)} with title "DevMon" sound name "Funk"`]);
+  // 'menu-bar app': it shows the notice on its next poll (within 5 s)
+}
 
 // ---------- actions ----------
 const PROTECTED = new Set([0, 1, process.pid]);
@@ -424,7 +522,7 @@ async function kill(pid, force) {
   catch (e) { return { ok: false, msg: e.code === 'EPERM' ? 'Not your process (needs sudo).' : e.message }; }
 }
 async function killGroup(group) {
-  const allowed = ['Playwright browsers', 'Test workers'];
+  const allowed = STOPPABLE_GROUPS;
   if (!allowed.includes(group)) return { ok: false, msg: 'Group stop only allowed for: ' + allowed.join(', ') };
   const list = await psList(); let n = 0;
   for (const p of list) if (p.mine && p.group === group && p.pid !== process.pid) { try { process.kill(p.pid, 'SIGTERM'); n++; } catch {} }
@@ -434,53 +532,105 @@ async function killGroup(group) {
 async function freeMemory(silent) {
   const list = await psList(); let count = 0;
   for (const p of list) {
-    if (p.mine && p.ppid === 1 && ['Playwright browsers', 'Test workers'].includes(p.group)) { try { process.kill(p.pid, 'SIGTERM'); count++; } catch {} }
+    if (p.mine && p.ppid === 1 && ORPHAN_GROUPS.includes(p.group)) { try { process.kill(p.pid, 'SIGTERM'); count++; } catch {} }
   }
-  const pg = await run('sudo', ['-n', '/usr/sbin/purge'], 60000);
+  const pg = IS_LINUX ? { ok: false } : await run('sudo', ['-n', '/usr/sbin/purge'], 60000);
   const msg = `Stopped ${count} leftover process(es).` + (pg.ok ? ' Purged cached memory.' : '');
   return { ok: true, count, msg: silent || count ? msg : msg + ' Nothing leftover. To free more, stop a dev server or an old Claude session.' };
 }
 async function purge() {
+  if (IS_LINUX) return { ok: false, msg: 'Purging cached memory is macOS-only. Linux frees file cache on its own when memory is needed.' };
   const r = await run('sudo', ['-n', '/usr/sbin/purge'], 60000);
   return r.ok ? { ok: true, msg: 'Purged cached memory.' } : { ok: false, msg: 'purge needs your password. Run in a terminal:  sudo purge' };
 }
 
 // ---------- caches ----------
+// Per-project caches: [path inside the project, what it is, true = unsafe to delete while its dev server runs, file that must exist]
+const PROJECT_CACHES = [
+  ['.next/cache', 'Next.js build cache', false], ['.next/dev', 'Next.js dev-server cache', true],
+  ['node_modules/.vite', 'Vite dependency cache', true], ['node_modules/.cache', 'Tool cache (Babel, webpack, ESLint…)', false],
+  ['.turbo', 'Turborepo cache', false], ['.parcel-cache', 'Parcel cache', true], ['.angular/cache', 'Angular cache', true],
+  ['.nuxt', 'Nuxt build output', true], ['.svelte-kit', 'SvelteKit build output', true],
+  ['target', 'Rust build output', true, 'Cargo.toml'], ['_build', 'Elixir build output', true, 'mix.exs'], ['.build', 'Swift build output', true, 'Package.swift'],
+  ['.dart_tool', 'Dart tool cache', true, 'pubspec.yaml'], ['build', 'Flutter build output', true, 'pubspec.yaml'],
+  ['storage/framework/cache', 'Laravel cache', false, 'artisan'], ['tmp/cache', 'Rails cache', false, 'Gemfile'], ['.mypy_cache', 'mypy cache', false], ['.ruff_cache', 'Ruff cache', false], ['.gradle', 'Gradle project cache', true, 'settings.gradle'], ['.gradle', 'Gradle project cache', true, 'settings.gradle.kts'],
+];
+// Shared caches in your home folder: everything here is re-downloaded or rebuilt when needed
+const HOME_CACHES = [
+  ['.npm/_cacache', 'npm download cache'], ['Library/Caches/Yarn', 'Yarn cache'], ['Library/pnpm/store', 'pnpm store'], ['.bun/install/cache', 'Bun cache'],
+  ['Library/Caches/pip', 'pip cache'], ['.cache/uv', 'uv cache'], ['Library/Caches/go-build', 'Go build cache'],
+  ['.gradle/caches', 'Gradle caches'], ['Library/Developer/Xcode/DerivedData', 'Xcode DerivedData'], ['Library/Developer/CoreSimulator/Caches', 'iOS Simulator caches'],
+  ['Library/Caches/Homebrew', 'Homebrew downloads'], ['.nuget/packages', 'NuGet packages'], ['.cargo/registry', 'Cargo registry'],
+  ['.m2/repository', 'Maven repository'], ['.gradle/wrapper/dists', 'Gradle versions'], ['.pub-cache', 'Dart/Flutter packages'],
+  ['Library/Caches/CocoaPods', 'CocoaPods cache'], ['Library/Caches/composer', 'Composer cache'], ['Library/Caches/deno', 'Deno cache'], ['.cache/huggingface', 'Hugging Face models'], ['Library/Caches/ms-playwright-mcp', 'Playwright MCP profiles'],
+  ['Library/Caches/Google/Chrome', 'Chrome cache'], ['Library/Caches/BraveSoftware/Brave-Browser', 'Brave cache'], ['Library/Caches/Microsoft Edge', 'Edge cache'], ['Library/Caches/Arc', 'Arc cache'],
+];
+// config.extraCaches split into shared paths and per-project folders. Project folders count as "live"
+// (never deleted while that project's server runs), since DevMon can't know whether the server uses them.
+function userCaches() {
+  const shared = [], project = [];
+  for (const c of config.extraCaches || []) {
+    const p = cachePathProblem(c.path) ? null : String(c.path);
+    if (!p) continue;
+    if (/^[~/]/.test(p)) shared.push([p.replace(/^~(?=\/)/, HOME), c.label || p]);
+    else project.push([p, c.label || p, true]);
+  }
+  return { shared, project };
+}
+// A cache path the user may add, or why not. Clearing deletes the folder, so refuse anything that could be a home or system folder.
+const KEEP = ['Desktop', 'Documents', 'Downloads', 'Library', 'Pictures', 'Music', 'Movies', 'Public', 'Applications', '.ssh', '.config', '.gnupg', '.local', 'snap'];
+function cachePathProblem(raw) {
+  const p = String(raw || '').trim();
+  if (!p) return 'is empty';
+  if (p.split('/').includes('..')) return 'may not contain ".."';
+  if (/^[~/]/.test(p)) {
+    const abs = path.resolve(p.replace(/^~(?=\/|$)/, HOME));
+    if (!abs.startsWith(HOME + path.sep)) return 'must be inside your home folder';
+    const parts = path.relative(HOME, abs).split(path.sep);
+    if (parts.length < 2) return 'must be at least two folders below your home folder, e.g. ~/.cache/my-tool';
+    if (KEEP.includes(parts[0]) && parts.length < 3) return `is too close to ~/${parts[0]}; name the cache folder inside it, e.g. ~/${parts[0]}/${parts[1]}/cache`;
+    return null;
+  }
+  const parts = p.replace(/\/+$/, '').split('/');
+  if (['.', '.git'].includes(parts[0])) return 'may not be the project itself or inside .git';
+  if (parts.length === 1 && ['src', 'app', 'lib', 'pages', 'public', 'test', 'tests', 'docs', 'node_modules'].includes(parts[0])) return 'looks like part of the project, not a cache';
+  return null;
+}
+// a project's name for the table: "shop/android" rather than just "android" for generic folder names
+const GENERIC_DIRS = new Set(['android', 'ios', 'web', 'app', 'apps', 'mobile', 'frontend', 'backend', 'client', 'server', 'api', 'packages', 'src', 'www', 'site', 'admin', 'docs']);
+const projectLabel = (dir) => GENERIC_DIRS.has(path.basename(dir).toLowerCase()) ? `${path.basename(path.dirname(dir))}/${path.basename(dir)}` : path.basename(dir);
 let cacheCache = { t: 0, list: [] };
 async function caches(force) {
   if (!force && Date.now() - cacheCache.t < 60000) return cacheCache.list;
   const found = [];
   const walk = (dir, depth) => {
     if (depth > 3) return;
-    let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of ents) {
-      if (!e.isDirectory() || e.name === 'node_modules' || e.name === '.git') continue;
-      const full = path.join(dir, e.name);
-      if (e.name === '.next') {
-        for (const sub of ['cache', 'dev']) {
-          const p = path.join(full, sub);
-          if (fs.existsSync(p)) found.push({ path: p, kind: sub === 'dev' ? 'Next.js dev-server cache' : 'Next.js build cache', project: path.basename(dir) });
-        }
-      } else if (!e.name.startsWith('.')) walk(full, depth + 1);
+    for (const [rel, kind, live, marker] of [...PROJECT_CACHES, ...userCaches().project]) {
+      const p = path.join(dir, rel);
+      if ((!marker || fs.existsSync(path.join(dir, marker))) && fs.existsSync(p)) found.push({ path: p, kind, live, dir, project: projectLabel(dir), custom: userCaches().project.some(([r]) => r === rel) });
     }
+    let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) if (e.isDirectory() && !e.name.startsWith('.') && !['node_modules', 'target', 'build', 'dist', 'vendor', 'Pods'].includes(e.name)) walk(path.join(dir, e.name), depth + 1);
   };
   const dirs = ROOT ? [ROOT] : [...new Set([...config.services.map(svcDir), ...(snap?.detected || []).map((d) => d.project)])];
   for (const dir of dirs) walk(dir, ROOT ? 0 : 1);
   for (let i = found.length - 1; i >= 0; i--) if (found.findIndex((f) => f.path === found[i].path) !== i) found.splice(i, 1);
-  for (const [p, kind] of [
-    [path.join(HOME, '.npm/_cacache'), 'npm download cache'],
-    [path.join(HOME, 'Library/Caches/ms-playwright-mcp'), 'Playwright MCP profiles'],
-    [path.join(HOME, 'Library/Caches/Google/Chrome'), 'Chrome cache'],
-  ]) if (fs.existsSync(p)) found.push({ path: p, kind, project: '~' });
+  for (const [rel, kind] of IS_LINUX ? [...HOME_CACHES.filter(([r]) => !r.startsWith('Library/')), ...LINUX.HOME_CACHES] : HOME_CACHES) { const p = path.join(HOME, rel); if (fs.existsSync(p)) found.push({ path: p, kind, project: '~' }); }
+  for (const [p, kind] of userCaches().shared) if (fs.existsSync(p) && !found.some((f) => f.path === p)) found.push({ path: p, kind, project: '~', custom: true });
+  for (const f of found) Object.assign(f, cacheInfo(f.kind, f.custom)); // what it is, what clearing it costs
   await Promise.all(found.map(async (f) => { const r = await run('du', ['-sk', f.path], 30000); f.size = +(r.out.split(/\s/)[0] || 0) * 1024; }));
-  cacheCache = { t: Date.now(), list: found.sort((a, b) => b.size - a.size) };
+  cacheCache = { t: Date.now(), list: found.filter((f) => f.size >= MB).sort((a, b) => b.size - a.size) };
   return cacheCache.list;
 }
 async function clearCache(p) {
   const hit = (await caches()).find((c) => c.path === p);
   if (!hit) return { ok: false, msg: 'Unknown cache path.' };
-  if (hit.kind === 'Next.js dev-server cache') {
-    const svc = [...(snap?.services || []), ...(snap?.detected || [])].find((s) => path.basename(s.project || svcDir(s)) === hit.project && (s.running || s.starting));
+  if (hit.live) {
+    const inside = (a, b) => a === b || a.startsWith(b + path.sep);
+    const svc = [...(snap?.services || []), ...(snap?.detected || [])].find((s) => {
+      const d = s.project || svcDir(s);
+      return (s.running || s.starting) && (inside(d, hit.dir) || inside(hit.dir, d));
+    });
     if (svc) return { ok: false, msg: `Stop ${svc.name} first; deleting its cache while it runs can break it.` };
   }
   fs.rmSync(p, { recursive: true, force: true });
@@ -550,7 +700,7 @@ function findPsql() {
   const pg = config.postgres || {};
   const pgDirs = (base) => { try { return fs.readdirSync(base).sort().reverse().map((v) => path.join(base, v, 'bin/psql')); } catch { return []; } };
   const tries = [pg.psql, ...(process.env.PATH || '').split(':').map((d) => path.join(d, 'psql')), '/opt/homebrew/bin/psql', '/usr/local/bin/psql',
-    '/Applications/Postgres.app/Contents/Versions/latest/bin/psql', ...pgDirs('/Library/PostgreSQL'), ...pgDirs('/opt/homebrew/opt').filter((p) => p.includes('postgresql'))];
+    '/Applications/Postgres.app/Contents/Versions/latest/bin/psql', ...pgDirs('/Library/PostgreSQL'), ...pgDirs('/usr/lib/postgresql'), ...pgDirs('/opt/homebrew/opt').filter((p) => p.includes('postgresql'))];
   return tries.find((p) => p && fs.existsSync(p));
 }
 async function databases() {
@@ -575,10 +725,19 @@ async function databases() {
 }
 
 // ---------- level (same rules as the page) ----------
+// The "runs out in N min" trend only counts once memory is getting low: with lots free, a short burst
+// (a browser opening, a build starting) gives a steep but meaningless trend. Null = no urgent trend.
+const TREND_MARGIN = 15; // percentage points above the "tight" level
+function minsLeft(s) {
+  const m = s.mem, f = s.forecast || {};
+  if (f.minutesLeft == null) return null;
+  return m.freePct < 0 || m.freePct < config.thresholds.warnFreePct + TREND_MARGIN ? f.minutesLeft : null;
+}
 function level(s) {
-  const m = s.mem, f = s.forecast;
-  if ((m.freePct >= 0 && m.freePct < 12) || (f.minutesLeft != null && f.minutesLeft < 5)) return 'bad';
-  if ((m.freePct >= 0 && m.freePct < 25) || (f.minutesLeft != null && f.minutesLeft < 20)) return 'warn';
+  const m = s.mem, mins = minsLeft(s);
+  const T = config.thresholds;
+  if ((m.freePct >= 0 && m.freePct < T.criticalFreePct) || (mins != null && mins < T.criticalMinutes)) return 'bad';
+  if ((m.freePct >= 0 && m.freePct < T.warnFreePct) || (mins != null && mins < T.warnMinutes)) return 'warn';
   return 'ok';
 }
 const gb = (b) => (b / GB).toFixed(1) + ' GB';
@@ -667,12 +826,25 @@ function detectExits(prev, cur) {
 }
 // Ask macOS whether it killed anything for memory in the last few minutes, then store the event.
 async function checkJetsam(ev) {
+  if (IS_LINUX) return checkOomKiller(ev);
   const r = await run('log', ['show', '--last', '4m', '--style', 'compact', '--predicate',
     '(process == "kernel" AND eventMessage CONTAINS[c] "memorystatus") OR eventMessage CONTAINS[c] "jetsam"'], 25000);
   const lines = r.out.split('\n').filter((l) => /kill|jetsam/i.test(l)).slice(-15);
   ev.macosKills = lines.map((l) => l.slice(0, 260));
   if (lines.some((l) => l.includes(`[${ev.pid}]`) || l.includes(`pid ${ev.pid}`) || l.includes(` ${ev.pid} `))) { ev.likely = true; ev.reason = 'macOS killed it to free memory'; }
   if (ev.kind === 'claude' && !ev.likely) return; // a normal close: don't clutter the list
+  addEvent(ev);
+  if (ev.likely) notify(`${ev.title}: ${ev.reason}.${ev.resume ? ' Resume command is in DevMon → What crashed.' : ''}`);
+}
+
+// Linux: did the kernel's OOM killer take it? (journalctl -k, else dmesg; both may need the systemd-journal/adm group)
+async function checkOomKiller(ev) {
+  let r = await run('journalctl', ['-k', '-q', '--no-pager', '--since', '-4min'], 15000);
+  if (!r.ok || !r.out.trim()) r = await run('dmesg', ['--since', '-4min'], 5000);
+  const kills = LINUX.parseOomKills(r.out || '');
+  ev.macosKills = kills.map((k) => k.line);
+  if (kills.some((k) => k.pid === ev.pid)) { ev.likely = true; ev.reason = 'Linux (OOM killer) killed it to free memory'; }
+  if (ev.kind === 'claude' && !ev.likely) return;
   addEvent(ev);
   if (ev.likely) notify(`${ev.title}: ${ev.reason}.${ev.resume ? ' Resume command is in DevMon → What crashed.' : ''}`);
 }
@@ -729,34 +901,67 @@ async function applyProfile(id) {
   return { ok: true, msg: `Switching to "${prof.name}". Servers start one at a time.` };
 }
 
-// ---------- Chrome tabs (AppleScript/JXA; first use asks for Automation permission) ----------
-async function jxa(code) {
+// ---------- browser tabs (Chromium browsers via JXA; first use asks for Automation permission) ----------
+const TAB_BROWSERS = [['Google Chrome', 'Chrome'], ['Brave Browser', 'Brave'], ['Microsoft Edge', 'Edge'], ['Arc', 'Arc'], ['Chromium', 'Chromium']];
+async function jxa(code, app = 'your browser') {
   const r = await run('osascript', ['-l', 'JavaScript', '-e', code], 15000);
-  if (!r.ok) throw new Error(/not allowed|-1743/i.test(r.err) ? 'Allow DevMon (node) to control Google Chrome: System Settings → Privacy & Security → Automation.' : r.err.split('\n')[0]);
+  if (!r.ok) throw new Error(/not allowed|-1743/i.test(r.err) ? `Allow DevMon (node) to control ${app}: System Settings → Privacy & Security → Automation.` : r.err.split('\n')[0]);
   return JSON.parse(r.out || 'null');
 }
-async function chromeTabs() {
-  const res = await jxa(`(() => { const c = Application('Google Chrome'); if (!c.running()) return null;
-    return c.windows().map((w, wi) => w.tabs().map((t) => ({ id: t.id(), title: t.title(), url: t.url(), w: wi }))).flat(); })()`);
-  if (!res) return { running: false, tabs: [] };
-  const seen = new Set();
-  for (const t of res) { t.local = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(t.url); t.dup = seen.has(t.url); seen.add(t.url); }
-  return { running: true, tabs: res };
+// running Chromium browsers, biggest first (by memory, from the last sample)
+function runningBrowsers() {
+  const groups = snap?.groups || [];
+  return TAB_BROWSERS.map(([app, name]) => ({ app, name, rss: groups.find((g) => g.name === name)?.rss || 0 })).filter((b) => b.rss > 0).sort((a, b) => b.rss - a.rss);
 }
-async function closeTabs(ids) {
-  ids = (ids || []).map(Number).filter(Boolean);
-  if (!ids.length) return { ok: false, msg: 'No tabs given' };
-  const n = await jxa(`(() => { const ids = ${JSON.stringify(ids)}; const c = Application('Google Chrome'); let n = 0;
-    for (const w of c.windows()) for (const t of w.tabs()) if (ids.includes(t.id())) { t.close(); n++; } return n; })()`);
-  return { ok: true, msg: `Closed ${n} tab(s).` };
+function pickBrowser(app) {
+  const list = runningBrowsers();
+  return list.find((b) => b.app === app) || list[0] || null;
+}
+async function browserTabs(app) {
+  if (IS_LINUX) throw new Error('The browser tabs panel is macOS-only for now.');
+  const list = runningBrowsers(), b = pickBrowser(app);
+  if (!b) return { running: false, browsers: [], tabs: [] };
+  const res = await jxa(`(() => { const c = Application(${JSON.stringify(b.app)}); if (!c.running()) return null;
+    return c.windows().map((w, wi) => w.tabs().map((t) => ({ id: String(t.id()), title: t.title(), url: t.url(), w: wi }))).flat(); })()`, b.app);
+  if (!res) return { running: false, browsers: list, tabs: [] };
+  const seen = new Set();
+  for (const t of res) { t.local = /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?/.test(t.url); t.dup = seen.has(t.url); seen.add(t.url); }
+  return { running: true, browser: b.app, name: b.name, rss: b.rss, browsers: list, tabs: res };
+}
+async function closeTabs(ids, app) {
+  ids = (ids || []).map(String).filter(Boolean);
+  const b = pickBrowser(app);
+  if (!ids.length || !b) return { ok: false, msg: 'No tabs given' };
+  const n = await jxa(`(() => { const ids = ${JSON.stringify(ids)}; const c = Application(${JSON.stringify(b.app)}); let n = 0;
+    for (const w of c.windows()) for (const t of w.tabs()) if (ids.includes(String(t.id()))) { t.close(); n++; } return n; })()`, b.app);
+  return { ok: true, msg: `Closed ${n} tab(s) in ${b.name}.` };
 }
 
 // ---------- Claude Code integration (status line + hooks) ----------
 const BLOCKED = [];
 const HOOK_CALLS = { pretool: 0, prompt: 0, lastPretool: 0, lastPrompt: 0 };
-function claudeHooksInstalled() {
-  try { const t = fs.readFileSync(path.join(HOME, '.claude/settings.json'), 'utf8'); const has = (f) => t.includes(path.join(__dirname, 'claude', f)) || new RegExp('devmon[^/"]*/(app/)?claude/' + f.replace('.', '\\.')).test(t); return { statusLine: has('statusline.sh'), guard: has('pretool.sh'), prompt: has('prompt.sh') }; }
-  catch { return {}; }
+// DevMon's hooks per agent (claude, codex, gemini): { name, present, guard, prompt, statusLine? }
+const hookInstaller = () => require('./claude/install-hooks.js');
+function agentHooks() { try { return hookInstaller().status(); } catch { return {}; } }
+function claudeHooksInstalled() { const c = agentHooks().claude || {}; return { statusLine: !!c.statusLine, guard: !!c.guard, prompt: !!c.prompt }; }
+const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini CLI', cli: 'Terminal' }; // cli = `devmon guard`
+function agentName(cmd) {
+  const c = cmd.toLowerCase();
+  return /codex/.test(c) ? 'Codex' : /gemini/.test(c) ? 'Gemini CLI' : /aider/.test(c) ? 'Aider' : /opencode/.test(c) ? 'opencode' : /cursor-agent/.test(c) ? 'Cursor agent' : /goose/.test(c) ? 'Goose' : /\bamp\b/.test(c) ? 'Amp' : 'AI agent';
+}
+// The guard and prompt answers are built in Claude Code's format (Codex uses the same); Gemini CLI has its own.
+function forAgent(agent, kind, d) {
+  if (agent !== 'gemini') return d ? JSON.stringify(d) : '';
+  if (!d) return '{}'; // Gemini CLI expects JSON every time; {} = carry on
+  if (kind === 'guard') return JSON.stringify({ decision: 'deny', reason: d.hookSpecificOutput.permissionDecisionReason, systemMessage: d.systemMessage });
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: 'BeforeAgent', additionalContext: d.hookSpecificOutput.additionalContext } });
+}
+// the shell command in a hook's input: tool_input.command for Claude/Codex; Gemini's field isn't documented, so fall back to any text field
+function commandOf(body) {
+  const ti = (body && body.tool_input) || {};
+  if (typeof ti.command === 'string') return ti.command;
+  if (typeof ti.cmd === 'string') return ti.cmd;
+  return Object.values(ti).filter((v) => typeof v === 'string').join(' ');
 }
 const ESC = (n) => `\x1b[${n}m`;
 function statusLineText(pid) {
@@ -764,7 +969,7 @@ function statusLineText(pid) {
   const lv = level(s), col = lv === 'ok' ? 32 : lv === 'warn' ? 33 : 31;
   const pct = Math.round(100 * s.mem.used / s.mem.total);
   let out = `${ESC(col)}● RAM ${pct}%${ESC(0)}${ESC(2)} · ${s.mem.freePct}% free${ESC(0)}`;
-  if (s.forecast.minutesLeft != null) out += ` ${ESC(31)}⚠ runs out in ~${Math.round(s.forecast.minutesLeft)} min${ESC(0)}`;
+  if (minsLeft(s) != null) out += ` ${ESC(31)}⚠ runs out in ~${Math.round(minsLeft(s))} min${ESC(0)}`;
   const me = s.claude.find((c) => c.pid === pid);
   if (me) out += `${ESC(2)} · this chat ${ESC(0)}${me.rss > 1.5 * GB ? ESC(31) : me.rss > GB ? ESC(33) : ''}${mbOrGb(me.rss)}${ESC(0)}${me.growth > 15 ? `${ESC(33)} ↑${Math.round(me.growth)}MB/min${ESC(0)}` : ''}`;
   if (s.claude.length > 1) out += `${ESC(2)} · ${s.claude.length} chats ${mbOrGb(s.claude.reduce((a, c) => a + c.rss, 0))}${ESC(0)}`;
@@ -777,40 +982,61 @@ const HEAVY = [
   [/\bmvnw?\b[^|;&]*spring-boot:run/, 'a Spring Boot app', 1.3],
   [/\bmvnw?\b[^|;&]*\bcompile\b/, 'a Maven compile', 1.2],
   [/\bgradlew?\b/, 'a Gradle build', 2.0],
-  [/\bnext build\b|\b(npm|pnpm|yarn) (run )?build\b/, 'a Next.js production build', 3.0],
-  [/\bnext dev\b|\b(npm|pnpm|yarn) (run )?dev\b/, 'a Next.js dev server', 1.5],
+  [/\bnext build\b/, 'a Next.js production build', 3.0],
+  [/\bnext dev\b/, 'a Next.js dev server', 1.5],
+  [/\b(npm|pnpm|yarn|bun) (run )?build\b/, 'a production build', 2.5],
+  [/\b(npm|pnpm|yarn|bun) (run )?(dev|start)\b/, 'a dev server', 1.2],
   [/playwright test|test:e2e/, 'a Playwright test run', 1.5],
   [/\b(vitest|jest)\b|\b(npm|pnpm|yarn) (run )?test\b/, 'a JS test run', 1.2],
   [/\bdocker (build|compose)\b/, 'a Docker build', 2.0],
   [/\bcargo (build|test|run)\b/, 'a Rust build', 2.0],
   [/\bxcodebuild\b/, 'an Xcode build', 3.0],
   [/\b(pytest|tox)\b/, 'a Python test run', 1.0],
+  [/\b(vite|webpack|rspack|parcel|turbo|nx) (build|run build)\b|\bng build\b|\bnuxt (build|generate)\b|\bastro build\b/, 'a frontend production build', 2.5],
+  [/\b(bun|deno) (run )?(build|test)\b/, 'a Bun/Deno build or test run', 1.2],
+  [/\bgo (build|test)\b/, 'a Go build/test run', 1.5],
+  [/\b(rspec|rails test)\b/, 'a Ruby test run', 1.0],
+  [/\bflutter (build|run)\b|\bpod install\b|\bexpo (run|prebuild)\b|\bassemble(Debug|Release)\b/, 'a mobile build', 3.0],
+  [/\bdotnet (build|test|publish|run|watch)\b/, 'a .NET build/run', 2.0],
+  [/\b(sbt|mill)\b[^|;&]*\b(compile|test|run|assembly|package)\b/, 'a Scala build', 2.5],
+  [/\bswift (build|test|run)\b/, 'a Swift build', 2.0],
+  [/\b(bazel|bazelisk|buck2?)\b[^|;&]*\b(build|test|run)\b/, 'a Bazel/Buck build', 3.0],
+  [/\bcargo (check|clippy)\b/, 'a Rust check', 1.5],
+  [/\bmix (compile|test|phx\.server)\b/, 'an Elixir build/test run', 1.2],
+  [/\b(phpunit|pest)\b|\bartisan test\b/, 'a PHP test run', 0.8],
+  [/\b(vue-)?tsc\b(?![^|;&]*--version)/, 'a TypeScript type check', 1.5],
 ];
 function suggestions(s, pid) {
   const out = [];
-  for (const x of [...s.services, ...s.detected].filter((v) => v.running)) out.push(`stop ${x.name} (${mbOrGb(x.rss)}) if not needed: curl -s -XPOST -H 'X-DevMon: 1' -H 'Content-Type: application/json' localhost:7777/api/service/stop -d '{"id":"${x.id}"}'`);
+  for (const x of [...s.services, ...s.detected].filter((v) => v.running)) out.push(`stop ${x.name} (${mbOrGb(x.rss)}) if not needed: curl -s -XPOST -H 'X-DevMon: 1' -H 'Content-Type: application/json' localhost:${PORT}/api/service/stop -d '{"id":"${x.id}"}'`);
   for (const c of s.claude.filter((c) => c.pid !== pid && c.idleMin >= 20)) out.push(`ask the user to close the idle Claude session in ${short(c.cwd)} (${mbOrGb(c.rss)}, idle ${c.idleMin} min)`);
-  if (s.orphans.length) out.push(`stop ${s.orphans.length} leftover browser/test processes: curl -s -XPOST -H 'X-DevMon: 1' localhost:7777/api/free-memory`);
-  const chrome = s.groups.find((g) => g.name === 'Chrome');
-  if (chrome && chrome.rss > 1.5 * GB) out.push(`ask the user to close Chrome tabs (Chrome is using ${mbOrGb(chrome.rss)})`);
+  if (s.orphans.length) out.push(`stop ${s.orphans.length} leftover browser/test processes: curl -s -XPOST -H 'X-DevMon: 1' localhost:${PORT}/api/free-memory`);
+  const browser = s.groups.filter((g) => BROWSERS.some(([, n]) => n === g.name)).sort((a, b) => b.rss - a.rss)[0];
+  if (browser && browser.rss > 1.5 * GB) out.push(`ask the user to close ${browser.name} tabs (${browser.name} is using ${mbOrGb(browser.rss)})`);
+  const daemons = s.groups.find((g) => g.name === 'Build daemons');
+  if (daemons && daemons.rss > 500 * MB) out.push(`stop idle Gradle/Kotlin daemons (${mbOrGb(daemons.rss)}): ./gradlew --stop, or the "Stop all" button next to Build daemons in DevMon`);
   return out;
 }
-function preToolDecision(body, pid) {
+function customHeavy() {
+  return (config.guardCommands || []).map((g) => { try { return [new RegExp(g.pattern), g.label || g.pattern, +g.gb || 1.5]; } catch { return null; } }).filter(Boolean);
+}
+function preToolDecision(body, pid, agent = 'claude') {
   const s = snap; if (!s || !config.guardClaude) return null;
-  const cmd = (body.tool_input && body.tool_input.command) || '';
+  const cmd = commandOf(body);
   if (/DEVMON_FORCE=1/.test(cmd)) return null;
-  const hit = HEAVY.find(([re]) => re.test(cmd));
+  const hit = [...customHeavy(), ...HEAVY].find(([re]) => re.test(cmd));
   if (!hit) return null;
   const [, what, needGb] = hit;
   const freePct = s.mem.freePct; const availB = freePct >= 0 ? s.mem.total * freePct / 100 : s.mem.total - s.mem.used;
-  const mins = s.forecast.minutesLeft;
-  const tooLow = (freePct >= 0 && freePct < 12) || (mins != null && mins < 10) || (needGb * GB > availB * 0.9 && freePct < 30);
+  const mins = minsLeft(s);
+  const T = config.thresholds;
+  const tooLow = (freePct >= 0 && freePct < T.criticalFreePct) || (mins != null && mins < T.alertMinutes) || (needGb * GB > availB * 0.9 && freePct < T.warnFreePct + 5);
   if (!tooLow) return null;
   const sug = suggestions(s, pid);
-  const reason = `DevMon blocked this: memory is low (${freePct}% free, about ${gb(availB)} available${mins != null ? `, running out in ~${Math.round(mins)} min` : ''}) and ${what} usually needs about ${needGb} GB. Running it now could crash the Mac and this Claude session. ` +
+  const reason = `DevMon blocked this: memory is low (${freePct}% free, about ${gb(availB)} available${mins != null ? `, running out in ~${Math.round(mins)} min` : ''}) and ${what} usually needs about ${needGb} GB. Running it now could crash the ${IS_LINUX ? 'computer' : 'Mac'}${agent === 'cli' ? '' : ` and this ${AGENT_NAMES[agent] || 'Claude'} session`}. ` +
     (sug.length ? `Free memory first, e.g.:\n- ${sug.join('\n- ')}\n` : '') +
-    `Then try again. If the user says to run it anyway, prefix the command with DEVMON_FORCE=1.`;
-  BLOCKED.push({ t: Date.now(), cmd: cmd.slice(0, 200), what, freePct });
+    (agent === 'cli' ? 'Then try again, or run it anyway with: devmon guard --force -- <command>' : `Then try again. If the user says to run it anyway, prefix the command with DEVMON_FORCE=1.`);
+  BLOCKED.push({ t: Date.now(), cmd: cmd.slice(0, 200), what, freePct, agent: AGENT_NAMES[agent] || 'Claude' });
   if (BLOCKED.length > 50) BLOCKED.shift();
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason }, systemMessage: `DevMon: held back ${what}, memory is low (${freePct}% free)` };
 }
@@ -820,8 +1046,8 @@ function promptContext(pid) {
   const me = s.claude.find((c) => c.pid === pid);
   const bigMe = me && me.rss > 1.5 * GB;
   if (lv === 'ok' && !bigMe) return null;
-  let t = `[DevMon] This Mac (${Math.round(s.mem.total / GB)} GB) is ${lv === 'bad' ? 'critically low' : lv === 'warn' ? 'low' : 'fine'} on memory: ${s.mem.freePct}% free`;
-  if (s.forecast.minutesLeft != null) t += `, running out in ~${Math.round(s.forecast.minutesLeft)} min`;
+  let t = `[DevMon] This ${IS_LINUX ? 'computer' : 'Mac'} (${Math.round(s.mem.total / GB)} GB) is ${lv === 'bad' ? 'critically low' : lv === 'warn' ? 'low' : 'fine'} on memory: ${s.mem.freePct}% free`;
+  if (minsLeft(s) != null) t += `, running out in ~${Math.round(minsLeft(s))} min`;
   t += '.';
   if (bigMe) t += ` This Claude session itself uses ${mbOrGb(me.rss)}; suggest the user runs /compact.`;
   if (lv !== 'ok') {
@@ -829,6 +1055,134 @@ function promptContext(pid) {
     const sug = suggestions(s, pid); if (sug.length) t += ' Options: ' + sug.join('; ') + '.';
   }
   return { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: t } };
+}
+
+// ---------- settings (the dashboard's Settings panel) ----------
+function settingsView() {
+  const pg = config.postgres || {};
+  return {
+    port: PORT, savedPort: config.port || 7777, file: CONFIG_FILE, version: VERSION,
+    notify: config.notify, autoCleanup: config.autoCleanup, autoRestart: config.autoRestart, guardClaude: config.guardClaude, checkUpdates: config.checkUpdates !== false,
+    thresholds: config.thresholds, guardCommands: config.guardCommands || [], root: config.root || '',
+    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [],
+    services: config.services.map((s) => ({ ...s, env: s.env || {} })), profiles: config.profiles,
+    postgres: config.postgres === false ? { off: true } : { user: pg.user || '', db: pg.db || '', port: pg.port || '', psql: pg.psql || '', hasPassword: !!pg.password },
+  };
+}
+function saveSettings(b) {
+  const err = (msg) => ({ ok: false, msg });
+  const int = (v, lo, hi) => Number.isInteger(+v) && +v >= lo && +v <= hi ? +v : null;
+  const next = structuredClone(config);
+  for (const k of ['notify', 'autoCleanup', 'autoRestart', 'guardClaude', 'checkUpdates']) if (typeof b[k] === 'boolean') next[k] = b[k];
+  if (b.port != null) { const p = int(b.port, 1024, 65535); if (p == null) return err('Port must be a number from 1024 to 65535'); next.port = p; }
+  if (b.root != null) { if (b.root) next.root = String(b.root); else delete next.root; }
+  if (b.thresholds) {
+    const t = {}, lim = { warnFreePct: 99, criticalFreePct: 99, warnMinutes: 240, criticalMinutes: 240, alertMinutes: 240 };
+    for (const k in lim) { const v = int(b.thresholds[k] ?? config.thresholds[k], 1, lim[k]); if (v == null) return err(`${k} must be a whole number from 1 to ${lim[k]}`); t[k] = v; }
+    if (t.criticalFreePct >= t.warnFreePct) return err('"Critical" free % must be lower than "tight" free %');
+    if (t.criticalMinutes >= t.warnMinutes) return err('"Critical" minutes must be lower than "tight" minutes');
+    next.thresholds = t;
+  }
+  if (Array.isArray(b.guardCommands)) {
+    next.guardCommands = [];
+    for (const g of b.guardCommands) {
+      if (!g || !String(g.pattern || '').trim()) continue;
+      try { new RegExp(g.pattern); } catch { return err(`Not a valid pattern: ${g.pattern}`); }
+      const gb = +g.gb; if (!(gb > 0 && gb <= 64)) return err(`Memory for "${g.pattern}" must be between 0.1 and 64 GB`);
+      next.guardCommands.push({ pattern: String(g.pattern).slice(0, 300), label: String(g.label || g.pattern).slice(0, 80), gb });
+    }
+  }
+  if (Array.isArray(b.appGroups)) {
+    next.appGroups = [];
+    for (const g of b.appGroups) {
+      if (!g || !String(g.pattern || '').trim()) continue;
+      try { new RegExp(g.pattern, 'i'); } catch { return err(`Not a valid pattern: ${g.pattern}`); }
+      const name = String(g.name || '').trim().slice(0, 40);
+      if (!name) return err(`Give the group for "${g.pattern}" a name`);
+      next.appGroups.push({ pattern: String(g.pattern).slice(0, 300), name });
+    }
+  }
+  if (Array.isArray(b.extraCaches)) {
+    next.extraCaches = [];
+    for (const c of b.extraCaches) {
+      if (!c || !String(c.path || '').trim()) continue;
+      const bad = cachePathProblem(c.path);
+      if (bad) return err(`Cache folder "${c.path}" ${bad}`);
+      next.extraCaches.push({ path: String(c.path).trim().replace(/\/+$/, '').slice(0, 300), label: String(c.label || '').trim().slice(0, 60) });
+    }
+  }
+  if (Array.isArray(b.services)) {
+    const ids = new Set(); next.services = [];
+    for (const s of b.services) {
+      const id = String(s.id || s.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      if (!id) return err('Every server needs a name');
+      if (ids.has(id)) return err(`Two servers share the id "${id}"`); ids.add(id);
+      const port = int(s.port, 1, 65535), capMb = int(s.capMb, 256, 32768);
+      if (port == null) return err(`${s.name || id}: port must be a number`);
+      if (capMb == null) return err(`${s.name || id}: limit must be 256–32768 MB`);
+      if (!String(s.cwd || '').trim() || !String(s.cmd || '').trim()) return err(`${s.name || id}: folder and command are required`);
+      const old = config.services.find((x) => x.id === s.id);
+      let env = old?.env; // not sent = keep what was saved
+      if (s.env && typeof s.env === 'object') {
+        env = {};
+        for (const [k, v] of Object.entries(s.env)) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) return err(`${s.name || id}: "${k}" is not a valid environment variable name`);
+          env[k] = String(v).slice(0, 4000);
+        }
+      }
+      next.services.push({ id, name: String(s.name || id), cwd: String(s.cwd).trim(), port, capMb, kind: ['node', 'java', 'other'].includes(s.kind) ? s.kind : 'other', cmd: String(s.cmd).trim(), ...(env && Object.keys(env).length ? { env } : {}) });
+    }
+  }
+  if (Array.isArray(b.profiles)) {
+    const valid = new Set(next.services.map((s) => s.id)), ids = new Set(); next.profiles = [];
+    for (const p of b.profiles) {
+      const name = String(p.name || '').trim(); if (!name) continue;
+      let id = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'profile';
+      while (ids.has(id)) id += '-2'; ids.add(id);
+      next.profiles.push({ id, name, services: (p.services || []).filter((x) => valid.has(x)) });
+    }
+  } else next.profiles = next.profiles.map((p) => ({ ...p, services: p.services.filter((x) => next.services.some((s) => s.id === x)) }));
+  if (b.postgres) {
+    if (b.postgres.off) next.postgres = false;
+    else {
+      const pg = { ...(config.postgres || {}) };
+      for (const k of ['user', 'db', 'psql']) { const v = String(b.postgres[k] ?? '').trim(); if (v) pg[k] = v; else delete pg[k]; }
+      const pp = String(b.postgres.port ?? '').trim(); if (pp) { if (int(pp, 1, 65535) == null) return err('Postgres port must be a number'); pg.port = +pp; } else delete pg.port;
+      if (b.postgres.clearPassword) delete pg.password; else if (b.postgres.password) pg.password = String(b.postgres.password);
+      next.postgres = pg;
+    }
+  }
+  const updatesWas = config.checkUpdates !== false;
+  config = next; saveConfig(); cacheCache.t = 0;
+  if ((next.checkUpdates !== false) !== updatesWas) checkForUpdate();
+  const portChanged = (next.port || 7777) !== PORT && !process.env.PORT;
+  if (!portChanged) return { ok: true, msg: 'Settings saved' };
+  // move to the new port: update the Claude hooks if they're connected, then restart
+  for (const [agent, h] of Object.entries(agentHooks())) if (h.guard || h.prompt || h.statusLine) hookInstaller()(false, next.port, agent);
+  setTimeout(() => restartSelf(), 300);
+  return { ok: true, msg: `Saved. DevMon is restarting on port ${next.port}…`, restartUrl: `http://localhost:${next.port}/` };
+}
+function restartSelf() {
+  // under launchd (KeepAlive) exiting is enough; otherwise start a fresh copy first
+  if (!/devmon/.test(process.env.XPC_SERVICE_NAME || '') && !process.env.DEVMON_SUPERVISED) {
+    const out = fs.openSync(path.join(LOG_DIR, 'server.log'), 'a');
+    spawn(process.execPath, [__filename], { detached: true, stdio: ['ignore', out, out], env: process.env }).unref();
+  }
+  server.close(); setTimeout(() => process.exit(0), 200);
+}
+
+// ---------- update check (once a day, GitHub releases; off with "checkUpdates": false) ----------
+let updateInfo = null;
+const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); return false; };
+function checkForUpdate() {
+  if (config.checkUpdates === false) { updateInfo = null; return; }
+  let repo; try { repo = (require('./package.json').repository.url.match(/github\.com\/([^/]+\/[^/.]+)/) || [])[1]; } catch {}
+  if (!repo) return;
+  require('https').get({ host: 'api.github.com', path: `/repos/${repo}/releases/latest`, headers: { 'User-Agent': 'devmon-update-check', Accept: 'application/vnd.github+json' }, timeout: 10000 }, (res) => {
+    let body = ''; res.on('data', (c) => (body += c)); res.on('end', () => {
+      try { const r = JSON.parse(body); const v = String(r.tag_name || '').replace(/^v/, ''); updateInfo = /^\d+\.\d+\.\d+$/.test(v) && newer(v, VERSION) ? { version: v, url: r.html_url } : null; } catch {}
+    });
+  }).on('error', () => {}).on('timeout', function () { this.destroy(); });
 }
 
 // ---------- http ----------
@@ -842,10 +1196,18 @@ function readBody(req) {
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
+    // DNS-rebinding guard: a hostile site that points its own domain at 127.0.0.1 still sends its domain as Host.
+    const host = String(req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
+    if (!['localhost', '127.0.0.1', '::1'].includes(host)) return send(res, 403, { ok: false, msg: 'forbidden host' });
     if (req.method === 'GET') {
       if (url.pathname === '/') return send(res, 200, fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'), 'text/html; charset=utf-8');
       if (url.pathname === '/favicon.ico') return send(res, 204, '');
-      if (url.pathname === '/api/stats') { if (!snap) await sample(); return send(res, 200, snap); }
+      if (url.pathname === '/api/config') return send(res, 200, settingsView());
+      if (url.pathname === '/api/stats') {
+        if (url.searchParams.get('client') === 'bar') Object.assign(BAR, { t: Date.now(), notify: url.searchParams.get('notify') || 'unknown' });
+        if (!snap) await sample();
+        return send(res, 200, snap);
+      }
       if (url.pathname === '/api/caches') return send(res, 200, await caches(url.searchParams.has('refresh')));
       if (url.pathname === '/api/sessions') return send(res, 200, sessions());
       if (url.pathname === '/api/databases') return send(res, 200, await databases());
@@ -855,7 +1217,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (url.pathname === '/api/range') return send(res, 200, rangeHistory(url.searchParams.get('r')));
       if (url.pathname === '/api/events') return send(res, 200, EVENTS.slice().reverse());
-      if (url.pathname === '/api/chrome/tabs') { try { return send(res, 200, await chromeTabs()); } catch (e) { return send(res, 200, { error: e.message }); } }
+      if (url.pathname === '/api/chrome/tabs' || url.pathname === '/api/browser/tabs') { try { return send(res, 200, await browserTabs(url.searchParams.get('app'))); } catch (e) { return send(res, 200, { error: e.message }); } }
       if (url.pathname === '/api/claude/statusline') return send(res, 200, statusLineText(+url.searchParams.get('pid')), 'text/plain; charset=utf-8');
       if (url.pathname === '/api/log') {
         const s = config.services.find((x) => x.id === url.searchParams.get('id'));
@@ -869,8 +1231,8 @@ const server = http.createServer(async (req, res) => {
       // Custom header => cross-origin requests need a preflight we never answer. Blocks other websites.
       if (req.headers['x-devmon'] !== '1') return send(res, 403, { ok: false, msg: 'forbidden' });
       const b = await readBody(req);
-      if (url.pathname === '/api/claude/pretool') { HOOK_CALLS.pretool++; HOOK_CALLS.lastPretool = Date.now(); const d = preToolDecision(b, +url.searchParams.get('pid')); return send(res, 200, d ? JSON.stringify(d) : '', 'application/json'); }
-      if (url.pathname === '/api/claude/prompt') { HOOK_CALLS.prompt++; HOOK_CALLS.lastPrompt = Date.now(); const d = promptContext(+url.searchParams.get('pid')); return send(res, 200, d ? JSON.stringify(d) : '', 'application/json'); }
+      if (url.pathname === '/api/claude/pretool') { HOOK_CALLS.pretool++; HOOK_CALLS.lastPretool = Date.now(); const ag = url.searchParams.get('agent') || 'claude'; return send(res, 200, forAgent(ag, 'guard', preToolDecision(b, +url.searchParams.get('pid'), ag)), 'application/json'); }
+      if (url.pathname === '/api/claude/prompt') { HOOK_CALLS.prompt++; HOOK_CALLS.lastPrompt = Date.now(); const ag = url.searchParams.get('agent') || 'claude'; return send(res, 200, forAgent(ag, 'prompt', promptContext(+url.searchParams.get('pid'))), 'application/json'); }
       const routes = {
         '/api/kill': () => kill(b.pid, b.force),
         '/api/kill-group': () => killGroup(b.group),
@@ -881,14 +1243,17 @@ const server = http.createServer(async (req, res) => {
         '/api/service/stop': () => stopService(b.id),
         '/api/service/restart': () => restartService(b.id),
         '/api/service/adopt': () => adoptService(b.id),
-        '/api/claude/install': async () => require('./claude/install-hooks.js')(!!b.remove),
+        '/api/test-notification': async () => { notify('Test notification. Click it to open the dashboard.'); return { ok: true, msg: `Sent (via ${notifyVia()}).` }; },
+        '/api/claude/install': async () => hookInstaller()(!!b.remove, PORT, b.agent || 'claude'),
+        '/api/config': async () => saveSettings(b),
         '/api/service/cap': async () => {
           const s = config.services.find((x) => x.id === b.id); const v = Math.round(+b.capMb);
           if (!s || !(v >= 256 && v <= 8192)) return { ok: false, msg: 'Limit must be 256–8192 MB' };
           s.capMb = v; saveConfig(); return { ok: true, msg: `${s.name}: limit set to ${v} MB (applies on next start)` };
         },
         '/api/profile': () => applyProfile(b.id),
-        '/api/chrome/close': async () => { try { return await closeTabs(b.ids); } catch (e) { return { ok: false, msg: e.message }; } },
+        '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
+        '/api/chrome/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/events/clear': async () => { EVENTS = []; fs.writeFileSync(EVENTS_FILE, ''); return { ok: true, msg: 'Cleared' }; },
         '/api/settings': async () => {
           if (typeof b.autoCleanup === 'boolean') config.autoCleanup = b.autoCleanup;
@@ -904,6 +1269,23 @@ const server = http.createServer(async (req, res) => {
   } catch (e) { send(res, 500, { ok: false, msg: e.message }); }
 });
 
-let sampling = false;
-setInterval(async () => { if (sampling) return; sampling = true; try { await sample(); } catch (e) { console.error(e); } sampling = false; }, 5000);
-server.listen(PORT, '127.0.0.1', () => { console.log(`DevMon → http://localhost:${PORT}  (settings: ${CONFIG_FILE})`); sample().catch(console.error); });
+// ---------- start (only when run directly: `node server.js`, the login item, `devmon run`) ----------
+function start() {
+  let sampling = false;
+  setInterval(async () => { if (sampling) return; sampling = true; try { await sample(); } catch (e) { console.error(e); } sampling = false; }, 5000);
+  setTimeout(checkForUpdate, 15000).unref(); setInterval(checkForUpdate, 24 * 3600 * 1000).unref();
+  server.on('error', (e) => {
+    if (e.code !== 'EADDRINUSE') throw e;
+    console.error(`DevMon: port ${PORT} is already in use${/devmon/.test(process.env.XPC_SERVICE_NAME || '') || process.env.DEVMON_SUPERVISED ? '' : ' (is DevMon already running? Open http://localhost:' + PORT + ')'}. Set another with PORT=… or "port" in ${CONFIG_FILE}.`);
+    process.exit(1);
+  });
+  server.listen(PORT, '127.0.0.1', () => { console.log(`DevMon → http://localhost:${PORT}  (settings: ${CONFIG_FILE})`); sample().catch(console.error); });
+}
+if (require.main === module) start();
+
+// for tests (test/*.test.js); requiring this file does not start the server
+module.exports = {
+  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, promptContext, statusLineText, level, newer,
+  settingsView, saveSettings, CONFIG_FILE, STATE_DIR,
+  getConfig: () => config, setSnapshot: (s) => { snap = s; },
+};
