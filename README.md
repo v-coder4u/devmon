@@ -1,95 +1,195 @@
 # DevMon
 
-**Keep a Mac with 8–16 GB of memory usable while it runs dev servers and AI coding agents.**
+[![test](https://github.com/v-coder4u/devmon/actions/workflows/test.yml/badge.svg)](https://github.com/v-coder4u/devmon/actions/workflows/test.yml)
 
-Run a Next.js app, a Spring Boot backend, Chrome and two Claude Code sessions at once, and the Mac starts swapping. Then something gets killed: usually the dev server or the Claude session you were in the middle of. DevMon watches memory, predicts when it will run out, and steps in before it does.
+**Keep a Mac or Linux machine with 8–16 GB of memory usable while it runs dev servers and AI coding agents.**
 
-It is a single Node.js file with no dependencies. It runs only on your own machine, listens only on `127.0.0.1`, and sends nothing anywhere.
+Run a frontend dev server, a backend, a browser full of tabs and two AI coding sessions at once, and the machine starts swapping. Then something gets killed: usually the dev server or the Claude session you were in the middle of. DevMon watches memory, warns you before it runs out, tells you what to stop, and keeps your coding agent from starting a 3 GB build at the worst moment.
 
-![DevMon dashboard: memory is getting tight, with a forecast, dev servers and their memory limits](docs/screenshot.png)
+```sh
+npx devmon-mac            # try it: opens http://localhost:7777
+```
+
+![DevMon dashboard: a memory gauge at 21% free, a "Do this now" list with buttons, and the dev servers with their memory limits](docs/screenshot.png)
 
 <sub>Screenshot from the demo, with made-up data. Run <code>node docs/demo/demo-server.js</code> to click around it yourself.</sub>
 
 ## What it does
 
-- **Forecasts memory.** It tracks memory use and memory pressure, and estimates how many minutes are left at the current rate. You get a macOS notification before it runs out.
-- **Manages dev servers.** Servers you start yourself are found automatically. Save one, and DevMon can start it with a memory limit (`--max-old-space-size` for Node, `-Xmx` for Java). Profiles switch between sets of servers, starting them one at a time. If a server keeps growing past its limit, DevMon can restart it automatically.
-- **Guards Claude Code** (optional hooks):
-  - When memory is low, Claude is stopped from starting builds, test suites or dev servers. It gets a short explanation of what to free first.
-  - A note is added to your prompts when memory is tight, or when the session itself has grown large.
-  - A status line shows memory, this chat's size and which dev servers are running.
-- **Explains crashes.** When a dev server or Claude session disappears, DevMon checks whether macOS killed it for memory and saves the state just before. For Claude sessions it also gives you a `claude --resume` command.
-- **Finds leaks.** Processes that grow fast over 10 minutes are flagged.
-- **Shows where memory goes.** Usage is broken down by app group (Chrome, IDEs, Docker, MCP servers, test workers, …), with leftover Playwright browsers, duplicate Chrome tabs, Next.js caches, and Postgres, Redis and Docker usage.
-- **Menu-bar icon.** Shows memory % in colour. Clicking it shows sessions, servers and the last crash.
+**Tells you before memory runs out, and what to do about it.**
+A gauge shows how much memory is free and where the current trend leads. Under it, a "Do this now" list names the things that would free the most, each with a button: compact a Claude session that keeps growing, restart a leaking dev server, stop leftover test browsers or idle build daemons, close browser tabs. You get a desktop notification before things get critical.
+
+**Keeps your coding agent from making it worse.**
+With the optional hooks, Claude Code, Codex and Gemini CLI can't start builds, test suites or dev servers while memory is low. The agent is told why and what to free first. It still runs the command if you tell it to. Claude Code also gets a status line with memory and the chat's size.
+
+**Runs your dev servers with a memory limit.**
+Servers you start yourself are found automatically, whatever the stack. Save one, and DevMon starts it with a cap (`--max-old-space-size` for Node, `-Xmx` for Java), restarts it if it keeps growing past the cap, and switches between sets of servers with profiles.
+
+**Explains crashes.**
+When a dev server or Claude session disappears, DevMon checks whether the system killed it for memory and saves what was running just before. For a Claude session it gives you the `claude --resume` command to get it back.
+
+**Shows where memory and disk go.**
+Memory per app (browsers, IDEs, Docker, simulators, MCP servers, test workers, …), processes growing fast, open tabs per browser, Postgres and Docker, and caches you can clear, each with a plain explanation of what clearing it costs.
+
+**Works the way you do.**
+Light and dark themes, a layout you can reorder and hide ("Arrange" in the header), keyboard shortcuts (`?` lists them), and a menu-bar icon on macOS that shows memory in colour.
+
+<details>
+<summary>Stacks, commands and caches it knows</summary>
+
+- **Dev servers:** Next.js, Vite, Nuxt, Astro, Remix, SvelteKit, Angular, Spring Boot, Django, FastAPI, Flask, Rails, Laravel, Phoenix, ASP.NET, Flutter, Vapor, Go, Rust, Bun, Deno and others. Anything listening on a port from a folder with a project file (package.json, pom.xml, Cargo.toml, go.mod, …) is found.
+- **Commands the guard holds back:** npm/pnpm/yarn/bun builds and dev servers, Maven, Gradle, sbt, Cargo, Go, .NET, Swift, Xcode, Flutter, Bazel, pytest, Jest/Vitest, RSpec, PHPUnit, mix, `tsc`, Docker builds, plus any you add.
+- **Agent sessions listed:** Claude Code, Codex, Gemini CLI, Aider, opencode and other terminal agents.
+- **Project caches:** Next.js, Vite, Turborepo, Parcel, Angular, Nuxt, SvelteKit, Rust `target`, Gradle, Elixir `_build`, Swift `.build`, Flutter/Dart, Laravel, Rails, mypy, Ruff. A cache is never cleared while its project's server is running.
+- **Shared caches:** npm, Yarn, pnpm, Bun, Deno, pip, uv, Hugging Face, Go, Gradle, Maven, Cargo, NuGet, Composer, CocoaPods, pub, Xcode DerivedData, Homebrew and browser caches, plus any folders you add.
+
+</details>
 
 ## Install
 
-Requires macOS and Node.js 18+. The menu-bar icon also needs `swiftc` (`xcode-select --install`).
+Needs macOS or Linux and Node.js 20 or newer. Nothing else.
 
 ```sh
-# try it now (opens http://localhost:7777)
-npx devmon-mac
-
-# start at login, with the menu-bar icon, and optionally connect Claude Code
-npx devmon-mac install
+npx devmon-mac             # run it now
+npx devmon-mac install     # start at login, and choose which coding agents to connect
 ```
 
 Or from a clone:
 
 ```sh
 git clone https://github.com/v-coder4u/devmon.git && cd devmon
-node server.js          # foreground, http://localhost:7777
-./install.sh            # start at login + menu-bar icon
+node server.js             # run it now
+./install.sh               # start at login
 ```
 
-To remove it: `npx devmon-mac uninstall`, or `./uninstall.sh`. This removes the login items and DevMon's Claude Code hooks. Your settings stay in `~/.devmon`.
+- **macOS:** the menu-bar icon is built during install and needs `swiftc` (`xcode-select --install`).
+- **Linux:** install sets up a systemd user service. Notifications use `notify-send`. Crash explanations read the kernel log (`journalctl -k`), which may need your user in the `systemd-journal` or `adm` group. The menu-bar icon, the browser tabs panel and "purge cached memory" are macOS-only.
 
-## Claude Code
+Something not working? `npx devmon-mac doctor` checks everything DevMon depends on and prints the command that fixes each problem.
+
+To remove it: `npx devmon-mac uninstall` (or `./uninstall.sh`). That removes the login items and DevMon's hooks from every coding agent. Your settings stay in `~/.devmon`.
+
+## Coding agents
 
 ```sh
-npx devmon-mac hooks            # or: node claude/install-hooks.js
-npx devmon-mac hooks --remove
+npx devmon-mac hooks all        # every agent installed here
+npx devmon-mac hooks            # just Claude Code
+npx devmon-mac hooks codex      # just Codex
+npx devmon-mac hooks gemini     # just Gemini CLI
+npx devmon-mac hooks codex --remove
 ```
 
-This adds a `PreToolUse` hook (for Bash), a `UserPromptSubmit` hook and a status line to `~/.claude/settings.json`. A backup is saved first. If you already have your own status line, DevMon leaves it alone. You can also click **Connect Claude Code** on the dashboard.
+You can also connect and disconnect them from the dashboard.
 
-The hooks fail open: if DevMon isn't running, they print nothing and Claude carries on as usual. To run a blocked command anyway, tell Claude to run it anyway; it will prefix the command with `DEVMON_FORCE=1`.
+| Agent | Settings file | Holds back heavy commands | Adds a note to your prompt | Status line |
+|---|---|---|---|---|
+| Claude Code | `~/.claude/settings.json` | `PreToolUse` (Bash) | `UserPromptSubmit` | yes |
+| Codex | `~/.codex/hooks.json` | `PreToolUse` (Bash) | `UserPromptSubmit` | — |
+| Gemini CLI | `~/.gemini/settings.json` | `BeforeTool` (`run_shell_command`) | `BeforeAgent` | — |
 
-![What crashed and the Claude Code guard: a session macOS killed for memory, with a resume command, and builds that were held back](docs/claude-guard.png)
+- Each file is backed up first, and everything else in it is kept, including a Claude status line you already have.
+- **Codex** only runs new hooks after you trust them: open Codex and run `/hooks` once.
+- The hooks never get in the way when DevMon is off: if it isn't running, every command goes ahead.
+- To run a held-back command anyway, tell the agent to run it anyway. It prefixes the command with `DEVMON_FORCE=1`.
+
+![What crashed and the coding-agent guard: a session the system killed for memory, with a resume command, and builds that were held back](docs/claude-guard.png)
+
+### Any other tool
+
+For tools without hooks (Cursor, Aider, Makefiles, git hooks, your own scripts), put `devmon guard` in front of the command:
+
+```sh
+devmon guard -- npm run build             # runs it, or stops with the reason when memory is too low
+devmon guard 'make test && make e2e'      # one argument is run as a shell command line
+devmon guard --check -- ./gradlew build   # only check: exit 0 = fine, 2 = held back
+devmon guard --force -- npm run build     # skip the check
+
+devmon status                             # memory, running servers and agent sessions
+devmon status --json                      # the same, for scripts and status bars
+```
+
+`guard` uses the same rules as the agent hooks, passes on the command's exit code, and never blocks when DevMon isn't running. In a Makefile: `build: ; devmon guard -- ./gradlew build`. If you only use npx, write `npx devmon-mac guard …`.
+
+## When memory counts as low
+
+DevMon uses the share of memory that is free or can be freed quickly (cached files included), the same measure macOS uses for memory pressure.
+
+| | Free memory | or runs out in | What happens |
+|---|---|---|---|
+| Fine | over 25% | | Nothing. The trend is shown but never alarms. |
+| Tight | under 25% | under 20 min | The gauge turns amber and "Do this now" appears. |
+| Critical | under 12% | under 5 min | The gauge turns red. |
+
+You get a notification (at most one every 5 minutes), and coding agents are held back from heavy commands, once free memory is under 12% or runs out in under 10 minutes. A command is also held back when it needs more memory than is available (a 2.5 GB build with 2 GB free) and free memory is under 30%.
+
+A trend only counts once free memory is already getting low, so a short spike while plenty is free doesn't raise an alarm. Every number here can be changed in Settings.
+
+## Questions
+
+**Does DevMon itself use much memory?**
+The server uses about 180 MB and around 2% of one CPU core; it takes a reading every 5 seconds. The macOS menu-bar icon uses about 25 MB.
+
+**Does it send anything anywhere?**
+No. It only listens on `127.0.0.1`. Its one internet request is a once-a-day check for a newer release on GitHub, which sends nothing about you or your machine. Turn it off in Settings.
+
+**Will it stop something I care about?**
+Only when you click Stop, or confirm a bulk action. The one exception is the optional auto-cleanup, which stops leftover Playwright browsers and test workers whose parent has already exited, and never touches your dev servers or agent sessions.
+
+**Can a website trigger actions through it?**
+No. Every action needs an `X-DevMon` header that other sites can't send, and requests addressed to any host other than `localhost` / `127.0.0.1` are refused, which also blocks DNS rebinding.
+
+**Windows?**
+Not yet.
+
+**Why is it called `devmon-mac` if it runs on Linux?**
+It started on the Mac. The package name stays so existing installs keep working.
 
 ## Configuration
 
-Settings live in `~/.devmon/config.json`. Change the location with `DEVMON_HOME`. The file is created on first run, and the dashboard writes to it when you save a server, change a limit or flip a setting. See [`config.example.json`](config.example.json).
+Everything is editable in the dashboard under **Settings**: servers (with their environment variables), profiles, thresholds, guarded commands, app groups, caches, the port and the Postgres login. Invalid values are rejected with a message.
+
+Settings live in `~/.devmon/config.json` (move them with `DEVMON_HOME`). You can edit the file directly and restart DevMon; see [`config.example.json`](config.example.json).
+
+<details>
+<summary>All settings</summary>
 
 | Key | Meaning |
 |---|---|
 | `services[]` | Servers DevMon can start: `id`, `name`, `cwd` (absolute or `~/…`), `port`, `capMb`, `kind` (`node` / `java` / `other`), `cmd` (`{cap}` is replaced by `capMb`), optional `env` |
 | `profiles[]` | Named sets of service ids |
-| `guardClaude` | Let the hook block heavy commands when memory is low (default `true`) |
-| `notify` | macOS notifications (default `true`) |
-| `autoCleanup` | When memory is critical, stop orphaned Playwright browsers and test workers (default `false`) |
+| `guardClaude` | Hold back heavy commands from coding agents when memory is low (default `true`) |
+| `notify` | Desktop notifications (default `true`) |
+| `port` | Dashboard and API port (default `7777`). Changing it in Settings restarts DevMon on the new port and updates the agent hooks; the menu-bar icon follows on its own |
+| `checkUpdates` | Daily check for a newer release on GitHub (default `true`) |
+| `autoCleanup` | When memory is critical, stop leftover Playwright browsers and test workers (default `false`) |
 | `autoRestart` | Restart a server that is well over its limit and still growing (default `false`) |
 | `postgres` | Optional `user`, `db`, `password`, `port`, `psql` for the Postgres panel. `psql` is found automatically. `false` hides the panel |
-| `root` | Optional folder to scan for `.next` caches |
+| `thresholds` | `warnFreePct` 25, `criticalFreePct` 12, `warnMinutes` 20, `criticalMinutes` 5, `alertMinutes` 10 (see [When memory counts as low](#when-memory-counts-as-low)) |
+| `guardCommands[]` | Extra commands to hold back, e.g. `{ "pattern": "\\bmake release\\b", "label": "a release build", "gb": 2 }`. `pattern` is a regular expression |
+| `appGroups[]` | Your own "By app" groups, checked before the built-in ones: `{ "pattern": "acme-agent\|acme-sync", "name": "Acme tools" }` (regular expression, case-insensitive) |
+| `extraCaches[]` | Your own caches to offer for clearing: `{ "path": "~/.cache/acme", "label": "Acme cache" }`. A `~/…` path is one shared folder; a plain path like `.acme-cache` is looked for in every project. Paths that could be a home or system folder are refused |
+| `root` | Optional folder to scan for project caches. Without it, DevMon scans the folders of your dev servers |
 
-Environment variables: `PORT` (default `7777`), `DEVMON_HOME`, `DEVMON_ROOT`.
+Environment variables: `PORT` (overrides `port`), `DEVMON_HOME`, `DEVMON_ROOT`, `CLAUDE_SETTINGS` (another Claude settings file, for testing).
 
-## What DevMon will and won't do
+</details>
 
-- It only stops processes you start or confirm in the dashboard, plus (if `autoCleanup` is on) orphaned Playwright browsers and test workers, meaning those whose parent has already exited.
-- Every action that changes something is a POST that requires an `X-DevMon` header. Other websites can't trigger it from your browser.
-- "Purge cached memory" runs `sudo -n purge` and only works if you've allowed that without a password. It never asks for your password.
-- The Chrome tabs panel uses AppleScript. macOS asks for Automation permission the first time you use it.
+## Good to know
+
+- "Purge cached memory" runs `sudo -n purge`, which only works if you've allowed that without a password. DevMon never asks for your password.
+- The browser tabs panel (macOS) uses AppleScript. macOS asks for Automation permission the first time, once per browser.
 
 ## Development
 
-There are no dependencies and no build step. Edit `server.js` or `index.html` and restart the server (or just reload the page, for `index.html`).
+No dependencies and no build step. Edit `server.js` and restart it, or edit `index.html` and reload the page.
 
-- `npm run check` runs a syntax check on all scripts.
-- `node docs/demo/demo-server.js` serves the dashboard with made-up data on port 7790, for UI work and screenshots. Nothing on your Mac is read or changed.
-- `PORT=7788 DEVMON_HOME=/tmp/devmon-test node server.js` runs a second, separate copy. Add `DEVMON_SIMULATE_FREE=8` to fake low memory, which makes the Claude hooks fire.
+- `npm test` runs the tests with Node's built-in runner. They use throwaway folders, so they never touch your DevMon settings or your agents' settings files.
+- `npm run check` checks the syntax of every script.
+- `node docs/demo/demo-server.js` serves the dashboard with made-up data on port 7790, for UI work and screenshots. Nothing on your machine is read or changed.
+- `PORT=7788 DEVMON_HOME=/tmp/devmon-test node server.js` runs a second, separate copy. Add `DEVMON_SIMULATE_FREE=8` to fake low memory and make the hooks fire.
+
+Issues and pull requests are welcome. [CLAUDE.md](CLAUDE.md) describes how the code fits together.
 
 ## License
 
-MIT
+[MIT](LICENSE)

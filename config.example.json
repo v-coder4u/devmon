@@ -3,6 +3,20 @@
   "autoRestart": false,
   "guardClaude": true,
   "notify": true,
+  "thresholds": {
+    "warnFreePct": 25,
+    "criticalFreePct": 12,
+    "warnMinutes": 20,
+    "criticalMinutes": 5,
+    "alertMinutes": 10
+  },
+  "guardCommands": [
+    {
+      "pattern": "\\bmake (all|release)\\b",
+      "label": "a make build",
+      "gb": 2
+    }
+  ],
   "services": [
     {
       "id": "api",
@@ -24,8 +38,19 @@
     }
   ],
   "profiles": [
-    { "id": "full", "name": "API + web", "services": ["api", "web"] },
-    { "id": "none", "name": "Stop all", "services": [] }
+    {
+      "id": "full",
+      "name": "API + web",
+      "services": [
+        "api",
+        "web"
+      ]
+    },
+    {
+      "id": "none",
+      "name": "Stop all",
+      "services": []
+    }
   ],
   "postgres": {}
 }

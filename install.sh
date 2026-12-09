@@ -1,6 +1,7 @@
 #!/bin/sh
-# Installs DevMon to start at login: the web server (port 7777) + the menu-bar icon.
+# Installs DevMon to start at login: the web server (port 7777, or "port" in config.json) + the menu-bar icon.
 # Undo with: ./uninstall.sh
+if [ "$(uname)" = "Linux" ]; then exec node "$(cd "$(dirname "$0")" && pwd)/bin/devmon.js" install; fi
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 NODE="$(command -v node)"
@@ -9,7 +10,8 @@ APP="$DIR/menubar/DevMonBar.app"
 # same rule as server.js: DEVMON_HOME, else this folder if it already has a config.json, else ~/.devmon
 if [ -n "$DEVMON_HOME" ]; then STATE="$DEVMON_HOME"; elif [ -f "$DIR/config.json" ]; then STATE="$DIR"; else STATE="$HOME/.devmon"; fi
 LOGS="$STATE/logs"
-[ -n "$NODE" ] || { echo "Node.js 18+ is needed: https://nodejs.org"; exit 1; }
+PORT=$("$NODE" -e 'try{console.log(+JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).port||7777)}catch{console.log(7777)}' "$STATE/config.json" 2>/dev/null || echo 7777)
+[ -n "$NODE" ] || { echo "Node.js 20+ is needed: https://nodejs.org"; exit 1; }
 mkdir -p "$AGENTS" "$APP/Contents/MacOS" "$LOGS"
 
 BAR=1
@@ -29,6 +31,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSUIElement</key><true/>
 </dict></plist>
 EOF
+# sign the bundle (ad hoc) so macOS lets it post notifications as DevMonBar
+[ "$BAR" = 1 ] && codesign --force --sign - "$APP" >/dev/null 2>&1
 
 write_agent() { # label, program args (xml)
   cat > "$AGENTS/$1.plist" <<EOF
@@ -49,16 +53,22 @@ EOF
 }
 
 # stop a copy started by hand so the agent can take the port
-PIDS=$(lsof -tiTCP:7777 -sTCP:LISTEN 2>/dev/null || true); [ -n "$PIDS" ] && kill $PIDS && sleep 1
+PIDS=$(lsof -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null || true); [ -n "$PIDS" ] && kill $PIDS && sleep 1
 
 write_agent local.devmon.server "<string>$NODE</string><string>$DIR/server.js</string>"
-[ "$BAR" = 1 ] && write_agent local.devmon.bar "<string>$APP/Contents/MacOS/DevMonBar</string>"
-if command -v claude >/dev/null 2>&1 || [ -d "$HOME/.claude" ]; then
+# The menu-bar app is started through \`open\` (-W waits while it runs, so launchd keeps it alive):
+# macOS only lets apps started that way post notifications. Stop an older copy first so the new build runs.
+if [ "$BAR" = 1 ]; then
+  launchctl bootout "gui/$(id -u)/local.devmon.bar" 2>/dev/null || true
+  pkill -f "DevMonBar.app/Contents/MacOS/DevMonBar" 2>/dev/null || true; sleep 1
+  write_agent local.devmon.bar "<string>/usr/bin/open</string><string>-W</string><string>-a</string><string>$APP</string><string>--stderr</string><string>$LOGS/local.devmon.bar.log</string><string>--args</string><string>$STATE</string>"
+fi
+if [ -d "$HOME/.claude" ] || [ -d "$HOME/.codex" ] || [ -d "$HOME/.gemini" ] || command -v claude >/dev/null 2>&1; then
   if [ -t 0 ]; then
-    printf "Connect Claude Code (status line + low-memory guard)? [Y/n] "; read -r ans || ans=n
-    case "$ans" in [nN]*) ;; *) "$NODE" "$DIR/claude/install-hooks.js";; esac
+    printf "Connect your coding agents (Claude Code / Codex / Gemini CLI: low-memory guard)? [Y/n] "; read -r ans || ans=n
+    case "$ans" in [nN]*) ;; *) "$NODE" "$DIR/claude/install-hooks.js" all;; esac
   else
-    echo "To connect Claude Code later: node \"$DIR/claude/install-hooks.js\""
+    echo "To connect your coding agents later: node \"$DIR/claude/install-hooks.js\" all"
   fi
 fi
-echo "Done. DevMon runs at login: http://localhost:7777$([ "$BAR" = 1 ] && echo ' and a memory % icon in the menu bar')."
+echo "Done. DevMon runs at login: http://localhost:$PORT$([ "$BAR" = 1 ] && echo ' and a memory % icon in the menu bar')."
