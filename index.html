@@ -17,7 +17,7 @@
   .big,.rw-num,nav.jump a b,.rw-pct{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-variant-numeric:tabular-nums;letter-spacing:-.02em}
   header{display:flex;align-items:center;gap:14px;padding:12px 22px;border-bottom:1px solid var(--line);position:sticky;top:0;background:color-mix(in srgb,var(--bg) 78%,transparent);-webkit-backdrop-filter:blur(14px) saturate(1.4);backdrop-filter:blur(14px) saturate(1.4);z-index:5}
   header h1{font-size:16px;margin:0;font-weight:650}
-  .pill{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
+  .pill{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;white-space:nowrap}
   .pill.ok{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}.pill.warn{background:color-mix(in srgb,var(--warn) 16%,transparent);color:var(--warn)}.pill.bad{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad)}
   .sp{flex:1}
   .mut,.sub{color:var(--mut);font-size:12px}
@@ -56,9 +56,13 @@
   .rw-do .item{display:flex;align-items:center;gap:12px;padding:8px 12px;border-radius:9px;background:var(--row)}
   .rw-do .item div{flex:1;min-width:0}.rw-do .item .sub{display:block}
   .rw-do h3{margin:0 0 2px;font-size:13px;font-weight:600;color:var(--mut)}
+  /* narrower than the one-line header: the section bar gets its own row under the buttons */
+  @media (max-width:1400px){
+    header{flex-wrap:wrap;row-gap:6px}
+    nav.jump{order:10;width:100%;flex-wrap:nowrap;overflow-x:auto;margin:0 -9px;scrollbar-width:none}
+  }
   @media (max-width:820px){
-    header{flex-wrap:wrap;gap:8px 12px;padding:10px 14px}
-    nav.jump{order:10;width:100%;flex-wrap:nowrap;overflow-x:auto;margin:0 -6px}
+    header{gap:8px 12px;padding:10px 14px}
     main{padding:12px 10px;gap:12px}
     .runway{padding:16px 14px}.rw-num{font-size:38px}
     .rw-do .item{flex-wrap:wrap}
@@ -102,12 +106,12 @@
   .scroll{max-height:520px;overflow:auto}
   input[type=search],input[type=number]{background:var(--inset);border:1px solid var(--line);color:var(--tx);border-radius:7px;padding:5px 8px;font:inherit;font-size:12px}
   input[type=search]{width:200px} input[type=number]{width:74px;text-align:right}
-  label.sw{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--soft-tx);cursor:pointer}
+  label.sw{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--soft-tx);cursor:pointer;white-space:nowrap}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:7px;box-shadow:0 0 calc(8px * var(--glow)) currentColor}
   .row{display:flex;gap:6px;align-items:center;justify-content:flex-end}
   .clickable{cursor:pointer}
   .blk{display:contents}.blk[hidden]{display:none}
-  nav.jump .arrange{background:none;border:1px dashed var(--btn-line);color:var(--mut);height:26px;margin-left:6px}
+  nav.jump .arrange{background:none;border:1px dashed var(--btn-line);color:var(--mut);height:26px;width:30px;padding:0;margin-left:4px;font-size:14px}
   nav.jump .arrange:hover{color:var(--tx);border-color:var(--acc)}
   .lay{list-style:none;margin:0;padding:0;display:grid;gap:6px}
   .lay li{display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;background:var(--row);transition:opacity .15s,border-color .15s}
@@ -694,7 +698,7 @@ function renderJump(d) {
     ['sec-history', 'History', ''], ['sec-apps', 'Apps', ''], ['sec-caches', 'Caches', cacheSum ? fmt(cacheSum) : ''], ['sec-procs', 'Processes', '']]
     .filter(([id]) => !$(id).closest('.blk')?.hidden)
     .sort(([a], [b]) => ($(a).compareDocumentPosition($(b)) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
-  $('jump').innerHTML = items.map((x) => link(...x)).join('') + '<button class="arrange" onclick="openArrange()" title="Reorder, hide or swap parts of this page">Arrange</button>';
+  $('jump').innerHTML = items.map((x) => link(...x)).join('') + '<button class="arrange" onclick="openArrange()" title="Arrange the page: reorder, hide or swap sections" aria-label="Arrange the page">⇅</button>';
 }
 
 // ---------- page layout: order, hidden and swapped blocks, remembered per browser ----------
