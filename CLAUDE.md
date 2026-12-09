@@ -49,4 +49,6 @@ DevMon is a local macOS memory/CPU monitor and dev-server manager for an 8 GB Ma
 
 Every hook script exits 0 and prints nothing if the server is down, so DevMon never blocks Claude when it is off. `claudeHooksInstalled()` checks `~/.claude/settings.json` for this folder's absolute `claude/<script>.sh` paths. It also accepts any path containing `devmon/claude/<script>.sh`.
 
+UI work: `node docs/demo/demo-server.js` serves the real `index.html` with made-up data on port 7790. If you add a field the page reads from `/api/stats`, add it to the demo's `stats()` too, or the demo will break. The README images (`docs/screenshot.png`, `docs/claude-guard.png`) were taken from the demo with headless Chrome; never take them from a real instance, because it shows real paths, processes and Claude prompts.
+
 Testing tips: run a second copy from a scratch folder (`PORT=7788 node server.js`, which creates a fresh generic `config.json` there). Set `DEVMON_SIMULATE_FREE=8` to fake low memory, which makes the pretool and prompt hooks fire.

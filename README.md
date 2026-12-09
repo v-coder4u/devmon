@@ -6,7 +6,9 @@ Run a Next.js app, a Spring Boot backend, Chrome and two Claude Code sessions at
 
 It is a single Node.js file with no dependencies. It runs only on your own machine, listens only on `127.0.0.1`, and sends nothing anywhere.
 
-<!-- screenshot: docs/screenshot.png -->
+![DevMon dashboard: memory is getting tight, with a forecast, dev servers and their memory limits](docs/screenshot.png)
+
+<sub>Screenshot from the demo, with made-up data. Run <code>node docs/demo/demo-server.js</code> to click around it yourself.</sub>
 
 ## What it does
 
@@ -54,6 +56,8 @@ This adds a `PreToolUse` hook (for Bash), a `UserPromptSubmit` hook and a status
 
 The hooks fail open: if DevMon isn't running, they print nothing and Claude carries on as usual. To run a blocked command anyway, tell Claude to run it anyway; it will prefix the command with `DEVMON_FORCE=1`.
 
+![What crashed and the Claude Code guard: a session macOS killed for memory, with a resume command, and builds that were held back](docs/claude-guard.png)
+
 ## Configuration
 
 Settings live in `~/.devmon/config.json`. Change the location with `DEVMON_HOME`. The file is created on first run, and the dashboard writes to it when you save a server, change a limit or flip a setting. See [`config.example.json`](config.example.json).
@@ -77,6 +81,14 @@ Environment variables: `PORT` (default `7777`), `DEVMON_HOME`, `DEVMON_ROOT`.
 - Every action that changes something is a POST that requires an `X-DevMon` header. Other websites can't trigger it from your browser.
 - "Purge cached memory" runs `sudo -n purge` and only works if you've allowed that without a password. It never asks for your password.
 - The Chrome tabs panel uses AppleScript. macOS asks for Automation permission the first time you use it.
+
+## Development
+
+There are no dependencies and no build step. Edit `server.js` or `index.html` and restart the server (or just reload the page, for `index.html`).
+
+- `npm run check` runs a syntax check on all scripts.
+- `node docs/demo/demo-server.js` serves the dashboard with made-up data on port 7790, for UI work and screenshots. Nothing on your Mac is read or changed.
+- `PORT=7788 DEVMON_HOME=/tmp/devmon-test node server.js` runs a second, separate copy. Add `DEVMON_SIMULATE_FREE=8` to fake low memory, which makes the Claude hooks fire.
 
 ## License
 

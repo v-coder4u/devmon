@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+// Serves the real dashboard (index.html) with made-up data, for screenshots and UI work.
+// Nothing on this Mac is read or changed. Run: node docs/demo/demo-server.js → http://localhost:7790
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+
+const PORT = +process.env.PORT || 7790;
+const PAGE = path.join(__dirname, '..', '..', 'index.html');
+const GB = 2 ** 30, MB = 2 ** 20, MIN = 60000;
+const H = '/Users/dev';
+
+// a little deterministic noise so charts look alive
+let seed = 7; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+const wave = (i, base, amp) => base + amp * Math.sin(i / 9) + amp * 0.4 * (rnd() - 0.5);
+
+function stats() {
+  const now = Date.now();
+  const total = 16 * GB;
+  const hist = Array.from({ length: 120 }, (_, i) => {
+    const climb = Math.max(0, i - 70) * 0.32; // memory starts climbing in the last few minutes
+    const mem = Math.min(97, wave(i, 71, 3) + climb);
+    return { t: now - (119 - i) * 5000, mem: Math.round(mem), cpu: Math.round(wave(i, 34, 14) + climb / 2), press: Math.round(Math.min(95, mem - 12)), avail: total * (1 - mem / 100) };
+  });
+  const p = (pid, name, group, rssMb, cpu, extra = {}) => ({ pid, ppid: 1, name, group, rss: rssMb * MB, cpu, etime: '01:12:40', mine: true, command: name, growth: null, idleMin: 0, ...extra });
+  const claude = [
+    p(41210, 'claude', 'Claude Code', 1720, 4.1, { cwd: `${H}/code/shop`, growth: 22, idleMin: 0, etime: '02:41:07', command: 'claude' }),
+    p(39877, 'claude', 'Claude Code', 640, 0.3, { cwd: `${H}/code/shop/api`, idleMin: 37, etime: '05:02:55', command: 'claude' }),
+  ];
+  const top = [
+    p(52001, 'java', 'Java / Spring', 1480, 12.5, { command: 'java -Xmx1024m -XX:+UseSerialGC -cp target/classes com.shop.ApiApplication', ports: ['8080'], xmx: '1024m', growth: 6 }),
+    claude[0],
+    p(53110, 'next-server (v15.1.0)', 'Next.js', 1310, 18.2, { command: 'next-server (v15.1.0)', ports: ['3000'], heapMb: 2048, growth: 31 }),
+    p(611, 'Google Chrome Helper (tab)', 'Chrome', 690, 3.4, { mine: true, command: 'Google Chrome Helper (Renderer) --type=renderer' }),
+    claude[1],
+    p(48820, 'Code Helper (Plugin)', 'Editors / IDE', 520, 1.2, { command: 'Code Helper (Plugin) --type=utility' }),
+    p(55302, 'chrome-headless-shell', 'Playwright browsers', 410, 0.0, { command: '~/Library/Caches/ms-playwright/chromium_headless_shell-1148/chrome-headless-shell --remote-debugging-pipe', etime: '03:10:22' }),
+    p(48711, 'tsserver.js', 'Node (other)', 380, 0.8, { command: 'node .../typescript/lib/tsserver.js' }),
+    p(399, 'WindowServer', 'macOS + other apps', 350, 6.1, { mine: false, command: '/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer -daemon' }),
+    p(44120, 'node', 'MCP servers', 210, 0.1, { command: 'node .../@playwright/mcp/cli.js' }),
+    p(1022, 'postgres', 'Postgres', 160, 0.2, { mine: false, command: '/opt/homebrew/opt/postgresql@16/bin/postgres -D /opt/homebrew/var/postgresql@16', ports: ['5432'] }),
+  ];
+  const services = [
+    { id: 'api', name: 'shop-api (Spring Boot)', label: 'api', port: 8080, capMb: 1024, cwd: '~/code/shop/api', exists: true, running: true, starting: false, managed: true, rss: 1480 * MB, cpu: 12.5, pids: [52001], growth: 6 },
+    { id: 'web', name: 'shop-web (Next.js)', label: 'web', port: 3000, capMb: 2048, cwd: '~/code/shop/web', exists: true, running: true, starting: false, managed: true, rss: 1310 * MB, cpu: 18.2, pids: [53110], growth: 31 },
+    { id: 'admin', name: 'admin (Next.js)', label: 'admin', port: 3001, capMb: 1536, cwd: '~/code/shop/admin', exists: true, running: false, starting: false, managed: false, rss: 0, cpu: 0, pids: [], growth: null },
+  ];
+  const detected = [
+    { id: 'auto-57001', name: 'docs-site (Node)', label: 'docs-site', port: 4321, ports: [4321], cwd: `${H}/code/docs-site`, project: `${H}/code/docs-site`, cmd: 'npm run dev', kind: 'node', detected: true, exists: true, running: true, starting: false, managed: false, capMb: null, rss: 290 * MB, cpu: 1.4, pids: [57001], growth: null },
+  ];
+  const groups = [['Java / Spring', 1480, 12.5, 1], ['Claude Code', 2360, 4.4, 2], ['Next.js', 1600, 19.6, 3], ['Chrome', 2150, 9.8, 24], ['Editors / IDE', 1240, 2.1, 9], ['macOS + other apps', 2900, 11, 410], ['Node (other)', 690, 1.5, 6], ['Playwright browsers', 410, 0, 1], ['MCP servers', 330, 0.2, 3], ['Postgres', 260, 0.3, 8]]
+    .map(([name, rss, cpu, count]) => ({ name, rss: rss * MB, cpu, count })).sort((a, b) => b.rss - a.rss);
+  const used = total * 0.86;
+  return {
+    t: now, host: 'demo-mac', demo: true,
+    mem: { total, used, app: 8.9 * GB, wired: 2.4 * GB, compressed: 2.5 * GB, cached: 1.6 * GB, compressedStored: 6.8 * GB, swapTotal: 3 * GB, swapUsed: 1.9 * GB, freePct: 21 },
+    cpu: { cores: [62, 48, 71, 35, 29, 22, 18, 12, 40, 33], avg: 37, load: [4.12, 3.6, 3.01] },
+    disk: { total: 494 * GB, used: 391 * GB, avail: 103 * GB },
+    forecast: { availSlopeMbMin: -164, minutesLeft: 14 },
+    top, claude,
+    leaks: [top[2], claude[0]],
+    orphans: [top[6]],
+    groups, services, detected,
+    autoCleanup: false, notifyOn: true, autoRestart: true, guardClaude: true,
+    profiles: [{ id: 'full', name: 'API + web', services: ['api', 'web'] }, { id: 'admin', name: 'API + admin', services: ['api', 'admin'] }, { id: 'none', name: 'Stop all', services: [] }],
+    profileJob: null,
+    hist,
+    events: [
+      { t: now - 47 * MIN, kind: 'claude', pid: 38102, title: 'Claude session ended (~/code/shop/web)', cwd: `${H}/code/shop/web`, rss: 2.1 * GB, growth: 41, likely: true,
+        reason: 'macOS killed it to free memory', resume: `cd "${H}/code/shop/web" && claude --resume 4f1c2a9e-7b3d-4e8a-9c51-2d7e0b6f3a18`,
+        memFreePct: 6, minutesLeft: 2, running: ['shop-api (Spring Boot)', 'shop-web (Next.js)', 'admin (Next.js)'], claudeCount: 3, claudeRss: 3.9 * GB,
+        top: [{ name: 'claude', group: 'Claude Code', rss: 2.1 * GB }, { name: 'java', group: 'Java / Spring', rss: 1.6 * GB }, { name: 'next-server (v15.1.0)', group: 'Next.js', rss: 1.4 * GB }] },
+      { t: now - 3 * 60 * MIN, kind: 'restart', title: 'Restarted shop-web (Next.js)', likely: false, reason: 'it was at 2.9 GB (limit 2048 MB) and growing 38 MB/min' },
+    ],
+    claudeHooks: { statusLine: true, guard: true, prompt: true },
+    hookCalls: { pretool: 214, prompt: 37, lastPretool: now - 40000, lastPrompt: now - 95000 },
+    blocked: [{ t: now - 6 * MIN, cmd: 'npm run build', what: 'a Next.js production build', freePct: 9 }, { t: now - 52 * MIN, cmd: './mvnw verify', what: 'a Maven build/test run', freePct: 7 }],
+  };
+}
+
+function range(r) {
+  const ms = { '10m': 10 * MIN, '1h': 60 * MIN, '6h': 360 * MIN, '24h': 1440 * MIN }[r] || 10 * MIN;
+  const now = Date.now(), n = 240;
+  const points = Array.from({ length: n }, (_, i) => {
+    const mem = Math.round(Math.min(98, wave(i, 70, 9) + (i > n * 0.8 ? (i - n * 0.8) * 0.5 : 0)));
+    return { t: now - ms + (ms * i) / (n - 1), mem, cpu: Math.round(wave(i * 1.7, 32, 16)), press: Math.max(0, mem - 14), svc: mem >= 90 ? ['api', 'web', 'admin'] : ['api', 'web'] };
+  });
+  return { from: now - ms, to: now, points, events: stats().events.filter((e) => now - e.t <= ms).map((e) => ({ t: e.t, title: e.title, likely: e.likely })) };
+}
+
+const fixed = {
+  '/api/caches': () => [
+    { path: `${H}/code/shop/web/.next/cache`, kind: 'Next.js build cache', project: 'web', size: 1.4 * GB },
+    { path: `${H}/.npm/_cacache`, kind: 'npm download cache', project: '~', size: 980 * MB },
+    { path: `${H}/code/shop/admin/.next/dev`, kind: 'Next.js dev-server cache', project: 'admin', size: 610 * MB },
+    { path: `${H}/Library/Caches/ms-playwright-mcp`, kind: 'Playwright MCP profiles', project: '~', size: 240 * MB },
+  ],
+  '/api/sessions': () => {
+    const now = Date.now();
+    return [
+      ['4f1c2a9e-7b3d-4e8a-9c51-2d7e0b6f3a18', 12, 'code/shop/web', 'add a product filter sidebar with price range and brand checkboxes', 'make the filters persist in the URL'],
+      ['a83d0c55-1e2f-4b6a-8d7c-93e1f0a2b4c6', 55, 'code/shop/api', 'add pagination to GET /products and write tests for it', 'why is the order service test flaky?'],
+      ['0b9e7d21-6c4a-4f3b-a2e8-71d5c9f0e3b7', 180, 'code/shop', 'upgrade Next.js to 15 across web and admin', 'fix the image config warning after the upgrade'],
+      ['d4e6f8a0-2b3c-4d5e-9f1a-6b7c8d9e0f12', 1440, 'code/docs-site', 'write a getting-started page for the API', null],
+    ].map(([id, m, cwd, first, last]) => ({ id, mtime: now - m * MIN, size: (4 + m / 40) * MB, cwd: `${H}/${cwd}`, first, last, cmd: `cd "${H}/${cwd}" && claude --resume ${id}` }));
+  },
+  '/api/databases': () => ({
+    postgres: { conns: 14, shared_buffers: '128MB', work_mem: '4MB', max_connections: 100 },
+    redis: { used: '3.21M', peak: '5.02M', maxmemory: '256.00M', policy: 'allkeys-lru' },
+    docker: [{ name: 'shop-redis', mem: '12.4MiB / 7.6GiB', cpu: '0.21%' }, { name: 'shop-mailpit', mem: '18.9MiB / 7.6GiB', cpu: '0.05%' }],
+  }),
+  '/api/chrome/tabs': () => ({ running: true, tabs: [
+    { id: 1, title: 'Shop: Products', url: 'http://localhost:3000/products', w: 0, local: true, dup: false },
+    { id: 2, title: 'Shop: Products', url: 'http://localhost:3000/products', w: 0, local: true, dup: true },
+    { id: 3, title: 'Swagger UI', url: 'http://localhost:8080/swagger-ui/index.html', w: 0, local: true, dup: false },
+    { id: 4, title: 'Next.js Docs: Caching', url: 'https://nextjs.org/docs/app/building-your-application/caching', w: 1, local: false, dup: false },
+  ] }),
+  '/api/events': () => stats().events,
+  '/api/log': () => '> shop-web@0.1.0 dev\n> next dev -p 3000\n\n  ▲ Next.js 15.1.0\n  - Local: http://localhost:3000\n\n ✓ Ready in 2.1s\n ○ Compiling /products ...\n ✓ Compiled /products in 3.4s\n',
+};
+
+http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://x');
+  const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
+  if (req.method === 'POST') return send(200, { ok: true, msg: 'Demo mode: nothing was changed.' });
+  if (url.pathname === '/') return send(200, fs.readFileSync(PAGE, 'utf8'), 'text/html; charset=utf-8');
+  if (url.pathname === '/api/stats') return send(200, stats());
+  if (url.pathname === '/api/range') return send(200, range(url.searchParams.get('r')));
+  if (url.pathname === '/api/history') {
+    const now = Date.now();
+    return send(200, { name: 'next-server (v15.1.0)', group: 'Next.js', growth: 31, samples: Array.from({ length: 120 }, (_, i) => [now - (119 - i) * 5000, (900 + i * 3.4 + 40 * Math.sin(i / 6)) * MB]) });
+  }
+  if (fixed[url.pathname]) { const v = fixed[url.pathname](); return send(200, v, typeof v === 'string' ? 'text/plain; charset=utf-8' : 'application/json'); }
+  send(404, { ok: false, msg: 'not found' });
+}).listen(PORT, '127.0.0.1', () => console.log(`DevMon demo (made-up data) → http://localhost:${PORT}`));

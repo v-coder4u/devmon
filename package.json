@@ -16,7 +16,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check bin/devmon.js && node --check claude/install-hooks.js && sh -n install.sh && sh -n uninstall.sh"
+    "check": "node --check server.js && node --check bin/devmon.js && node --check claude/install-hooks.js && node --check docs/demo/demo-server.js && sh -n install.sh && sh -n uninstall.sh"
   },
   "files": [
     "server.js",
