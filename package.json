@@ -1,0 +1,16 @@
+{
+  "name": "devmon-mac",
+  "version": "0.1.0",
+  "description": "Memory guard for Macs running dev servers and AI coding agents: live memory forecast, dev-server manager with memory limits, crash explanations, and Claude Code hooks that hold back builds before they freeze your Mac.",
+  "bin": { "devmon": "bin/devmon.js" },
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "check": "node --check server.js && node --check bin/devmon.js && node --check claude/install-hooks.js && sh -n install.sh && sh -n uninstall.sh"
+  },
+  "files": ["server.js", "index.html", "bin/", "claude/", "menubar/DevMonBar.swift", "install.sh", "uninstall.sh", "start.sh", "config.example.json", "README.md", "LICENSE"],
+  "os": ["darwin"],
+  "engines": { "node": ">=18" },
+  "keywords": ["macos", "memory", "monitor", "dev-server", "claude-code", "hooks", "nextjs", "spring-boot", "menubar"],
+  "license": "MIT"
+}

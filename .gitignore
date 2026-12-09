@@ -1,0 +1,9 @@
+# your machine's settings, logs and history: never publish
+config.json
+logs/
+data/
+*.bak
+# built by install.sh
+menubar/DevMonBar.app/
+.DS_Store
+node_modules/

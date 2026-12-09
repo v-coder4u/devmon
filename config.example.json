@@ -1,0 +1,31 @@
+{
+  "autoCleanup": false,
+  "autoRestart": false,
+  "guardClaude": true,
+  "notify": true,
+  "services": [
+    {
+      "id": "api",
+      "name": "API (Spring Boot)",
+      "cwd": "~/code/my-app/api",
+      "port": 8080,
+      "capMb": 1024,
+      "kind": "java",
+      "cmd": "./mvnw -q spring-boot:run \"-Dspring-boot.run.jvmArguments=-Xmx{cap}m -XX:+UseSerialGC\""
+    },
+    {
+      "id": "web",
+      "name": "Web (Next.js)",
+      "cwd": "~/code/my-app/web",
+      "port": 3000,
+      "capMb": 2048,
+      "kind": "node",
+      "cmd": "npm run dev"
+    }
+  ],
+  "profiles": [
+    { "id": "full", "name": "API + web", "services": ["api", "web"] },
+    { "id": "none", "name": "Stop all", "services": [] }
+  ],
+  "postgres": {}
+}

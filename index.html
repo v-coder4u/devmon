@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DevMon</title>
+<style>
+  :root{--bg:#0f1117;--card:#171a23;--line:#262a36;--tx:#e6e8ee;--mut:#8a90a2;--ok:#3ecf8e;--warn:#f5b84a;--bad:#f2555a;--acc:#7c8cff}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",Inter,sans-serif}
+  header{display:flex;align-items:center;gap:14px;padding:12px 22px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5}
+  header h1{font-size:16px;margin:0;font-weight:650}
+  .pill{padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600}
+  .pill.ok{background:#3ecf8e22;color:var(--ok)}.pill.warn{background:#f5b84a22;color:var(--warn)}.pill.bad{background:#f2555a22;color:var(--bad)}
+  .sp{flex:1}
+  .mut,.sub{color:var(--mut);font-size:12px}
+  main{padding:18px 22px;display:grid;gap:16px;grid-template-columns:repeat(12,1fr);max-width:1500px;margin:0 auto}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;min-width:0}
+  .card h2{font-size:12px;text-transform:uppercase;letter-spacing:.8px;color:var(--mut);margin:0 0 12px;font-weight:600;display:flex;align-items:center;gap:8px}
+  .c3{grid-column:span 3}.c4{grid-column:span 4}.c5{grid-column:span 5}.c6{grid-column:span 6}.c7{grid-column:span 7}.c8{grid-column:span 8}.c12{grid-column:span 12}
+  @media(max-width:1100px){.c3,.c4,.c5,.c6,.c7,.c8{grid-column:span 12}}
+  .big{font-size:28px;font-weight:700;font-variant-numeric:tabular-nums}
+  .bar{height:10px;background:#0b0d12;border-radius:6px;overflow:hidden;display:flex;margin:10px 0 8px}
+  .bar i{display:block;height:100%}
+  .legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--mut)}
+  .legend b{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+  .cores{display:grid;gap:4px;margin-top:10px;height:40px;align-items:end}
+  .cores i{background:var(--acc);border-radius:3px 3px 0 0;min-height:2px;transition:height .4s}
+  canvas{width:100%;display:block}
+  table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+  th{text-align:left;font-weight:500;color:var(--mut);font-size:12px;padding:6px 8px;border-bottom:1px solid var(--line)}
+  td{padding:7px 8px;border-bottom:1px solid #1e222d;vertical-align:middle}
+  tbody tr:hover td{background:#1c2030}
+  td.n,th.n{text-align:right;white-space:nowrap}
+  .cmd{color:var(--mut);font-size:11px;max-width:400px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,Menlo,monospace}
+  .tag{font-size:11px;padding:1px 7px;border-radius:5px;background:#252a3a;color:#b6bdd6;white-space:nowrap}
+  .tag.up{background:#f2555a22;color:#ff9a9d}.tag.ok{background:#3ecf8e22;color:var(--ok)}.tag.warn{background:#f5b84a22;color:var(--warn)}
+  button{background:#232838;color:var(--tx);border:1px solid #333a4f;border-radius:7px;padding:5px 10px;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+  button:hover{border-color:var(--acc)}
+  button.danger{color:#ffb3b5;border-color:#5a2a2e}button.danger:hover{background:#3a1d21}
+  button.primary{background:var(--acc);border-color:var(--acc);color:#0b0d12;font-weight:600}
+  button:disabled{opacity:.4;cursor:default}
+  .gbar{height:6px;border-radius:4px;background:var(--acc);opacity:.75}
+  code{background:#0b0d12;padding:1px 6px;border-radius:5px;font-family:ui-monospace,Menlo,monospace;font-size:12px;color:#c9d1ff}
+  #toast{position:fixed;bottom:20px;right:20px;background:#232838;border:1px solid var(--line);padding:10px 14px;border-radius:9px;opacity:0;transition:.25s;max-width:440px;z-index:30;pointer-events:none}
+  #toast.on{opacity:1}
+  .banner{grid-column:span 12;border-radius:12px;padding:12px 16px;font-weight:550;display:none}
+  .banner.warn{display:block;background:#f5b84a1c;border:1px solid #f5b84a55;color:var(--warn)}
+  .banner.bad{display:block;background:#f2555a1f;border:1px solid #f2555a66;color:#ff9a9d}
+  .scroll{max-height:520px;overflow:auto}
+  input[type=search],input[type=number]{background:#0b0d12;border:1px solid var(--line);color:var(--tx);border-radius:7px;padding:5px 8px;font:inherit;font-size:12px}
+  input[type=search]{width:200px} input[type=number]{width:74px;text-align:right}
+  label.sw{display:flex;align-items:center;gap:8px;font-size:12px;color:#c8ccd8;cursor:pointer}
+  .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
+  .row{display:flex;gap:6px;align-items:center;justify-content:flex-end}
+  .clickable{cursor:pointer}
+  .modal{position:fixed;inset:0;background:#000a;display:none;align-items:center;justify-content:center;z-index:20}
+  .modal.on{display:flex}
+  .modal .card{width:min(820px,92vw);max-height:86vh;overflow:auto}
+  pre{background:#0b0d12;padding:12px;border-radius:8px;font-size:11px;white-space:pre-wrap;max-height:60vh;overflow:auto;margin:0}
+  .sess td{vertical-align:top}
+  .q{font-size:12px;color:#c8ccd8;max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;font-size:12px}
+  .kv span:nth-child(odd){color:var(--mut)}
+  .seg{display:inline-flex;margin-left:10px;text-transform:none;letter-spacing:0}
+  .seg button{border-radius:0;padding:3px 9px}.seg button:first-child{border-radius:7px 0 0 7px}.seg button:last-child{border-radius:0 7px 7px 0}
+  .seg button.on{background:var(--acc);color:#0b0d12;border-color:var(--acc)}
+  .ev-likely{color:#ff9a9d}
+</style>
+</head>
+<body>
+<header>
+  <h1>DevMon</h1>
+  <span id="status" class="pill ok">—</span>
+  <span class="sub" id="forecastHdr"></span>
+  <span class="sp"></span>
+  <label class="sw" title="When memory is critical, automatically stop leftover Playwright browsers and test workers whose parent has exited. Never touches Claude or your dev servers."><input type="checkbox" id="auto"> Auto-cleanup</label>
+  <label class="sw"><input type="checkbox" id="notify"> Notifications</label>
+  <button class="primary" onclick="freeMem()">Free memory now</button>
+  <button id="pause">Pause</button>
+</header>
+<main>
+  <div id="banner" class="banner"></div>
+
+  <section class="card c3">
+    <h2>Memory</h2>
+    <div class="big" id="memBig">—</div>
+    <div class="sub" id="memSub"></div>
+    <div class="bar" id="memBar"></div>
+    <div class="legend" id="memLegend"></div>
+  </section>
+  <section class="card c3">
+    <h2>Memory pressure <span class="sp"></span><span class="sub" style="text-transform:none;letter-spacing:0">macOS free %</span></h2>
+    <div class="big" id="pressBig">—</div>
+    <div class="sub" id="pressSub"></div>
+    <div class="sub" style="margin-top:8px" id="forecastSub"></div>
+  </section>
+  <section class="card c3">
+    <h2>CPU</h2>
+    <div class="big" id="cpuBig">—</div>
+    <div class="sub" id="cpuSub"></div>
+    <div class="cores" id="cores"></div>
+  </section>
+  <section class="card c3">
+    <h2>Disk</h2>
+    <div class="big" id="diskBig">—</div>
+    <div class="sub" id="diskSub"></div>
+    <div class="bar"><i id="diskBar" style="background:var(--acc)"></i></div>
+    <div class="sub">macOS needs free disk to swap. Below ~10 GB free, apps get killed sooner when memory runs out.</div>
+  </section>
+
+  <section class="card c12">
+    <h2><span id="rangeTitle">Last 10 minutes</span> <span class="seg" id="ranges"><button data-r="10m" class="on">10 min</button><button data-r="1h">1 h</button><button data-r="6h">6 h</button><button data-r="24h">24 h</button></span><span class="sp"></span>
+      <span class="legend" style="text-transform:none;letter-spacing:0"><span><b style="background:#f2555a"></b>Memory used %</span><span><b style="background:#7c8cff"></b>CPU %</span><span><b style="background:#f5b84a"></b>Pressure (100 − free %)</span><span><b style="background:#ff5d8f;width:2px"></b>Crash</span></span></h2>
+    <canvas id="chart" style="height:140px"></canvas>
+    <div class="sub" id="pattern" style="margin-top:8px"></div>
+  </section>
+
+  <section class="card c12">
+    <h2>Dev servers <span class="sp"></span><label class="sw" style="text-transform:none;letter-spacing:0" title="If a server is 30% over its limit (50% for Java) and still growing for 30 s, DevMon restarts it. At most once per 15 min per server."><input type="checkbox" id="autoRestart"> Restart a server that keeps growing past its limit</label></h2>
+    <div id="profileRow" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px"><span class="sub">Work profile:</span><span id="profiles"></span><span class="sub" id="profileJob"></span></div>
+    <p class="sub" style="margin:0 0 8px">Dev servers you start yourself show up here automatically. <b>Save</b> one so DevMon can start it with a memory limit (a new limit applies on the next start). A profile stops what's not in it and starts the rest one at a time.</p>
+    <table><thead><tr><th>Server</th><th>Status</th><th class="n">Memory</th><th class="n">CPU</th><th class="n">Growth</th><th class="n">Limit (MB)</th><th></th></tr></thead><tbody id="services"></tbody></table>
+  </section>
+
+  <section class="card c7">
+    <h2>Claude Code sessions running <span class="sp"></span><span class="sub" id="claudeTot" style="text-transform:none;letter-spacing:0"></span></h2>
+    <table><thead><tr><th>PID</th><th>Folder</th><th class="n">Memory</th><th class="n">Growth</th><th class="n">Idle</th><th class="n">Running</th><th></th></tr></thead><tbody id="claude"></tbody></table>
+    <p class="sub" style="margin:10px 0 0">Big session → type <code>/compact</code> in it. Sessions idle for a long time still hold memory; stop them and resume later from the list below.</p>
+  </section>
+
+  <section class="card c5">
+    <h2>Growing fast <span class="sp"></span><span class="sub" style="text-transform:none;letter-spacing:0">possible leaks, last 10 min</span></h2>
+    <table><tbody id="leaks"></tbody></table>
+    <div id="orphans" style="margin-top:12px"></div>
+  </section>
+
+  <section class="card c12">
+    <h2>Recent Claude sessions <span class="sp"></span><span class="sub" style="text-transform:none;letter-spacing:0">Crashed or closed? Copy the command, paste it in a terminal, and you're back with full context.</span></h2>
+    <div class="scroll" style="max-height:420px"><table class="sess"><thead><tr><th>Last active</th><th>Folder</th><th>Conversation</th><th class="n">Size</th><th></th></tr></thead><tbody id="sessions"></tbody></table></div>
+  </section>
+
+  <section class="card c7">
+    <h2>What crashed <span class="sp"></span><button onclick="clearEvents()">Clear list</button></h2>
+    <div class="scroll" style="max-height:420px"><table><tbody id="events"></tbody></table></div>
+    <p class="sub" style="margin:10px 0 0">Recorded when a Claude session or dev server disappears while memory is tight, or when macOS kills something for memory. Click one for the full picture at that moment.</p>
+  </section>
+
+  <section class="card c5">
+    <h2>Claude Code guard <span class="sp"></span><label class="sw" style="text-transform:none;letter-spacing:0"><input type="checkbox" id="guardClaude"> On</label></h2>
+    <div id="claudeInt" class="sub"></div>
+  </section>
+
+  <section class="card c12">
+    <h2>Chrome tabs <span class="sp"></span><span class="sub" id="chromeSum" style="text-transform:none;letter-spacing:0"></span><button onclick="loadTabs()">Load tabs</button></h2>
+    <div id="tabs" class="sub">Click “Load tabs”. The first time, macOS asks whether DevMon (node) may control Chrome.</div>
+  </section>
+
+  <section class="card c5">
+    <h2>By app</h2>
+    <table><tbody id="groups"></tbody></table>
+    <p class="sub" style="margin:10px 0 0">Totals add up each process separately, so memory they share is counted more than once.</p>
+  </section>
+
+  <section class="card c7">
+    <h2>Caches you can clear <span class="sp"></span><button onclick="loadCaches(true)">Rescan</button></h2>
+    <table><thead><tr><th>What</th><th>Project</th><th class="n">Size</th><th></th></tr></thead><tbody id="caches"><tr><td class="sub" colspan="4">Scanning…</td></tr></tbody></table>
+    <p class="sub" style="margin:10px 0 0">These free disk space, not RAM. The Next.js dev cache can only be cleared while that server is stopped.</p>
+  </section>
+
+  <section class="card c12">
+    <h2>Databases &amp; containers</h2>
+    <div id="dbs" class="sub">Loading…</div>
+  </section>
+
+  <section class="card c12">
+    <h2>Top processes by memory <span class="sp"></span><span class="sub" style="text-transform:none;letter-spacing:0">click a row for its memory chart</span><input type="search" id="filter" placeholder="Filter…"></h2>
+    <div class="scroll">
+      <table><thead><tr><th>PID</th><th>Process</th><th>App</th><th class="n">Memory</th><th class="n">Growth</th><th class="n">CPU</th><th class="n">Ports</th><th class="n">Running</th><th></th></tr></thead><tbody id="procs"></tbody></table>
+    </div>
+  </section>
+</main>
+
+<div class="modal" id="modal" onclick="if(event.target===this)closeModal()">
+  <div class="card"><h2><span id="mTitle"></span><span class="sp"></span><button onclick="closeModal()">Close</button></h2><div id="mBody"></div></div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const GB = 2 ** 30, MB = 2 ** 20;
+const fmt = (b) => b >= GB ? (b / GB).toFixed(2) + ' GB' : (b / MB).toFixed(0) + ' MB';
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const nq = (s) => esc(String(s ?? '').replace(/['"\\]/g, ''));
+const home = (p) => (p || '').replace(/^\/Users\/[^/]+/, '~');
+const growthTag = (g) => g == null ? '<span class="sub">—</span>' : g > 15 ? `<span class="tag up">+${g.toFixed(0)} MB/min</span>` : g < -15 ? `<span class="tag ok">${g.toFixed(0)} MB/min</span>` : `<span class="sub">${g >= 0 ? '+' : ''}${g.toFixed(0)}</span>`;
+const ago = (t) => { const m = Math.round((Date.now() - t) / 60000); return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : m < 1440 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' d ago'; };
+let paused = false, last = null, notified = 0, modalPid = null;
+
+$('pause').onclick = () => { paused = !paused; $('pause').textContent = paused ? 'Resume' : 'Pause'; };
+$('filter').oninput = () => last && renderProcs(last);
+$('auto').onchange = (e) => post('/api/settings', { autoCleanup: e.target.checked });
+$('notify').onchange = (e) => post('/api/settings', { notify: e.target.checked });
+$('autoRestart').onchange = (e) => post('/api/settings', { autoRestart: e.target.checked });
+$('guardClaude').onchange = (e) => post('/api/settings', { guardClaude: e.target.checked });
+let range = '10m';
+document.querySelectorAll('#ranges button').forEach((b) => b.onclick = () => {
+  range = b.dataset.r; document.querySelectorAll('#ranges button').forEach((x) => x.classList.toggle('on', x === b));
+  $('rangeTitle').textContent = { '10m': 'Last 10 minutes', '1h': 'Last hour', '6h': 'Last 6 hours', '24h': 'Last 24 hours' }[range];
+  loadRange();
+});
+async function loadRange() {
+  const d = await (await fetch('/api/range?r=' + range)).json();
+  window._range = d; drawRange();
+}
+function drawRange() {
+  const d = window._range; if (!d) return;
+  const c = $('chart');
+  drawChart(c, d.points.map((h) => [h.mem, h.cpu, h.press]), ['#f2555a', '#7c8cff', '#f5b84a'], [1, 2, 0], 100, null, d.points.map((h) => h.t), d.from, d.to, d.events);
+  // simple pattern hint from history: which servers were running when memory was above 90%
+  const hot = d.points.filter((p) => p.svc && p.mem >= 90);
+  if (range !== '10m' && hot.length) {
+    const cnt = {}; hot.forEach((p) => { const k = p.svc.length ? p.svc.join(' + ') : 'no dev servers'; cnt[k] = (cnt[k] || 0) + 1; });
+    const top = Object.entries(cnt).sort((a, b) => b[1] - a[1])[0];
+    $('pattern').textContent = `Memory was above 90% for about ${Math.round(hot.length / 2)} min in this window, mostly while running: ${top[0]}.`;
+  } else $('pattern').textContent = '';
+}
+const clearEvents = () => confirm('Clear the crash list?') && post('/api/events/clear').then(tick);
+const applyProfile = (id, name) => confirm(`Switch to "${name}"?`) && post('/api/profile', { id });
+
+function toast(msg, ok = true) {
+  const t = $('toast'); t.textContent = msg; t.style.borderColor = ok ? '#3ecf8e66' : '#f2555a66';
+  t.classList.add('on'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('on'), 5000);
+}
+async function post(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify(body || {}) });
+  const j = await r.json(); toast(j.msg, j.ok); setTimeout(tick, 1200); return j;
+}
+const kill = (pid, name, force) => confirm(`${force ? 'Force-stop' : 'Stop'} ${name} (PID ${pid})?`) && post('/api/kill', { pid, force });
+const killGroup = (group) => confirm(`Stop all your "${group}" processes?`) && post('/api/kill-group', { group });
+const freeMem = () => post('/api/free-memory');
+const svc = (action, id, name) => (action === 'start' || confirm(`${action === 'stop' ? 'Stop' : 'Restart'} ${name}?`)) && post('/api/service/' + action, { id });
+const setCap = (id, v) => post('/api/service/cap', { id, capMb: +v });
+async function clearCache(path, kind) { if (confirm(`Delete ${kind}?\n${path}`)) { await post('/api/clear-cache', { path }); loadCaches(); } }
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); toast('Copied. Paste it in a terminal.'); }
+  catch { prompt('Copy this command:', text); }
+}
+
+function level(m, f) {
+  if ((m.freePct >= 0 && m.freePct < 12) || (f.minutesLeft != null && f.minutesLeft < 5)) return 'bad';
+  if ((m.freePct >= 0 && m.freePct < 25) || (f.minutesLeft != null && f.minutesLeft < 20)) return 'warn';
+  return 'ok';
+}
+
+function render(d) {
+  const m = d.mem, f = d.forecast, lv = level(m, f);
+  const usedPct = Math.round(100 * m.used / m.total);
+  $('status').className = 'pill ' + lv;
+  $('status').textContent = lv === 'ok' ? 'Healthy' : lv === 'warn' ? 'Getting tight' : 'Critical';
+  document.title = (lv === 'ok' ? '' : lv === 'bad' ? '🔴 ' : '🟠 ') + `DevMon · ${usedPct}%`;
+  $('auto').checked = d.autoCleanup; $('notify').checked = d.notifyOn; $('autoRestart').checked = d.autoRestart; $('guardClaude').checked = d.guardClaude;
+  const runningIds = d.services.filter((s) => s.running || s.starting).map((s) => s.id).sort().join(',');
+  $('profileRow').style.display = d.services.length ? 'flex' : 'none';
+  $('profiles').innerHTML = d.profiles.map((p) => `<button class="${[...p.services].sort().join(',') === runningIds ? 'primary' : ''}" title="${esc(p.services.join(', ') || 'nothing')}" onclick="applyProfile('${p.id}','${nq(p.name)}')">${esc(p.name)}</button>`).join(' ');
+  $('profileJob').textContent = d.profileJob ? (d.profileJob.running ? `⏳ ${d.profileJob.name}: ${d.profileJob.step}…` : d.profileJob.step === 'Done' ? '' : d.profileJob.step) : '';
+  window._events = d.events;
+  $('events').innerHTML = d.events.length ? d.events.map((e, i) => `<tr class="clickable" onclick="showEvent(${i})"><td class="sub" style="white-space:nowrap">${ago(e.t)}</td>
+    <td><div class="${e.likely ? 'ev-likely' : ''}">${e.likely ? '⚠ ' : ''}${esc(e.title)}</div><div class="sub">${esc(e.reason || '')}</div></td>
+    <td class="n">${e.resume ? `<button onclick="event.stopPropagation();copy(_events[${i}].resume)">Copy resume command</button>` : ''}</td></tr>`).join('')
+    : '<tr><td class="sub">No crashes recorded.</td></tr>';
+  const h = d.claudeHooks || {}, hc = d.hookCalls || {};
+  const okb = (v) => v ? '<span class="tag ok">on</span>' : '<span class="tag warn">not installed</span>';
+  $('claudeInt').innerHTML = `<div class="kv"><span>Status line</span><span>${okb(h.statusLine)} memory % and this chat's size under the prompt</span>
+    <span>Heavy-command guard</span><span>${okb(h.guard)} ${hc.lastPretool ? `last checked ${ago(hc.lastPretool)} · ${hc.pretool} checks since restart` : 'not called yet'}</span>
+    <span>Low-memory note</span><span>${okb(h.prompt)} added to your message when memory is low</span></div>
+    ${h.statusLine && h.guard && h.prompt ? '' : `<p style="margin:10px 0 0"><button class="primary" onclick="confirm('Add DevMon to ~/.claude/settings.json? A backup is saved next to it.') && post('/api/claude/install')">Connect Claude Code</button></p>`}
+    <p style="margin:10px 0 6px">When memory is low, Claude can't start builds, test suites or dev servers until something is freed. To run one anyway, tell Claude "run it anyway".</p>
+    ${d.blocked.length ? '<div style="margin-top:8px"><b style="color:var(--tx)">Recently held back</b>' + d.blocked.map((b) => `<div class="cmd" title="${esc(b.cmd)}">${ago(b.t)} · ${b.freePct}% free · ${esc(b.cmd)}</div>`).join('') + '</div>' : '<div>Nothing held back yet.</div>'}`;
+  const fc = f.minutesLeft != null ? `At this rate memory runs out in about ${Math.round(f.minutesLeft)} min` : f.availSlopeMbMin == null ? 'Collecting a trend (2 min)…' : 'Memory use is steady';
+  $('forecastHdr').textContent = fc; $('forecastSub').textContent = fc + (f.availSlopeMbMin != null ? ` (${f.availSlopeMbMin > 0 ? '+' : ''}${f.availSlopeMbMin.toFixed(0)} MB/min free)` : '');
+
+  $('memBig').textContent = `${fmt(m.used)} / ${fmt(m.total)}`;
+  $('memSub').textContent = `${usedPct}% used · ${fmt(m.cached)} cached files`;
+  const parts = [['App', m.app, '#7c8cff'], ['Wired', m.wired, '#f5b84a'], ['Compressed', m.compressed, '#f2555a'], ['Cached', m.cached, '#3a4258']];
+  $('memBar').innerHTML = parts.map(([, v, c]) => `<i style="width:${100 * v / m.total}%;background:${c}"></i>`).join('');
+  $('memLegend').innerHTML = parts.map(([n, v, c]) => `<span><b style="background:${c}"></b>${n} ${fmt(v)}</span>`).join('');
+
+  $('pressBig').textContent = m.freePct >= 0 ? m.freePct + '% free' : 'n/a';
+  $('pressBig').style.color = `var(--${lv === 'ok' ? 'ok' : lv})`;
+  $('pressSub').textContent = `${fmt(m.compressedStored)} squeezed into ${fmt(m.compressed)} · swap ${m.swapTotal ? fmt(m.swapUsed) + ' / ' + fmt(m.swapTotal) : 'none'}`;
+
+  $('cpuBig').textContent = d.cpu.avg + '%';
+  $('cpuSub').textContent = `Load ${d.cpu.load.map((x) => x.toFixed(2)).join(' / ')} · ${d.cpu.cores.length} cores`;
+  $('cores').innerHTML = d.cpu.cores.map((c) => `<i style="height:${Math.max(4, c)}%" title="${c}%"></i>`).join('');
+  $('cores').style.gridTemplateColumns = `repeat(${d.cpu.cores.length},1fr)`;
+
+  const dk = d.disk;
+  $('diskBig').textContent = fmt(dk.avail) + ' free';
+  $('diskBig').style.color = dk.avail < 10 * GB ? 'var(--bad)' : dk.avail < 25 * GB ? 'var(--warn)' : '';
+  $('diskSub').textContent = `${fmt(dk.used)} used of ${fmt(dk.total)}`;
+  $('diskBar').style.width = (100 * dk.used / dk.total) + '%';
+
+  // banner
+  const bigClaude = [...d.claude].sort((a, b) => b.rss - a.rss)[0];
+  let msg = '';
+  if (lv !== 'ok') {
+    msg = lv === 'bad' ? `Memory critical (${m.freePct}% free). ` : `Memory is getting tight (${m.freePct}% free). `;
+    if (f.minutesLeft != null) msg += `About ${Math.round(f.minutesLeft)} min left at this rate. `;
+    if (bigClaude && bigClaude.rss > 700 * MB) msg += `Run /compact in the Claude session in ${home(bigClaude.cwd)} (${fmt(bigClaude.rss)}). `;
+    if (d.leaks[0]) msg += `${d.leaks[0].name} is growing ${d.leaks[0].growth.toFixed(0)} MB/min. `;
+    const runningSvc = [...d.services, ...(d.detected || [])].filter((s) => s.running);
+    if (runningSvc.length > 1) msg += `Stop a dev server you aren't using (${runningSvc.map((s) => s.name).join(', ')}).`;
+  } else if (bigClaude && bigClaude.rss > 1.5 * GB) msg = `A Claude session (${home(bigClaude.cwd)}) is using ${fmt(bigClaude.rss)}. Run /compact, or restart it with claude --continue.`;
+  $('banner').className = 'banner ' + (msg ? (lv === 'bad' ? 'bad' : 'warn') : ''); $('banner').textContent = msg;
+  if (lv === 'bad' && 'Notification' in window && Notification.permission === 'granted' && Date.now() - notified > 300000) { notified = Date.now(); new Notification('DevMon', { body: msg }); }
+
+  // services
+  $('services').innerHTML = d.services.map((s) => {
+    const st = !s.exists ? '<span class="sub">folder missing</span>' : s.running ? `<span class="dot" style="background:var(--ok)"></span>Running on :${s.port}` : s.starting ? `<span class="dot" style="background:var(--warn)"></span>Starting…` : `<span class="dot" style="background:#444a5c"></span><span class="sub">Stopped</span>`;
+    const on = s.running || s.starting;
+    const over = s.rss > s.capMb * MB * 1.1;
+    return `<tr><td>${esc(s.name)}<div class="sub">${esc(s.cwd)}</div></td><td>${st}${s.managed ? ' <span class="tag">started here</span>' : ''}</td>
+      <td class="n" style="color:${over ? 'var(--warn)' : ''}">${on ? fmt(s.rss) : '—'}</td><td class="n">${on ? s.cpu.toFixed(0) + '%' : '—'}</td><td class="n">${on ? growthTag(s.growth) : '—'}</td>
+      <td class="n"><input type="number" min="256" max="8192" step="256" value="${s.capMb}" onchange="setCap('${s.id}',this.value)"></td>
+      <td><div class="row">
+        ${on ? `<button onclick="svc('restart','${s.id}','${nq(s.name)}')">Restart</button><button class="danger" onclick="svc('stop','${s.id}','${nq(s.name)}')">Stop</button>`
+             : `<button class="primary" ${s.exists ? '' : 'disabled'} onclick="svc('start','${s.id}','${nq(s.name)}')">Start</button>`}
+        <button onclick="showLog('${s.id}','${nq(s.name)}')">Log</button></div></td></tr>`;
+  }).join('') + (d.detected || []).map((s) => `<tr><td>${esc(s.name)}<div class="sub" title="${esc(s.cmd)}">${esc(home(s.cwd))}</div></td>
+      <td><span class="dot" style="background:var(--ok)"></span>Running on :${s.ports.join(', :')} <span class="tag">found</span></td>
+      <td class="n">${fmt(s.rss)}</td><td class="n">${s.cpu.toFixed(0)}%</td><td class="n">${growthTag(s.growth)}</td><td class="n sub">—</td>
+      <td><div class="row"><button class="danger" onclick="svc('stop','${s.id}','${nq(s.name)}')">Stop</button>
+        <button title="Add to your servers so DevMon can start it with a memory limit" onclick="post('/api/service/adopt',{id:'${s.id}'})">Save</button></div></td></tr>`).join('')
+    || '<tr><td colspan="7" class="sub">No dev servers running. Start one as usual (npm run dev, ./mvnw spring-boot:run, …) and it will show up here.</td></tr>';
+
+  // claude
+  $('claudeTot').textContent = `${d.claude.length} running · ${fmt(d.claude.reduce((s, c) => s + c.rss, 0))}`;
+  $('claude').innerHTML = d.claude.length ? [...d.claude].sort((a, b) => b.rss - a.rss).map((c) => `<tr class="clickable" onclick="showHist(${c.pid})">
+    <td>${c.pid}</td><td class="cmd" title="${esc(c.cwd)}">${esc(home(c.cwd))}</td>
+    <td class="n" style="color:${c.rss > 1.5 * GB ? 'var(--bad)' : c.rss > GB ? 'var(--warn)' : ''}">${fmt(c.rss)}</td>
+    <td class="n">${growthTag(c.growth)}</td><td class="n sub">${c.idleMin >= 1 ? c.idleMin + ' min' : 'active'}</td><td class="n sub">${c.etime}</td>
+    <td class="n"><button class="danger" onclick="event.stopPropagation();kill(${c.pid},'Claude session in ${nq(home(c.cwd))}',false)">Stop</button></td></tr>`).join('')
+    : '<tr><td colspan="7" class="sub">None</td></tr>';
+
+  // leaks + orphans
+  $('leaks').innerHTML = d.leaks.length ? d.leaks.map((p) => `<tr class="clickable" onclick="showHist(${p.pid})"><td>${esc(p.name)} <span class="sub">${p.pid}</span><div class="sub">${esc(p.group)}</div></td>
+    <td class="n">${fmt(p.rss)}</td><td class="n">${growthTag(p.growth)}</td>
+    <td class="n"><button class="danger" onclick="event.stopPropagation();kill(${p.pid},'${nq(p.name)}',false)">Stop</button></td></tr>`).join('')
+    : '<tr><td class="sub">Nothing is growing fast. Needs about 2 minutes of data.</td></tr>';
+  $('orphans').innerHTML = d.orphans.length
+    ? `<div class="sub" style="margin-bottom:6px">${d.orphans.length} leftover process(es) whose parent has exited (${fmt(d.orphans.reduce((a, p) => a + p.rss, 0))})</div><button class="danger" onclick="freeMem()">Stop leftovers</button>`
+    : '<div class="sub">No leftover Playwright browsers or test workers.</div>';
+
+  // groups
+  const max = d.groups[0]?.rss || 1;
+  $('groups').innerHTML = d.groups.slice(0, 12).map((g) => `<tr><td style="width:170px">${esc(g.name)} <span class="sub">×${g.count}</span></td>
+    <td><div class="gbar" style="width:${100 * g.rss / max}%"></div></td><td class="n" style="width:80px">${fmt(g.rss)}</td><td class="n sub" style="width:55px">${g.cpu.toFixed(0)}%</td>
+    <td class="n" style="width:60px">${['Playwright browsers', 'Test workers'].includes(g.name) ? `<button class="danger" onclick="killGroup('${g.name}')">Stop all</button>` : ''}</td></tr>`).join('');
+
+  renderProcs(d);
+  if (range === '10m') { window._range = { points: d.hist, from: d.t - 600000, to: d.t, events: d.events.filter((e) => d.t - e.t < 600000) }; drawRange(); }
+  if (modalPid) showHist(modalPid, true);
+}
+
+function renderProcs(d) {
+  const q = $('filter').value.toLowerCase();
+  const rows = d.top.filter((p) => !q || (p.name + p.group + p.command + p.pid).toLowerCase().includes(q));
+  $('procs').innerHTML = rows.map((p) => `<tr class="clickable" onclick="showHist(${p.pid})">
+    <td>${p.pid}</td>
+    <td><div>${esc(p.name)}${p.xmx ? ` <span class="tag">Xmx ${esc(p.xmx)}</span>` : ''}${p.heapMb ? ` <span class="tag">heap ${p.heapMb}MB</span>` : ''}</div><div class="cmd" title="${esc(p.command)}">${esc(p.command)}</div></td>
+    <td><span class="tag">${esc(p.group)}</span></td>
+    <td class="n">${fmt(p.rss)}</td><td class="n">${growthTag(p.growth)}</td><td class="n">${p.cpu.toFixed(0)}%</td>
+    <td class="n sub">${(p.ports || []).join(', ')}</td><td class="n sub">${p.etime}</td>
+    <td class="n">${p.mine ? `<div class="row"><button onclick="event.stopPropagation();kill(${p.pid},'${nq(p.name)}',false)">Stop</button><button class="danger" onclick="event.stopPropagation();kill(${p.pid},'${nq(p.name)}',true)">Force</button></div>` : '<span class="sub">system</span>'}</td></tr>`).join('');
+}
+
+// series: array of arrays of values (0..max); order = draw order indices
+function drawChart(c, rows, colors, order, maxV = 100, labels, times, from, to, events) {
+  const dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr; const g = c.getContext('2d'); g.scale(dpr, dpr);
+  g.strokeStyle = '#232838'; g.lineWidth = 1; g.fillStyle = '#8a90a2'; g.font = '10px -apple-system';
+  for (let i = 0; i <= 4; i++) { const yy = h - 4 - (h - 8) * i / 4; g.beginPath(); g.moveTo(0, yy); g.lineTo(w, yy); g.stroke(); if (labels) g.fillText(labels(maxV * i / 4), 4, yy - 3); }
+  const n = Math.max(rows.length - 1, 1);
+  const X = (i) => times ? w * (times[i] - from) / (to - from) : w * i / n;
+  for (const e of events || []) { const x = w * (e.t - from) / (to - from); g.strokeStyle = '#ff5d8f'; g.lineWidth = 2; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(x, 0); g.lineTo(x, h); g.stroke(); g.setLineDash([]); }
+  for (const k of order) {
+    g.strokeStyle = colors[k]; g.lineWidth = 2; g.beginPath(); let started = false;
+    rows.forEach((r, i) => { if (r[k] == null) return; const x = X(i), y = h - 4 - (h - 8) * Math.min(r[k], maxV) / maxV; started ? g.lineTo(x, y) : g.moveTo(x, y); started = true; });
+    g.stroke();
+  }
+}
+
+async function showHist(pid, refresh) {
+  const d = await (await fetch('/api/history?pid=' + pid)).json();
+  modalPid = pid;
+  if (!refresh) $('modal').classList.add('on');
+  if (!d.samples.length) { $('mTitle').textContent = 'PID ' + pid; $('mBody').innerHTML = '<p class="sub">No history for this process yet (it is too small, or just started).</p>'; return; }
+  const vals = d.samples.map(([, v]) => v), maxV = Math.max(...vals) * 1.15;
+  const mins = ((d.samples.at(-1)[0] - d.samples[0][0]) / 60000).toFixed(1);
+  $('mTitle').textContent = `${d.name} · PID ${pid}`;
+  $('mBody').innerHTML = `<div class="kv" style="margin-bottom:12px"><span>App</span><span>${esc(d.group)}</span><span>Now</span><span>${fmt(vals.at(-1))}</span>
+    <span>Lowest / highest</span><span>${fmt(Math.min(...vals))} / ${fmt(Math.max(...vals))}</span><span>Trend</span><span>${growthTag(d.growth)}</span><span>Window</span><span>last ${mins} min</span></div>
+    <canvas id="mChart" style="height:220px"></canvas>`;
+  drawChart($('mChart'), vals.map((v) => [v]), ['#7c8cff'], [0], maxV, (v) => fmt(v));
+}
+async function showLog(id, name) {
+  modalPid = null; $('modal').classList.add('on'); $('mTitle').textContent = name + ' · log (last 20 KB)';
+  const t = await (await fetch('/api/log?id=' + id)).text();
+  $('mBody').innerHTML = `<pre>${esc(t)}</pre>`;
+  const pre = $('mBody').querySelector('pre'); pre.scrollTop = pre.scrollHeight;
+}
+function showEvent(i) {
+  const e = window._events[i]; modalPid = null; $('modal').classList.add('on');
+  $('mTitle').textContent = e.title;
+  $('mBody').innerHTML = `<div class="kv" style="margin-bottom:12px"><span>When</span><span>${new Date(e.t).toLocaleString()}</span><span>Why we think so</span><span>${esc(e.reason || '')}</span>
+    ${e.rss ? `<span>Its memory before</span><span>${fmt(e.rss)}${e.growth != null ? ' · ' + growthTag(e.growth) : ''}</span>` : ''}
+    ${e.memFreePct != null ? `<span>Mac memory then</span><span>${e.memFreePct}% free${e.minutesLeft != null ? `, ~${Math.round(e.minutesLeft)} min left` : ''}</span>` : ''}
+    ${e.running ? `<span>Dev servers running</span><span>${esc(e.running.join(', ') || 'none')}</span>` : ''}
+    ${e.claudeCount != null ? `<span>Claude sessions</span><span>${e.claudeCount} using ${fmt(e.claudeRss)}</span>` : ''}</div>
+    ${e.resume ? `<p><button class="primary" onclick="copy(window._events[${i}].resume)">Copy resume command</button> <code>${esc(e.resume)}</code></p>` : ''}
+    ${e.top ? `<b>Biggest processes just before</b><table>${e.top.map((p) => `<tr><td>${esc(p.name)}</td><td class="sub">${esc(p.group)}</td><td class="n">${fmt(p.rss)}</td></tr>`).join('')}</table>` : ''}
+    ${e.logTail && e.logTail.length ? `<p><b>Last lines of its log</b></p><pre>${esc(e.logTail.join('\\n'))}</pre>` : ''}
+    ${e.macosKills && e.macosKills.length ? `<p><b>macOS memory log</b></p><pre>${esc(e.macosKills.join('\n'))}</pre>` : ''}`;
+}
+async function loadTabs() {
+  $('tabs').textContent = 'Loading…';
+  const d = await (await fetch('/api/chrome/tabs')).json();
+  if (d.error) { $('tabs').innerHTML = `<span style="color:var(--warn)">${esc(d.error)}</span>`; return; }
+  if (!d.running) { $('tabs').textContent = 'Chrome is not running.'; $('chromeSum').textContent = ''; return; }
+  window._tabs = d.tabs;
+  const local = d.tabs.filter((t) => t.local), dups = d.tabs.filter((t) => t.dup);
+  const chrome = last && last.groups.find((g) => g.name === 'Chrome');
+  $('chromeSum').textContent = `${d.tabs.length} tabs${chrome ? ' · Chrome uses ' + fmt(chrome.rss) : ''}`;
+  $('tabs').innerHTML = `<div class="row" style="justify-content:flex-start;margin-bottom:10px">
+      <button class="danger" ${local.length ? '' : 'disabled'} onclick="closeTabs(_tabs.filter(t=>t.local).map(t=>t.id),'${local.length} localhost tab(s)')">Close localhost tabs (${local.length})</button>
+      <button class="danger" ${dups.length ? '' : 'disabled'} onclick="closeTabs(_tabs.filter(t=>t.dup).map(t=>t.id),'${dups.length} duplicate tab(s)')">Close duplicates (${dups.length})</button>
+      <span class="sub">Each open tab can take 100–500 MB. Chrome's Memory Saver (Settings → Performance) also helps.</span></div>
+    <div class="scroll" style="max-height:320px"><table><tbody>${d.tabs.map((t, i) => `<tr><td><div class="q" style="max-width:700px">${t.local ? '<span class="tag">localhost</span> ' : ''}${t.dup ? '<span class="tag warn">duplicate</span> ' : ''}${esc(t.title || t.url)}</div><div class="cmd">${esc(t.url)}</div></td>
+      <td class="n"><button onclick="closeTabs([_tabs[${i}].id])">Close</button></td></tr>`).join('')}</tbody></table></div>`;
+}
+async function closeTabs(ids, label) {
+  if (label && !confirm('Close ' + label + '?')) return;
+  await post('/api/chrome/close', { ids }); setTimeout(loadTabs, 600);
+}
+function closeModal() { $('modal').classList.remove('on'); modalPid = null; }
+addEventListener('keydown', (e) => e.key === 'Escape' && closeModal());
+
+async function loadCaches(refresh) {
+  if (refresh) $('caches').innerHTML = '<tr><td class="sub" colspan="4">Scanning…</td></tr>';
+  const list = await (await fetch('/api/caches' + (refresh ? '?refresh=1' : ''))).json();
+  window._caches = list;
+  $('caches').innerHTML = list.length ? list.map((c, i) => `<tr><td>${esc(c.kind)}<div class="cmd" title="${esc(c.path)}">${esc(home(c.path))}</div></td>
+    <td>${esc(c.project)}</td><td class="n">${fmt(c.size)}</td>
+    <td class="n"><button class="danger" onclick="clearCache(_caches[${i}].path, _caches[${i}].kind)">Clear</button></td></tr>`).join('')
+    : '<tr><td colspan="4" class="sub">Nothing found</td></tr>';
+}
+async function loadSessions() {
+  const list = await (await fetch('/api/sessions')).json();
+  window._sess = list;
+  $('sessions').innerHTML = list.length ? list.map((s, i) => `<tr><td class="sub" style="white-space:nowrap">${ago(s.mtime)}</td>
+    <td class="cmd" style="max-width:220px" title="${esc(s.cwd)}">${esc(home(s.cwd))}</td>
+    <td><div class="q" title="${esc(s.first)}"><span class="sub">started:</span> ${esc(s.first || '—')}</div>${s.last && s.last !== s.first ? `<div class="q" title="${esc(s.last)}"><span class="sub">last:</span> ${esc(s.last)}</div>` : ''}</td>
+    <td class="n sub">${fmt(s.size)}</td>
+    <td class="n"><button onclick="copy(_sess[${i}].cmd)">Copy resume command</button></td></tr>`).join('')
+    : '<tr><td colspan="5" class="sub">No sessions found in ~/.claude/projects</td></tr>';
+}
+async function loadDbs() {
+  const d = await (await fetch('/api/databases')).json();
+  const pg = d.postgres, rd = d.redis;
+  const pgHtml = !pg ? '<span class="sub">Postgres: not found</span>' : pg.error ? `<span class="sub">Postgres: ${esc(pg.error)}</span>`
+    : `<div class="kv"><span>Postgres</span><span>${pg.conns} connections (max ${pg.max_connections})</span><span>shared_buffers</span><span>${esc(pg.shared_buffers)}</span><span>work_mem</span><span>${esc(pg.work_mem)}</span></div>
+       <div class="sub" style="margin-top:6px">${/GB$/.test(pg.shared_buffers) ? `On a ${last ? Math.round(last.mem.total / GB) : ''} GB Mac, shared_buffers of 256MB is plenty for local dev.` : 'Settings are fine for local dev.'}${pg.conns > 40 ? ' <b style="color:var(--warn)">Lots of open connections: a dev server may be leaking them.</b>' : ''}</div>`;
+  const rdHtml = rd ? `<div class="kv"><span>Redis</span><span>${esc(rd.used)} used (peak ${esc(rd.peak)})</span><span>maxmemory</span><span>${rd.maxmemory === '0B' ? 'no limit <span class="tag warn">set one, e.g. 256mb</span>' : esc(rd.maxmemory)} · ${esc(rd.policy)}</span></div>` : '<span class="sub">Redis: not running</span>';
+  const dkHtml = d.docker ? (d.docker.length ? `<table><thead><tr><th>Container</th><th class="n">Memory</th><th class="n">CPU</th></tr></thead><tbody>${d.docker.map((c) => `<tr><td>${esc(c.name)}</td><td class="n">${esc(c.mem)}</td><td class="n">${esc(c.cpu)}</td></tr>`).join('')}</tbody></table>` : '<span class="sub">Docker: no containers running</span>') : '<span class="sub">Docker: not installed</span>';
+  $('dbs').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px">${[pgHtml, rdHtml, dkHtml].map((x) => `<div>${x}</div>`).join('')}</div>`;
+}
+
+async function tick() {
+  if (paused) return;
+  try { last = await (await fetch('/api/stats')).json(); render(last); }
+  catch { $('status').className = 'pill bad'; $('status').textContent = 'Server down'; }
+}
+if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+tick(); setInterval(tick, 5000);
+loadCaches(); setInterval(loadCaches, 120000);
+loadSessions(); setInterval(loadSessions, 30000);
+loadDbs(); setInterval(loadDbs, 60000);
+setInterval(() => range !== '10m' && loadRange(), 30000);
+addEventListener('resize', () => { if (last) render(last); drawRange(); });
+</script>
+</body>
+</html>
