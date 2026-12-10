@@ -901,6 +901,9 @@ const trustedIds = () => new Set((config.securityTrust || []).map((t) => t.id));
 const ageDays = (f) => { try { return (Date.now() - fs.statSync(f).mtimeMs) / 86400000; } catch { return null; } };
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 function finish(item, trusted) {
+  // DevMon's own login items (installed by install.sh / devmon install) are not something to warn about
+  if (/^local\.devmon\./.test(item.label || '') && [__dirname, STATE_DIR].some((d) => String(item.command || '').includes(d)))
+    return { ...item, level: null, reasons: [], own: true, trusted: false, shortFile: item.file.startsWith(SEC_HOME + '/') ? '~' + item.file.slice(SEC_HOME.length) : item.file };
   const j = item.level !== undefined ? { level: item.level, reasons: item.reasons } : SEC.judge({ ...item, home: SEC_HOME });
   return { ...item, ...j, trusted: trusted.has(item.id), shortFile: item.file.startsWith(SEC_HOME + '/') ? '~' + item.file.slice(SEC_HOME.length) : item.file };
 }

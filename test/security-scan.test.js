@@ -154,3 +154,13 @@ test('trusting an item lasts until its file changes', async (t) => {
   assert.equal(byLabel(v, 'com.me.helper').trusted, false);
   assert.equal(byLabel(v, 'com.me.helper').level, 'high');
 });
+
+test("DevMon's own launch agents are never flagged", async () => {
+  setup();
+  const { ROOT } = require('./helpers');
+  const f = agent('local.devmon.server', ['/usr/local/bin/node', `${ROOT}/server.js`]);
+  fs.utimesSync(f, new Date(), new Date()); // installed today
+  const v = await server.securityScan();
+  const it = byLabel(v, 'local.devmon.server');
+  assert.equal(it.level, null); assert.equal(it.own, true);
+});

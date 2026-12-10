@@ -97,3 +97,10 @@ test('trust is tied to content', () => {
   assert.match(a, /^[0-9a-f]{40}$/); assert.notEqual(a, b);
   assert.equal(S.itemId('/Users/me/Library/LaunchAgents/x.plist', 'one'), a);
 });
+
+test('judge: Homebrew programs are ad-hoc signed by design, so that alone is fine', () => {
+  for (const prog of ['/opt/homebrew/opt/redis/bin/redis-server', '/usr/local/opt/postgresql@16/bin/postgres', '/usr/local/Cellar/x/1.0/bin/x'])
+    assert.equal(S.judge(item({ command: prog, program: prog, signature: S.parseCodesign(CS_ADHOC) })).level, null, prog);
+  // but unsigned, or anything else odd, still counts
+  assert.equal(S.judge(item({ command: '/opt/homebrew/bin/x', program: '/opt/homebrew/bin/x', signature: S.parseCodesign(CS_NONE) })).level, 'medium');
+});
