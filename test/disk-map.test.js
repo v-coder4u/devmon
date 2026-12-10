@@ -182,3 +182,11 @@ test('descriptions match the exact folder only', () => {
   assert.doesNotMatch(whatOf(H('Documents/Trash'), ctx) || '', /moved to the Trash/);
   assert.match(whatOf(H('Library/Developer/Xcode/DerivedData'), ctx), /next build/);
 });
+
+test('a folder holding one the rules leave to its app gets no button either', () => {
+  for (const rel of ['Library/Application Support/MobileSync', 'Library/Application Support/Steam', 'Library/Containers/com.utmapp.UTM', '.local/share/Steam'.replace(/^/, '')])
+    assert.equal(act(H(rel)), null, rel);
+  assert.equal(act(L('.local/share/Steam'), linux), null);
+  // but ordinary app data next to them still can go
+  assert.equal(act(H('Library/Application Support/Slack')), 'trash');
+});

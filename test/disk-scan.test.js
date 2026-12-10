@@ -49,8 +49,16 @@ test('scan keeps partial du output', { skip: process.getuid?.() === 0 && 'root c
   const locked = path.join(home, 'Private');
   fs.mkdirSync(path.join(locked, 'inner'), { recursive: true }); fs.chmodSync(locked, 0o000);
   t.after(() => fs.chmodSync(locked, 0o755));
+  // watch du itself: it must really have failed for this test to mean anything
+  const orig = server._diskHooks.du; let res;
+  server._diskHooks.du = async (...a) => (res = await orig(...a));
+  t.after(() => { server._diskHooks.du = orig; });
+  server.clearDiskView();
   const v = await server.scanDisk();
+  assert.equal(res.ok, false, 'du exited non-zero');
+  assert.match(res.err, /Permission denied|Operation not permitted/);
   assert.ok(find(v.tree, path.join(home, 'Downloads')), 'the readable folders are still there');
+  assert.ok(!find(v.tree, path.join(locked, 'inner')), 'nothing made up for the locked folder');
 });
 
 test('the drill-down scan stays inside home', async () => {

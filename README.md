@@ -32,9 +32,14 @@ When a dev server or Claude session disappears, DevMon checks whether the system
 Memory per app (browsers, IDEs, Docker, simulators, MCP servers, test workers, …), processes growing fast, open tabs per browser, Postgres and Docker, and caches you can clear, each with a plain explanation of what clearing it costs.
 
 **Maps your disk.**
-Click the Disk card to see your home folder as coloured blocks, sized by the space each folder takes and coloured by what it is: caches, installed packages, Xcode data, your own files, the Trash. Click a block to see what it is; open it to go inside. Caches and installed packages can be deleted, your own files can only be moved to the Trash, and the system and anything outside your home folder can't be touched from here. A running server's `node_modules` is never deleted.
+Click the Disk card to see your home folder as coloured blocks, sized by the space each folder takes and coloured by what it is: caches, installed packages, developer tools (Xcode, Android emulators and SDKs, simulators), iPhone backups and virtual machines, games, your own files, the Trash. Click a block to see what it is in plain words; open it to go inside.
 
-<img src="docs/disk-map.png?v=0.3.0" alt="The disk map: home folder as coloured blocks, with the Trash selected" width="720">
+- **What can go:** caches and a project's installed packages can be deleted; your own files, backups and virtual machines can only be moved to the Trash. A running server's `node_modules` is never deleted, and keys and passwords (`~/.ssh`, `~/.gnupg`, `~/.aws`, Keychains) never get a button.
+- **Any folder or drive:** pick your whole disk, an external drive, or type any folder. Outside your home folder the map only measures (view only), and "Show in Finder" takes you there.
+- **Your own rules:** in Settings → Disk map rules, mark a folder (`~/work/datasets`, or a name like `.terraform`) as a cache, as your files, or as never to be touched.
+- **Linux too:** Flatpak and Snap caches, XDG folders, Steam and the Linux Trash are recognised.
+
+<img src="docs/disk-map.png?v=0.3.0b" alt="The disk map inside iPhone backups, with one backup selected" width="720">
 
 **Works the way you do.**
 Light and dark themes, a layout you can reorder and hide ("Arrange" in the header), keyboard shortcuts (`?` lists them), and a menu-bar icon on macOS that shows memory in colour.
@@ -182,7 +187,7 @@ Environment variables: `PORT` (overrides `port`), `DEVMON_HOME`, `DEVMON_ROOT`, 
 ## Good to know
 
 - "Purge cached memory" runs `sudo -n purge`, which only works if you've allowed that without a password. DevMon never asks for your password.
-- The disk map measures your home folder with `du` when you first open it (usually under a minute) and keeps the result until you press Rescan. "Move to Trash" moves the item into your Trash, where you can drag it back out (Finder's "Put Back" isn't available for it). "Delete" and "Empty Trash" can't be undone, and both ask first. Installed packages are only offered for deletion inside a project (next to its `package.json`, `Podfile` or Python venv), never inside apps, editors or Node version managers.
+- The disk map measures your home folder with `du` when you first open it (usually under a minute; a whole disk can take several minutes) and keeps the result until you press Rescan. On macOS the first scan may ask whether Node can access your Desktop, Documents and Downloads; without that, those folders show as smaller than they are. "Move to Trash" moves the item into your Trash, where you can drag it back out (Finder's "Put Back" isn't available for it). "Delete" and "Empty Trash" can't be undone, and both ask first. Installed packages are only offered for deletion inside a project (next to its `package.json`, `Podfile` or Python venv), never inside apps, editors or Node version managers.
 - The browser tabs panel (macOS) uses AppleScript. macOS asks for Automation permission the first time, once per browser.
 
 ## Development
