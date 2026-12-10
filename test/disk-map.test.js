@@ -7,6 +7,8 @@ const ctx = {
   home: '/Users/me', trash: '/Users/me/.Trash',
   safe: ['/Users/me/.npm/_cacache'], projectCaches: ['.next/cache'],
   running: ['/Users/me/code/shop/web'], own: ['/Users/me/.devmon'],
+  // project marker files that "exist" in this made-up home
+  exists: (p) => ['code/a', 'code/shop/web', 'code/other'].some((d) => p === `/Users/me/${d}/package.json`),
 };
 const H = (p) => '/Users/me/' + p;
 
@@ -93,4 +95,20 @@ test('real-world cases from a real scan', () => {
     assert.equal(actionFor({ path: p, name: 'x', size: 1, children: [] }, c), null, p);
     assert.ok(removeProblem(p, 'trash', c), p);
   }
+});
+
+test('package folders are only "safe to delete" inside a real project', () => {
+  const del = (rel) => actionFor({ path: H(rel), name: rel, size: 1, children: [] }, ctx);
+  assert.equal(kindOf(H('code/a/node_modules'), ctx), 'deps');
+  // same names, but not a project's packages: never Delete
+  for (const rel of ['Music/Pods', 'Documents/venv', 'code/b/node_modules', '.nvm/versions/node/v20.1.0/lib/node_modules',
+    '.vscode/extensions/x/node_modules', 'Applications/Foo.app/Contents/Resources/app/node_modules']) {
+    assert.notEqual(kindOf(H(rel), ctx), 'deps', rel);
+    assert.notEqual(del(rel), 'delete', rel);
+    assert.ok(removeProblem(H(rel), 'delete', ctx), rel);
+  }
+  const c = { ...ctx, exists: (p) => p === H('ios/Podfile') || p === H('ml/.venv/pyvenv.cfg') || p === H('Applications/Foo.app/Contents/Resources/app/package.json') };
+  assert.equal(kindOf(H('ios/Pods'), c), 'deps');
+  assert.equal(kindOf(H('ml/.venv'), c), 'deps');
+  assert.notEqual(kindOf(H('Applications/Foo.app/Contents/Resources/app/node_modules'), c), 'deps', 'inside an app');
 });

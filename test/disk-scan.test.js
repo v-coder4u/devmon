@@ -133,3 +133,53 @@ test("a running server's node_modules is shown as blocked, with the reason", asy
   assert.match(nm.blocked, /Stop the dev server/);
   assert.equal(find(v.tree, path.join(home, 'Library/Caches/Foo')).blocked, null);
 });
+
+test('removing something deeper than the cached map still shrinks it', async () => {
+  setup();
+  file('code/app/node_modules/lib/deep/more/x.bin', 1 * MB); file('Downloads/a/b/c/d.bin', 2 * MB);
+  const before = (await server.scanDisk()).tree.size;
+  const r = await server.removeDiskItem(path.join(home, 'Downloads/a/b/c'), 'trash');
+  assert.equal(r.ok, true);
+  assert.ok(server.diskView().tree.size <= before - 2 * MB, 'home shrank by what was moved');
+});
+
+test('the safety check runs again right before acting', async (t) => {
+  setup();
+  await server.scanDisk();
+  const nm = path.join(home, 'code/app/node_modules');
+  // a dev server starts while the size is being measured
+  const orig = server._diskHooks.beforeAct;
+  server._diskHooks.beforeAct = () => server.setSnapshot({ services: [{ name: 'app', running: true, project: path.join(home, 'code/app') }], detected: [] });
+  t.after(() => { server._diskHooks.beforeAct = orig; server.setSnapshot(null); });
+  const r = await server.removeDiskItem(nm, 'delete');
+  assert.equal(r.ok, false); assert.match(r.msg, /Stop the dev server/);
+  assert.ok(fs.existsSync(nm));
+});
+
+test('folder scans share one du per folder and run one at a time', async () => {
+  setup();
+  const d = path.join(home, 'code');
+  const a = server.scanDisk(d), b = server.scanDisk(d);
+  assert.strictEqual(a, b);
+  await a;
+});
+
+test('a scan that fails is reported, not retried forever', async (t) => {
+  setup();
+  const orig = server._diskHooks.du;
+  server._diskHooks.du = async () => { throw new Error('du broke'); };
+  t.after(() => { server._diskHooks.du = orig; });
+  await server.clearDiskView();
+  await assert.rejects(server.scanDisk(), /du broke/);
+  assert.match(server.diskStatus().error, /du broke/);
+});
+
+test('a Trash DevMon cannot read is refused, never written blind', async (t) => {
+  setup();
+  const z = file('Downloads/z.zip', 1000);
+  fs.chmodSync(trash, 0o000); t.after(() => fs.chmodSync(trash, 0o755));
+  const r = await server.removeDiskItem(z, 'trash');
+  assert.equal(r.ok, false);
+  assert.match(r.msg, /^DevMon can't reach the Trash/);
+  assert.ok(fs.existsSync(z));
+});

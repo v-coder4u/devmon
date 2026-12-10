@@ -182,7 +182,7 @@ Environment variables: `PORT` (overrides `port`), `DEVMON_HOME`, `DEVMON_ROOT`, 
 ## Good to know
 
 - "Purge cached memory" runs `sudo -n purge`, which only works if you've allowed that without a password. DevMon never asks for your password.
-- The disk map measures your home folder with `du` when you first open it (usually under a minute) and keeps the result until you press Rescan. "Move to Trash" works like Finder's; "Delete" and "Empty Trash" can't be undone, and both ask first.
+- The disk map measures your home folder with `du` when you first open it (usually under a minute) and keeps the result until you press Rescan. "Move to Trash" moves the item into your Trash, where you can drag it back out (Finder's "Put Back" isn't available for it). "Delete" and "Empty Trash" can't be undone, and both ask first. Installed packages are only offered for deletion inside a project (next to its `package.json`, `Podfile` or Python venv), never inside apps, editors or Node version managers.
 - The browser tabs panel (macOS) uses AppleScript. macOS asks for Automation permission the first time, once per browser.
 
 ## Development

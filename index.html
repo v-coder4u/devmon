@@ -1020,6 +1020,10 @@ async function openDiskMap() {
 async function loadDiskMap() {
   const v = await (await fetch('/api/disk-map')).json();
   clearTimeout(dmPoll);
+  if (v.error) {
+    $('mBody').innerHTML = `<div class="dm-wait"><div style="font-size:15px;color:var(--tx);margin-bottom:6px">Couldn't measure your home folder</div><div>${esc(v.error)}</div><div style="margin-top:12px"><button onclick="dmRescan()">Try again</button></div></div>`;
+    return;
+  }
   if (v.scanning) {
     const secs = Math.max(0, Math.round((Date.now() - (v.startedAt || Date.now())) / 1000));
     $('mBody').innerHTML = `<div class="dm-wait"><div style="font-size:15px;color:var(--tx);margin-bottom:6px">Measuring your home folder…</div><div>${secs} s so far · usually under a minute</div></div>`;

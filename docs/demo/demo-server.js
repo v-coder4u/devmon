@@ -31,7 +31,8 @@ function demoDiskMap() {
   }
   for (const p of kb.keys()) if (p !== H) add(p, Math.round(kb.get(p) * 0.02)); // a few loose files in every folder
   const text = [...kb].map(([p, v]) => `${v}\t${p}`).join('\n');
-  const ctx = { home: H, trash: `${H}/.Trash`, safe: [`${H}/.npm/_cacache`, `${H}/.gradle/caches`], projectCaches: ['.next/cache'], running: [`${H}/code/shop/web`, `${H}/code/shop/api`], own: [`${H}/.devmon`] };
+  const ctx = { home: H, trash: `${H}/.Trash`, safe: [`${H}/.npm/_cacache`, `${H}/.gradle/caches`], projectCaches: ['.next/cache'], running: [`${H}/code/shop/web`, `${H}/code/shop/api`], own: [`${H}/.devmon`],
+    exists: (p) => p.startsWith(`${H}/code/`) && /\/(package\.json|pyvenv\.cfg)$/.test(p) }; // the made-up projects' marker files
   const decorate = (n) => { n.kind = DM.kindOf(n.path, ctx); n.action = DM.actionFor(n, ctx); n.blocked = n.action ? DM.removeProblem(n.path, n.action, ctx) : null; n.children.forEach(decorate); return n; };
   const tree = decorate(DM.prune(DM.parseDu(text, H), 0.4 * GB));
   const disk = { total: 494 * GB, used: 391 * GB, avail: 103 * GB };
