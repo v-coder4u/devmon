@@ -1219,6 +1219,7 @@ const server = http.createServer(async (req, res) => {
     if (!['localhost', '127.0.0.1', '::1'].includes(host)) return send(res, 403, { ok: false, msg: 'forbidden host' });
     if (req.method === 'GET') {
       if (url.pathname === '/') return send(res, 200, fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'), 'text/html; charset=utf-8');
+      if (url.pathname === '/treemap.js') return send(res, 200, fs.readFileSync(path.join(__dirname, 'lib/treemap.js'), 'utf8'), 'text/javascript; charset=utf-8');
       if (url.pathname === '/favicon.ico') return send(res, 204, '');
       if (url.pathname === '/api/config') return send(res, 200, settingsView());
       if (url.pathname === '/api/stats') {

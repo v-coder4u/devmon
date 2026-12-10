@@ -48,6 +48,13 @@ test('DevMon server', { skip: !mac && 'macOS and Linux only' }, async (t) => {
     assert.ok(s.top.length > 0);
   });
 
+  await t.test('serves the treemap layout script', async () => {
+    const r = await get(port, '/treemap.js');
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('content-type'), /^text\/javascript/);
+    assert.match(await r.text(), /squarify/);
+  });
+
   await t.test('refuses requests for another host name (DNS rebinding)', async () => {
     assert.equal(await rawStatus(port, '/api/stats', 'GET', { Host: 'evil.example.com' }), 403);
     assert.equal(await rawStatus(port, '/api/settings', 'POST', { Host: `evil.example.com:${port}`, 'X-DevMon': '1', 'Content-Type': 'application/json' }), 403);
