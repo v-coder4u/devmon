@@ -307,7 +307,7 @@
   </section>
 
   <section class="card c5">
-    <h2>Low-memory guard for coding agents <span class="sp"></span><label class="sw" style="text-transform:none;letter-spacing:0"><input type="checkbox" id="guardClaude"> On</label></h2>
+    <h2>Guard for coding agents</h2>
     <div id="claudeInt" class="sub"></div>
   </section>
   </div>
@@ -420,7 +420,6 @@ $('filter').oninput = () => last && renderProcs(last);
 $('auto').onchange = (e) => post('/api/settings', { autoCleanup: e.target.checked });
 $('notify').onchange = (e) => post('/api/settings', { notify: e.target.checked });
 $('autoRestart').onchange = (e) => post('/api/settings', { autoRestart: e.target.checked });
-$('guardClaude').onchange = (e) => post('/api/settings', { guardClaude: e.target.checked });
 let range = '10m';
 document.querySelectorAll('#ranges button').forEach((b) => b.onclick = () => {
   range = b.dataset.r; document.querySelectorAll('#ranges button').forEach((x) => x.classList.toggle('on', x === b));
@@ -484,7 +483,7 @@ function render(d) {
   $('status').className = 'pill ' + lv;
   $('status').textContent = lv === 'ok' ? 'Healthy' : lv === 'warn' ? 'Getting tight' : 'Critical';
   document.title = (lv === 'ok' ? '' : lv === 'bad' ? '🔴 ' : '🟠 ') + `DevMon · ${usedPct}%`;
-  $('auto').checked = d.autoCleanup; $('notify').checked = d.notifyOn; $('autoRestart').checked = d.autoRestart; $('guardClaude').checked = d.guardClaude;
+  $('auto').checked = d.autoCleanup; $('notify').checked = d.notifyOn; $('autoRestart').checked = d.autoRestart; 
   const runningIds = d.services.filter((s) => s.running || s.starting).map((s) => s.id).sort().join(',');
   $('profileRow').style.display = d.services.length ? 'flex' : 'none';
   $('profiles').innerHTML = d.profiles.map((p) => `<button class="${[...p.services].sort().join(',') === runningIds ? 'primary' : ''}" title="${esc(p.services.join(', ') || 'nothing')}" onclick="applyProfile('${p.id}','${nq(p.name)}')">${esc(p.name)}</button>`).join(' ');
@@ -496,13 +495,22 @@ function render(d) {
     : '<tr><td class="sub empty">No crashes recorded. DevMon notes here when something ends because memory ran out.</td></tr>';
   const h = d.claudeHooks || {}, hc = d.hookCalls || {};
   const okb = (v) => v ? '<span class="tag ok">on</span>' : '<span class="tag warn">not installed</span>';
-  $('claudeInt').innerHTML = `<div class="kv"><span>Status line</span><span>${okb(h.statusLine)} memory % and this chat's size under the prompt</span>
-    <span>Heavy-command guard</span><span>${okb(h.guard)} ${hc.lastPretool ? `last checked ${ago(hc.lastPretool)} · ${hc.pretool} checks since restart` : 'not called yet'}</span>
+  const sw2 = (id, on) => `<label class="sw"><input type="checkbox" ${on ? 'checked' : ''} onchange="post('/api/settings',{${id}:this.checked})"> On</label>`;
+  const filesOld = h.guard && (d.agentHooks?.claude || {}).files === false; // installed before file tools were watched
+  $('claudeInt').innerHTML = `<div class="kv"><span>Security check</span><span>${sw2('guardSecurity', d.guardSecurity)} asks before risky actions: running downloaded code, reading keys, sending files away, wiping folders, adding startup items, turning off protections</span>
+    <span>Low-memory guard</span><span>${sw2('guardClaude', d.guardClaude)} holds back builds, test suites and dev servers when memory is low</span>
+    <span>Claude Code hooks</span><span>${okb(h.guard)} ${hc.lastPretool ? `last checked ${ago(hc.lastPretool)} · ${hc.pretool} checks since restart` : 'not called yet'}</span>
+    <span>Status line</span><span>${okb(h.statusLine)} memory % and this chat's size under the prompt</span>
     <span>Low-memory note</span><span>${okb(h.prompt)} added to your message when memory is low</span></div>
-    ${h.statusLine && h.guard && h.prompt ? '' : `<p style="margin:10px 0 0"><button class="primary" onclick="connectAgent('claude','Claude Code','~/.claude/settings.json')">Connect Claude Code</button></p>`}
+    ${h.statusLine && h.guard && h.prompt && !filesOld ? '' : `<p style="margin:10px 0 0">${filesOld ? '<span class="sub">Connected before DevMon checked file reads and edits. </span>' : ''}<button class="primary" onclick="connectAgent('claude','Claude Code','~/.claude/settings.json')">${filesOld ? 'Connect again' : 'Connect Claude Code'}</button></p>`}
     ${otherAgentsHtml(d.agentHooks || {})}
-    <p style="margin:10px 0 6px">When memory is low, connected agents can't start builds, test suites or dev servers until something is freed. To run one anyway, tell the agent "run it anyway".</p>
-    ${d.blocked.length ? '<div style="margin-top:8px"><b style="color:var(--tx)">Recently held back</b>' + d.blocked.map((b) => `<div class="cmd" title="${esc(b.cmd)}">${ago(b.t)} · ${b.freePct}% free · ${b.agent && b.agent !== 'Claude' ? esc(b.agent) + ' · ' : ''}${esc(b.cmd)}</div>`).join('') + '</div>' : '<div>Nothing held back yet.</div>'}`;
+    <p style="margin:10px 0 6px">Claude Code asks you before a risky action; Codex and Gemini CLI can't ask, so they're stopped and told to leave it to you. When memory is low, heavy commands wait until something is freed (tell the agent "run it anyway" to override; that doesn't skip the security check).</p>
+    ${d.blocked.length ? '<div style="margin-top:8px"><b style="color:var(--tx)">Recently stopped or asked about</b>' + d.blocked.map((b) => {
+      const who = b.agent && b.agent !== 'Claude' ? esc(b.agent) + ' · ' : '';
+      return b.kind === 'security'
+        ? `<div style="margin-top:6px">${ago(b.t)} · <span class="tag ${b.asked ? 'warn' : 'bad'}">${b.asked ? 'asked you' : 'refused'}</span> ${who}${esc(b.reason[0].toUpperCase() + b.reason.slice(1))}</div><div class="cmd" title="${esc(b.cmd)}" style="margin-bottom:4px">${esc(b.cmd)}</div>`
+        : `<div class="cmd" title="${esc(b.cmd)}">${ago(b.t)} · ${b.freePct}% free · ${who}${esc(b.cmd)}</div>`;
+    }).join('') + '</div>' : '<div>Nothing stopped yet.</div>'}`;
   const tm = f.minutesLeft ?? f.trendMinutes;
   const fc = tm != null ? `At this rate memory runs out in about ${Math.round(tm)} min${f.minutesLeft == null ? ' (plenty free for now)' : ''}` : f.availSlopeMbMin == null ? 'Collecting a trend (2 min)…' : 'Memory use is steady';
   $('forecastSub').textContent = f.availSlopeMbMin == null ? 'Trend: collecting (2 min)…' : Math.abs(f.availSlopeMbMin) < 5 ? 'Trend: free memory is steady' : `Trend: free memory ${f.availSlopeMbMin > 0 ? 'rising' : 'falling'} ${Math.abs(f.availSlopeMbMin).toFixed(0)} MB/min`;
@@ -951,7 +959,7 @@ function drawSettings() {
   const sw = (k, label, tip = '') => `<label class="sw" title="${esc(tip)}"><input type="checkbox" data-k="${k}" ${S[k] ? 'checked' : ''}> ${label}</label>`;
   $('mBody').innerHTML = `<div class="set">
     <h3>General</h3>
-    <div class="checks" style="margin-bottom:10px">${sw('notify', 'Notifications')}${sw('autoCleanup', 'Auto-cleanup', 'When memory is critical, stop leftover Playwright browsers and test workers whose parent has exited')}${sw('autoRestart', 'Restart servers that keep growing past their limit')}${sw('guardClaude', 'Coding-agent guard')}${sw('checkUpdates', 'Check for updates daily', 'Asks GitHub once a day whether a newer release exists. Nothing about you or your Mac is sent.')}</div>
+    <div class="checks" style="margin-bottom:10px">${sw('notify', 'Notifications')}${sw('autoCleanup', 'Auto-cleanup', 'When memory is critical, stop leftover Playwright browsers and test workers whose parent has exited')}${sw('autoRestart', 'Restart servers that keep growing past their limit')}${sw('guardSecurity', 'Security check for coding agents', 'Claude Code asks you first, and Codex and Gemini CLI are stopped, before running downloaded code, reading keys, sending files away, wiping folders, adding startup items or turning off protections')}${sw('guardClaude', 'Low-memory guard for coding agents')}${sw('checkUpdates', 'Check for updates daily', 'Asks GitHub once a day whether a newer release exists. Nothing about you or your Mac is sent.')}</div>
     <p class="sub" style="margin:-4px 0 10px">Notifications are sent via <b style="color:var(--tx)">${esc(last?.notifyVia || '…')}</b>${last?.notifyVia === 'osascript'
       ? '. Clicking one opens Script Editor (a macOS limitation). Install the menu-bar icon (<code>devmon install</code>) or <code>brew install terminal-notifier</code>, and clicking opens DevMon instead.' : '; clicking one opens this dashboard.'}
       <button style="margin-left:6px" onclick="post('/api/test-notification')">Send a test</button></p>

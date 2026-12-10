@@ -41,6 +41,9 @@ Click the Disk card to see your home folder as coloured blocks, sized by the spa
 
 <img src="docs/disk-map.png?v=0.3.0b" alt="The disk map inside iPhone backups, with one backup selected" width="720">
 
+**Stops a tricked coding agent.**
+Instructions hidden in a web page, an issue or a package can talk an agent into something harmful. With the hooks connected, DevMon checks every command (and every file read or edit) before Claude Code, Codex or Gemini CLI runs it. It looks for running code downloaded on the spot, reading SSH keys or cloud logins, sending files to another computer, wiping your home folder or the disk, adding something that starts by itself, turning off Gatekeeper, SIP or the firewall, and changing DevMon's own settings or the agent's hooks. Claude Code asks you first, with DevMon's reason. Codex and Gemini CLI can't ask from a hook, so they're stopped and told to leave it to you. Everyday work (`rm -rf node_modules`, `curl localhost`, `ssh`, `git push`) isn't affected. It's a tripwire for the obvious moves, not a sandbox, and it can be turned off on the guard card.
+
 **Checks what starts by itself.**
 The Security card lists everything set to run on its own (launch agents and daemons, systemd services and autostart entries on Linux, crontab, and suspicious lines in shell startup files like `~/.zshrc`) and explains anything that looks like something an attacker left behind: code downloaded and run on the spot, remote-control shells, hidden or temporary folders, unsigned programs, fake `com.apple` names. "Disable" stops it and moves it to a quarantine folder (a shell or crontab line is commented out instead); Restore puts it back, and "Trust" stops it being flagged until it changes. Nothing is ever deleted, nothing leaves your machine, and it only runs when you click Scan. It isn't an antivirus: macOS's own XProtect still does that.
 
