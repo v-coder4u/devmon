@@ -122,3 +122,12 @@ test('review: the view says what could not be checked', async () => {
   setup('darwin');
   assert.match((await server.programsScan()).programs.note, /report/);
 });
+
+test('minor: a program run by you and by another user can still be quit for your copies', async () => {
+  setup('darwin', [{ pid: 60, uid: ME, exe: '/tmp/.x/shared' }, { pid: 61, uid: 0, exe: '/tmp/.x/shared' }]);
+  const v = await server.programsScan();
+  const it = byExe(v, '/shared');
+  assert.deepEqual([it.myPids, it.otherPids], [[60], [61]]);
+  const r = await server.quitProgram(it.id);
+  assert.equal(r.ok, true); assert.deepEqual(kills, [[60, 'SIGTERM']]); assert.match(r.msg, /sudo kill 61/);
+});

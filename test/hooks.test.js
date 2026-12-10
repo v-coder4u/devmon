@@ -19,7 +19,7 @@ test('installs into an empty settings file', () => {
   fs.rmSync(file, { force: true });
   assert.equal(install(false, 7777).ok, true);
   const s = read();
-  assert.equal(s.hooks.PreToolUse[0].matcher, 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit');
+  assert.equal(s.hooks.PreToolUse[0].matcher, 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit|Grep');
   assert.ok(s.statusLine.command.endsWith(`${path.join(ROOT, 'claude', 'statusline.sh')}"`));
   assert.equal(commands(s).length, 2);
 });
@@ -95,7 +95,7 @@ test('installs into Gemini CLI settings with its own event names and millisecond
   assert.equal(s.theme, 'Dracula');
   assert.equal(s.hooks.BeforeTool.length, 2);
   const ours = s.hooks.BeforeTool[1];
-  assert.equal(ours.matcher, 'run_shell_command|read_file|read_many_files|write_file|replace');
+  assert.equal(ours.matcher, 'run_shell_command|read_file|read_many_files|write_file|replace|search_file_content');
   assert.equal(ours.hooks[0].timeout, 5000);
   assert.match(ours.hooks[0].command, /^DEVMON=http:\/\/127\.0\.0\.1:8123 ".*pretool\.sh" gemini$/);
   assert.match(s.hooks.BeforeAgent[0].hooks[0].command, /prompt\.sh" gemini$/);
@@ -136,7 +136,7 @@ test('an older install that only watched Bash is widened to file tools, once', (
   const pre = read().hooks.PreToolUse;
   const ours = pre.filter((m) => m.hooks.some((h) => h.command.includes('pretool.sh')));
   assert.equal(ours.length, 1);
-  assert.equal(ours[0].matcher, 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit');
+  assert.equal(ours[0].matcher, 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit|Grep');
   assert.ok(pre.some((m) => m.matcher === 'Edit' && m.hooks[0].command === 'my-lint.sh'), "the user's own hook stays");
   assert.equal(install.status().claude.files, true);
 });
@@ -148,4 +148,18 @@ test('Codex watches apply_patch too', () => {
   assert.equal(j.hooks.PreToolUse[0].matcher, 'Bash|apply_patch');
   assert.equal(install.status().codex.files, true);
   install(true, 7777, 'codex');
+});
+
+test('minor: Claude also watches Grep; a hand-widened matcher counts as current and is kept', () => {
+  fs.rmSync(file, { force: true });
+  install(false, 7777);
+  assert.match(read().hooks.PreToolUse[0].matcher, /(^|\|)Grep(\||$)/);
+  const s = read(); s.hooks.PreToolUse[0].matcher = '*'; fs.writeFileSync(file, JSON.stringify(s));
+  assert.equal(install.status().claude.files, true, "'*' covers everything");
+  install(false, 7777);
+  assert.equal(read().hooks.PreToolUse[0].matcher, '*', "reconnecting keeps the user's wider matcher");
+  const t = read(); t.hooks.PreToolUse[0].matcher = 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit|Grep|Glob|WebFetch'; fs.writeFileSync(file, JSON.stringify(t));
+  assert.equal(install.status().claude.files, true, 'a superset counts');
+  const u = read(); u.hooks.PreToolUse[0].matcher = 'Bash'; fs.writeFileSync(file, JSON.stringify(u));
+  assert.equal(install.status().claude.files, false);
 });

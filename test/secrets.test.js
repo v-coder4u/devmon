@@ -82,3 +82,13 @@ test('review: many private-key headers on long lines are judged quickly', () => 
     const s = Date.now(); S.findSecrets(t); assert.ok(Date.now() - s < 300, `took ${Date.now() - s} ms`);
   }
 });
+
+// ---------- deferred review items ----------
+test('minor: more key formats, and an AWS key right after an underscore', () => {
+  const f = (t) => S.findSecrets(t).map((x) => x.rule);
+  assert.deepEqual(f(`//registry.npmjs.org/:_authToken=${j('npm_', 'Q2mX9pL4nR7tYv3BwC8dE1fG5hJ6kL0Zr4Ws')}`), ['npm']);
+  assert.deepEqual(f(`token: ${j('glpat-', 'Q2mX9pL4nR7tYv3BwC8d')}`), ['gitlab']);
+  assert.deepEqual(f(`HF=${j('hf_', 'QmXpLnRtYvBwCdEfGhJkLzrWsUtVbNcMdQ')}`), ['huggingface']);
+  assert.deepEqual(f(j('xo', 'xe-1-', 'My4yNzE4MTY1NjE5ODcz')), ['slack']);
+  assert.deepEqual(f(`AWS_KEY_${j('AKIA', 'Z7Q2', 'MXL4', 'P9RT', 'BC3F')}`), ['aws']);
+});

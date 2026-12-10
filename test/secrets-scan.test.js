@@ -54,7 +54,7 @@ test('scan finds what the spec lists, and nothing it should skip', async () => {
   assert.equal(v.secrets.items.filter((i) => i.type === 'committed').length, 1, 'not the example, lockfile, big file, binary or symlink');
   assert.equal(find(v, 'env-unignored', '/.env').level, 'medium');
   assert.equal(find(v, 'env-tracked', '/.env.tracked').level, 'medium');
-  assert.match(find(v, 'env-tracked').command, /^git -C '.*\/code\/app' rm --cached '\.env\.tracked'$/);
+  assert.match(find(v, 'env-tracked').command, /^git -C '.*\/code\/app' rm --cached -- '\.env\.tracked'$/);
   assert.ok(find(v, 'readable', '/code/app/.env'));
   assert.ok(!find(v, 'readable', '.env.local') && !find(v, 'env-unignored', '.env.local'));
   assert.ok(find(v, 'readable', '/.ssh/id_ed25519') && find(v, 'readable', '/.ssh'));
@@ -192,4 +192,38 @@ test('review: without git, the card says projects were not checked', async () =>
     assert.equal(v.secrets.repos, 0); assert.match(v.secrets.note, /git isn't installed/);
     assert.ok(find(v, 'readable', '/.ssh/id_ed25519'), 'key files are still checked');
   } finally { delete server._secretHooks.hasGit; }
+});
+
+// ---------- deferred review items ----------
+test('minor: Make private refuses a folder swapped for a link since the scan', async () => {
+  setup();
+  const v = await server.secretsScan();
+  const key = find(v, 'readable', '/.ssh/id_ed25519');
+  const other = path.join(outside, 'sshcopy'); fs.rmSync(other, { recursive: true, force: true }); fs.mkdirSync(other);
+  fs.writeFileSync(path.join(other, 'id_ed25519'), 'x'); fs.chmodSync(path.join(other, 'id_ed25519'), 0o644);
+  fs.renameSync(path.join(home, '.ssh'), path.join(home, '.ssh-old')); fs.symlinkSync(other, path.join(home, '.ssh'));
+  const r = await server.fixSecret(key.id);
+  assert.equal(r.ok, false); assert.match(r.msg, /changed since/);
+  assert.equal(fs.statSync(path.join(other, 'id_ed25519')).mode & 0o777, 0o644);
+});
+
+test('minor: the projects folder is checked where it really points', () => {
+  setup();
+  fs.symlinkSync(outside, path.join(home, 'linked-out'));
+  assert.equal(server.saveSettings({ secretsRoot: path.join(home, 'linked-out') }).ok, false);
+});
+
+test('minor: the git rm command ends options before the path', async () => {
+  setup();
+  const v = await server.secretsScan();
+  assert.match(find(v, 'env-tracked').command, / rm --cached -- '\.env\.tracked'$/);
+});
+
+test('minor: a scan of big text files lets the server breathe by bytes read, not only every 200 files', async () => {
+  setup();
+  for (let i = 0; i < 10; i++) put(`code/app/data/f${i}.txt`, 'x'.repeat(1000 * 1000));
+  git('add', '-A');
+  let n = 0; server._secretHooks.breathe = () => { n++; return Promise.resolve(); };
+  try { await server.secretsScan(); } finally { delete server._secretHooks.breathe; }
+  assert.ok(n >= 1, `breathed ${n} times`);
 });
