@@ -719,6 +719,69 @@ async function duTree(dir, depth, root) {
   const tree = DM.parseDu(r.out, dir);
   return decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx(), root && root !== DISK_HOME ? root : null);
 }
+// ---- one permission instead of many ----
+// macOS asks separately for each of these (and, for Containers, once per app: hundreds of prompts) unless the program
+// reading them has Full Disk Access. Without it, the home map skips them and says so, and the page explains how to
+// grant access once. Only the real home folder is protected this way (tests use a temporary one).
+const TCC_FOLDERS = new Set(['Desktop', 'Documents', 'Downloads', 'Pictures', 'Music', 'Library/Mobile Documents', 'Library/CloudStorage', 'Library/Containers',
+  'Library/Group Containers', 'Library/Mail', 'Library/Messages', 'Library/Safari', 'Library/Calendars', 'Library/Reminders', 'Library/Cookies', 'Library/HomeKit',
+  'Library/Suggestions', 'Library/Biome', 'Library/Photos', 'Library/Accounts', 'Library/IdentityServices']);
+const FDA_SETTINGS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles';
+// Full Disk Access? macOS's own permission database can only be opened with it (trying never shows a prompt)
+function fdaGranted() {
+  if (IS_LINUX) return true;
+  for (const f of [path.join(HOME, 'Library/Application Support/com.apple.TCC/TCC.db'), '/Library/Application Support/com.apple.TCC/TCC.db']) {
+    try { fs.closeSync(fs.openSync(f, 'r')); return true; } catch (e) { if (e.code === 'EPERM' || e.code === 'EACCES') return false; }
+  }
+  return null; // couldn't tell: behave as before
+}
+const diskAccess = () => ({ needed: !IS_LINUX && DISK_HOME === HOME && fdaGranted() === false, node: (() => { try { return fs.realpathSync(process.execPath); } catch { return process.execPath; } })(), settingsUrl: FDA_SETTINGS });
+_diskHooks.mustAsk = () => diskAccess().needed;
+// The home folder, measured a top-level folder at a time (and Library a folder at a time), a few at once: about twice
+// as fast as one du over everything, and it can leave out what macOS protects.
+async function scanHome(depth) {
+  const skip = _diskHooks.mustAsk() ? TCC_FOLDERS : new Set(), notMeasured = [];
+  const jobs = []; let homeFiles = 0, libFiles = 0; const lib = path.join(DISK_HOME, 'Library'); let hasLib = false;
+  const ents = (d) => { try { return fs.readdirSync(d, { withFileTypes: true }); } catch { return []; } };
+  const blocks = (p) => { try { return fs.lstatSync(p).blocks * 512; } catch { return 0; } };
+  for (const e of ents(DISK_HOME)) {
+    const p = path.join(DISK_HOME, e.name);
+    if (skip.has(e.name)) { notMeasured.push(e.name); continue; }
+    if (!e.isDirectory()) { homeFiles += blocks(p); continue; }
+    if (e.name !== 'Library' || IS_LINUX) { jobs.push([p, Math.max(0, depth - 1), 'home']); continue; }
+    hasLib = true;
+    for (const l of ents(lib)) {
+      const lp = path.join(lib, l.name), rel = 'Library/' + l.name;
+      if (skip.has(rel)) { notMeasured.push(rel); continue; }
+      if (l.isDirectory()) jobs.push([lp, Math.max(0, depth - 2), 'lib']); else libFiles += blocks(lp);
+    }
+  }
+  const results = new Array(jobs.length); let next = 0;
+  const worker = async () => { while (next < jobs.length) { const i = next++; const [p, d] = jobs[i]; const r = await _diskHooks.du(p, d); results[i] = DM.parseDu(r.out, p); } };
+  await Promise.all(Array.from({ length: Math.min(6, jobs.length) }, worker));
+  const top = [], libKids = [];
+  results.forEach((t, i) => (jobs[i][2] === 'lib' ? libKids : top).push(t));
+  if (hasLib) top.push({ name: 'Library', path: lib, size: libFiles + blocks(lib) + libKids.reduce((s, c) => s + c.size, 0), children: libKids });
+  const tree = { name: path.basename(DISK_HOME) || DISK_HOME, path: DISK_HOME, size: homeFiles + blocks(DISK_HOME) + top.reduce((s, c) => s + c.size, 0), children: top };
+  return { tree: decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx(), null), notMeasured: notMeasured.sort() };
+}
+// ---- the last home map, kept on disk so the next visit (or a restart) shows it at once while a fresh one runs ----
+const DISK_CACHE_FILE = path.join(STATE_DIR, 'disk-home.json');
+function saveDiskCache(view) { try { fs.writeFileSync(DISK_CACHE_FILE, JSON.stringify(view)); } catch {} }
+function loadDiskCache() {
+  try { const v = JSON.parse(fs.readFileSync(DISK_CACHE_FILE, 'utf8')); if (v && v.home === DISK_HOME && v.tree) { DISK_SCAN.view = { ...v, cached: true }; return true; } } catch {}
+  return false;
+}
+// what GET /api/disk-map answers for the home folder
+function diskHomeState() {
+  const v = DISK_SCAN.view;
+  if (v && v.cached && !DISK_SCAN.running) scanDisk().catch((e) => console.error('disk scan:', e.message));
+  if (v) return v.cached ? { ...v, refreshing: !!DISK_SCAN.running } : v;
+  if (DISK_SCAN.error && !DISK_SCAN.running) return { error: DISK_SCAN.error }; // shown with a Try again button
+  scanDisk().catch((e) => console.error('disk scan:', e.message));
+  return { scanning: true, startedAt: DISK_SCAN.startedAt };
+}
+
 // Where the map can look: the home folder, the whole disk, and each external drive.
 async function diskPlaces() {
   const list = [{ id: 'home', name: 'Home folder', path: DISK_HOME, kind: 'home' },
@@ -791,8 +854,9 @@ function scanDisk(dir = DISK_HOME, depth = 3, root) {
   DISK_SCAN.startedAt = Date.now(); DISK_SCAN.error = null;
   DISK_SCAN.running = (async () => {
     try {
-      const [tree, dk] = await Promise.all([duTree(dir, depth), disk()]);
-      DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME, root: DISK_HOME, viewOnly: false };
+      const [{ tree, notMeasured }, dk] = await Promise.all([scanHome(depth), disk()]);
+      DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME, root: DISK_HOME, viewOnly: false, notMeasured };
+      saveDiskCache(DISK_SCAN.view);
       return DISK_SCAN.view;
     } catch (e) { DISK_SCAN.error = e.message || String(e); throw e; } finally { DISK_SCAN.running = null; }
   })();
@@ -2010,11 +2074,9 @@ const server = http.createServer(async (req, res) => {
           if (!st?.scanning) return send(res, 200, { idle: true, root: dir }); // starting a scan needs POST /api/disk-map/scan
           return send(res, 200, { scanning: true, startedAt: st.startedAt, root: dir });
         }
-        if (DISK_SCAN.view) return send(res, 200, DISK_SCAN.view);
-        if (DISK_SCAN.error && !DISK_SCAN.running) return send(res, 200, { error: DISK_SCAN.error }); // shown with a Try again button
-        scanDisk().catch((e) => console.error('disk scan:', e.message));
-        return send(res, 200, { scanning: true, startedAt: DISK_SCAN.startedAt });
+        return send(res, 200, diskHomeState());
       }
+      if (url.pathname === '/api/disk-map/access') return send(res, 200, diskAccess());
       if (url.pathname === '/api/sessions') return send(res, 200, sessions());
       if (url.pathname === '/api/databases') return send(res, 200, await databases());
       if (url.pathname === '/api/history') {
@@ -2061,7 +2123,12 @@ const server = http.createServer(async (req, res) => {
         '/api/disk-map/scan': async () => {
           const root = normDir(String(b.root || ''));
           if (root && root !== DISK_HOME) { const bad = folderProblem(root); if (bad) return { ok: false, msg: bad }; PLACE_SCANS.delete(root); scanPlace(root).catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring…' }; }
-          clearDiskView(); scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
+          // keep showing the last map, marked as updating, instead of an empty wait
+          if (DISK_SCAN.view) DISK_SCAN.view = { ...DISK_SCAN.view, cached: true }; else clearDiskView();
+          scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
+        '/api/disk-map/open-access': async () => { const r = await run('open', [FDA_SETTINGS]); return r.ok ? { ok: true, msg: 'Opened Full Disk Access in System Settings.' } : { ok: false, msg: r.err.split('\n')[0] }; },
+        '/api/disk-map/show-node': async () => { const r = await run('open', ['-R', diskAccess().node]); return r.ok ? { ok: true, msg: 'Showing Node in Finder: drag it into the Full Disk Access list.' } : { ok: false, msg: r.err.split('\n')[0] }; },
+        '/api/disk-map/restart': async () => { setTimeout(restartSelf, 300); return { ok: true, msg: 'Restarting DevMon…' }; },
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
         '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length + (v.system.toLookAt || 0); return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
         '/api/security/quit': () => quitProgram(String(b.id || '')),
@@ -2087,6 +2154,7 @@ const server = http.createServer(async (req, res) => {
 
 // ---------- start (only when run directly: `node server.js`, the login item, `devmon run`) ----------
 function start() {
+  loadDiskCache(); // the last home map, shown at once while a fresh one runs
   let sampling = false;
   setInterval(async () => { if (sampling) return; sampling = true; try { await sample(); } catch (e) { console.error(e); } sampling = false; }, 5000);
   setTimeout(checkForUpdate, 15000).unref(); setInterval(checkForUpdate, 24 * 3600 * 1000).unref();
@@ -2101,6 +2169,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
+  diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,

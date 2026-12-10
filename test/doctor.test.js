@@ -5,6 +5,7 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const { tempDir, ROOT } = require('./helpers');
+const http = require('http');
 const doctor = require('../lib/doctor.js');
 
 const freePort = () => new Promise((res) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
@@ -53,4 +54,20 @@ test('an agent whose guard only watches shell commands is told to reconnect', as
     hooksStatus: { claude: { name: 'Claude Code', present: true, guard: true, prompt: true, files: false, missing: [] } } });
   const c = find(list, 'Claude Code');
   assert.equal(c.level, 'warn'); assert.match(c.detail, /only watches shell commands/); assert.equal(c.fix, 'devmon hooks claude');
+});
+
+test('says when DevMon has no Full Disk Access, as reported by the running server', async () => {
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/stats') return res.end(JSON.stringify({ version: '0.3.0', mem: { freePct: 40 } }));
+    if (req.url === '/api/disk-map/access') return res.end(JSON.stringify({ needed: true, node: '/usr/local/bin/node' }));
+    res.statusCode = 404; res.end('{}');
+  }).listen(0, '127.0.0.1');
+  await new Promise((r) => srv.on('listening', r));
+  try {
+    const home = tempDir('doc-fda');
+    const list = await doctor.checks({ home, stateDir: path.join(home, '.devmon'), port: srv.address().port, appDir: ROOT, hooksStatus: {}, platform: 'darwin' });
+    const c = find(list, 'Full Disk Access');
+    assert.equal(c.level, 'warn'); assert.match(c.detail, /Desktop, Documents/); assert.match(c.fix, /\/usr\/local\/bin\/node/);
+  } finally { srv.close(); }
 });
