@@ -12,6 +12,9 @@ const m = loadServer('before', { services: [
   { id: 'web', name: 'shop-web', cmd: 'true', cwd: proj, port: 45992, capMb: 1024, kind: 'node' },
 ], profiles: [{ id: 'p1', name: 'API only', services: ['api'] }] });
 const T = () => m.getConfig().thresholds;
+// starting is recorded, never done: CI's Linux has no /bin/zsh, and tests must not start processes
+const started = []; m._startHooks.spawn = (cmd, args) => { started.push(args[1]); return { pid: 2 ** 22 + started.length, unref() {} }; };
+m._startHooks.ports = async () => ({});
 // a Mac with 8 GB, freePct free, shop-web running at webMb
 const snapWith = (freePct, webMb = 900) => ({
   t: Date.now(), mem: { total: 8 * GB, used: 8 * GB * (1 - freePct / 100), freePct }, forecast: { minutesLeft: null, availSlopeMbMin: 0 },
@@ -26,7 +29,7 @@ test('Start asks first when the server would make memory tight, and starts when 
   assert.equal(r.ok, false); assert.ok(r.confirm, JSON.stringify(r));
   assert.match(r.confirm.text, /shop-api/); assert.deepEqual(r.confirm.stop.map((x) => x.id), ['web']);
   const go = await m.startService('api', { force: true });
-  assert.equal(go.ok, true, go.msg);
+  assert.equal(go.ok, true, go.msg); assert.equal(started.length, 1, 'started once, after the answer');
 });
 
 test('Start goes ahead without asking when there is room', async () => {
