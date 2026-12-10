@@ -52,7 +52,7 @@ A separate "Scan for secrets" looks through your own git projects (ones you've c
 <img src="docs/security.png?v=0.3.1" alt="The Security card with two high findings, a quarantined item and the list of items that look fine" width="720">
 
 **Works the way you do.**
-The dashboard is a few pages in a sidebar: an Overview that fits on one screen (the memory gauge, what to do now, the vitals, and a tile per page saying what needs you there), then Servers, Coding agents, Disk, Security, and Apps & processes, each with a count when something needs a look. Light and dark themes, cards you can reorder and hide on each page ("Arrange" in the sidebar), keyboard shortcuts (1–6 switch pages, `?` lists the rest), and a menu-bar icon on macOS that shows memory in colour.
+The dashboard is a few pages in a sidebar: an Overview that fits on one screen (the memory gauge, what to do now, the vitals, and a tile per page saying what needs you there), then Servers, Coding agents, Disk, Caches, Security, and Apps & processes, each with a count when something needs a look. Light and dark themes, cards you can reorder and hide on each page ("Arrange" in the sidebar), keyboard shortcuts (1–7 switch pages, `?` lists the rest), and a menu-bar icon on macOS that shows memory in colour.
 
 <details>
 <summary>Stacks, commands and caches it knows</summary>
