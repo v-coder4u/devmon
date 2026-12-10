@@ -282,8 +282,10 @@ test("without Full Disk Access, folders macOS protects are skipped and listed, s
   const spy = spyDu(), mustAsk = H.mustAsk; H.mustAsk = () => true;
   try {
     server.clearDiskView(); const v = await server.scanDisk();
-    for (const p of ['Desktop', 'Downloads', 'Library/Containers', 'Library/Mobile Documents']) assert.ok(!spy.seen.some((d) => d === path.join(home, p) || d.startsWith(path.join(home, p) + '/')), `never asks about ${p}`);
-    assert.ok(v.notMeasured.includes('Desktop') && v.notMeasured.includes('Downloads') && v.notMeasured.includes('Library/Containers'));
+    // Library is split into its folders only on macOS (Linux has no Library, and no such prompts)
+    const mac = process.platform !== 'linux';
+    for (const p of ['Desktop', 'Downloads', ...(mac ? ['Library/Containers', 'Library/Mobile Documents'] : [])]) assert.ok(!spy.seen.some((d) => d === path.join(home, p) || d.startsWith(path.join(home, p) + '/')), `never asks about ${p}`);
+    assert.ok(v.notMeasured.includes('Desktop') && v.notMeasured.includes('Downloads') && (!mac || v.notMeasured.includes('Library/Containers')));
     assert.ok(!find(v.tree, path.join(home, 'Desktop')));
     assert.ok(find(v.tree, path.join(home, 'code/app/node_modules')), 'everything else is measured');
     assert.ok(find(v.tree, path.join(home, CACHE)) || process.platform === 'linux', 'Library/Caches still counts');
