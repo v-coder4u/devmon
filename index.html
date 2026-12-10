@@ -182,6 +182,9 @@
   .sys-row.off{background:color-mix(in srgb,var(--bad) 8%,transparent)}
   .sys-row .sub{font-size:13px}.sys-how{margin-top:2px;color:var(--soft-tx)}
   @media (max-width:700px){.sys-row{grid-template-columns:1fr}}
+  .pkg-idle{display:flex;gap:14px;align-items:center;justify-content:space-between;padding:10px 12px;margin-bottom:10px;border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--acc) 7%,transparent);color:var(--tx)}
+  .pkg-h td{font-size:12px;color:var(--soft-tx);padding-top:12px;font-weight:600}
+  .pkg-dup{display:flex;gap:14px;align-items:center;justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
   .happened{margin-top:14px;border-top:1px solid var(--line);padding-top:12px;display:grid;gap:8px}
   .happened h3{margin:0;font-size:13.5px;font-weight:600;display:flex;gap:8px;align-items:baseline}
   .hap{padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--row)}
@@ -488,6 +491,12 @@
       <span class="tag">Slower next build</span> the next build or start redoes the work ·
       <span class="tag warn">Re-downloads</span> the next install fetches it again from the internet.
       A project's cache is never cleared while its dev server is running.</p>
+  </section>
+  </div>
+  <div class="blk" data-blk="packages">
+  <section class="card c12" id="sec-packages" data-fold="packages">
+    <h2>Project packages <span class="sub" id="pkgSum" style="text-transform:none;letter-spacing:0"></span><span class="sp"></span><button onclick="loadPackages(true)">Rescan</button></h2>
+    <div id="packages" class="sub">Looking for projects with node_modules…</div>
   </section>
   </div>
 </div>
@@ -1092,6 +1101,7 @@ function showPage(p) {
   if (was !== p) scrollTo(0, 0);
   if (last) { renderSide(last); render(last); }
   if (p === 'overview') { drawRange(); loadExplain().catch(() => {}); }
+  if (p === 'caches' && !window._pkg) loadPackages().catch(() => {});
   const first = !SEEN.has(p); SEEN.add(p);
   if (p === 'disk') { if (first) dmStart(); else { if (DMV) drawDiskMap(); if (!DMV || DMV.cached) loadDiskMap(); } }
   if (p === 'security' && first) loadSecurity().catch(() => {});
@@ -1158,6 +1168,7 @@ const BLOCKS = { // [name, what it holds, page]
   sessions: ['Recent Claude sessions', 'Resume commands for closed sessions', 'agents'],
   diskmap: ['Disk map', 'What uses your storage', 'disk'],
   caches: ['Caches you can clear', 'Disk space taken by caches', 'caches'],
+  packages: ['Project packages', 'node_modules in your projects: idle ones, and copies you could share', 'caches'],
   security: ['Security', 'System protection, what starts by itself, programs, secrets', 'security'],
   procs: ['Top processes', 'Every process by memory', 'processes'],
   apps: ['By app and browser tabs', 'Memory per app, next to browser tabs', 'processes'],
@@ -1718,6 +1729,54 @@ async function loadCaches(refresh) {
     <td>${c.project === '~' ? '<span class="sub" title="One folder in your home folder, not tied to a project">Shared</span>' : esc(c.project)}</td><td class="n">${fmt(c.size)}</td>
     <td class="n"><button class="danger" onclick="clearCache(_caches[${i}])">Clear</button></td></tr>`; }).join('')
     : '<tr><td colspan="4" class="sub">Nothing found</td></tr>';
+}
+// ---------- project packages: node_modules across your projects ----------
+async function loadPackages(refresh) {
+  if (refresh) $('packages').innerHTML = 'Looking for projects with node_modules…';
+  const v = await (await fetch('/api/packages' + (refresh ? '?refresh=1' : ''))).json();
+  window._pkg = v;
+  $('pkgSum').textContent = v.projects.length ? `${fmt(v.total)} in ${v.projects.length} project${v.projects.length === 1 ? '' : 's'}` : '';
+  if (!v.projects.length) { $('packages').innerHTML = 'No projects with node_modules found in your home folder.'; return; }
+  // by path: idle and projects come from JSON as separate copies
+  const row = (p) => { const i = v.projects.findIndex((x) => x.path === p.path); return `<tr><td><div>${esc(p.label)}${p.twoLocks ? ` <span class="tag warn" title="${esc(p.locks.join(' and '))}: delete the one you don't use">Two lockfiles</span>` : ''}</div>
+      <div class="sub">${p.manager ? esc(p.manager) : 'no lockfile'} · last changed ${p.idleDays < 1 ? 'today' : `${Number(p.idleDays)} day${p.idleDays === 1 ? '' : 's'} ago`}${p.blocked ? ` · ${esc(p.blocked)}` : ''}</div></td>
+    <td class="n">${fmt(p.size)}</td>
+    <td class="n">${p.blocked ? '' : `<button class="danger" onclick="pkgRemove(${i})">Remove</button>`}</td></tr>`; };
+  const idlePaths = new Set(v.idle.map((p) => p.path)), idle = v.idle, busy = v.projects.filter((p) => !idlePaths.has(p.path));
+  $('packages').innerHTML = `
+    ${idle.length ? `<div class="pkg-idle"><div><b>${fmt(v.idleSize)}</b> in ${idle.length} project${idle.length === 1 ? '' : 's'} you haven't changed for ${Number(v.idleDays)}+ days.
+      <div class="sub">Removing node_modules keeps the project; its lockfile gets the same packages back when you next need them.</div></div>
+      <button class="primary" onclick="pkgRemoveIdle()">Remove all ${idle.length}</button></div>` : ''}
+    <table><thead><tr><th>Project</th><th class="n">node_modules</th><th></th></tr></thead><tbody>
+      ${idle.length ? `<tr class="pkg-h"><td colspan="3">Idle ${Number(v.idleDays)}+ days</td></tr>${idle.map(row).join('')}` : ''}
+      ${busy.length ? `<tr class="pkg-h"><td colspan="3">In use</td></tr>${busy.map(row).join('')}` : ''}
+    </tbody></table>
+    <div class="pkg-dup" id="pkgDup"><span>The same package versions are often stored in several projects. pnpm keeps one copy and links it into each.</span>
+      <button onclick="pkgDuplicates()">Check for duplicates</button></div>`;
+}
+async function pkgRemove(i) {
+  const p = _pkg.projects[i]; if (!p) return;
+  if (!confirm(`Remove node_modules in ${p.label} (${fmt(p.size)})?\n\nThe project stays. To get the packages back, run this in the project:\n${p.restore}${p.manager ? '' : '\n(No lockfile: versions may differ from now.)'}`)) return;
+  const j = await post('/api/packages/remove', { path: p.path }); if (j.ok) loadPackages();
+}
+async function pkgRemoveIdle() {
+  const list = _pkg.idle; if (!list.length) return;
+  if (!confirm(`Remove node_modules in these ${list.length} idle projects (${fmt(_pkg.idleSize)})?\n\n${list.map((p) => `${p.label}  (${fmt(p.size)}, then: ${p.restore})`).join('\n')}\n\nThe projects stay.`)) return;
+  let done = 0;
+  for (const p of list) { const r = await fetch('/api/packages/remove', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify({ path: p.path }) }); if ((await r.json()).ok) done++; }
+  toast(`Removed node_modules in ${done} of ${list.length} projects.`, done === list.length); loadPackages();
+}
+async function pkgDuplicates() {
+  $('pkgDup').innerHTML = '<span>Reading the packages in each project…</span>';
+  const d = await (await fetch('/api/packages/duplicates', { method: 'POST', headers: { 'X-DevMon': '1' } })).json();
+  const idlePaths = new Set((_pkg.idle || []).map((p) => p.path));
+  const active = (_pkg.projects || []).filter((p) => !idlePaths.has(p.path) && p.manager && p.manager !== 'pnpm');
+  window._pnpmCmd = active.map((p) => `cd "${p.dir}" && rm -rf node_modules && pnpm import && pnpm install`).join('\n');
+  $('pkgDup').innerHTML = d.extra > 0 ? `<div><b>${fmt(d.extra)}</b> is the same package versions stored more than once (of ${Number(d.packages)} different ones).
+      <div class="sub">Biggest: ${d.top.slice(0, 4).map((x) => `${esc(x.pkg)} in ${Number(x.projects)} projects`).join(', ')}.</div>
+      <div class="sub">pnpm keeps one copy for all projects. Switching changes each project's lockfile, so do it only where everyone working on it agrees.</div></div>
+      ${active.length ? `<button onclick="copy(_pnpmCmd)">Copy pnpm switch commands</button>` : ''}`
+    : '<span>No package version is stored in more than one project.</span>';
 }
 async function loadSessions() {
   const list = await (await fetch('/api/sessions')).json();

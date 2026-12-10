@@ -37,3 +37,9 @@ test('leftover: Open Settings buttons carry the check id as data, not as code', 
   assert.ok(!/open-settings',\{id:'\$\{/.test(html));
   assert.match(html, /data-sys="\$\{esc\(c\.id\)\}"/);
 });
+
+test('project packages: idle and in-use rows are matched by path (the JSON copies are separate objects)', () => {
+  const fn = script.slice(script.indexOf('async function loadPackages'), script.indexOf('async function pkgRemove('));
+  assert.doesNotMatch(fn, /\.includes\(p\)|indexOf\(p\)/, 'object identity never matches after JSON');
+  assert.match(fn, /x\.path === p\.path/);
+});
