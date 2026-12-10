@@ -111,6 +111,7 @@ function demoSecurity() {
       reasons: ['runs a program straight from your Downloads folder'] }],
   };
 }
+const NO_FDA = process.env.DEMO_NO_FDA === '1';
 const findNode = (n, p) => (n.path === p && !n.files && !n.small ? n : n.children.map((c) => findNode(c, p)).find(Boolean));
 
 // a little deterministic noise so charts look alive
@@ -250,8 +251,11 @@ http.createServer((req, res) => {
     const root = url.searchParams.get('root');
     if (root && root !== H && root !== DRIVE) return send(200, { error: 'Demo mode: only the home folder and the Backup drive have made-up data.', root });
     const map = demoDiskMap(root || H), sub = url.searchParams.get('path');
+    // DEMO_NO_FDA=1 shows what someone without Full Disk Access sees: the last map while it re-measures, minus protected folders
+    if (NO_FDA && !root && !sub) Object.assign(map, { notMeasured: ['Desktop', 'Documents', 'Downloads', 'Library/Containers', 'Library/Group Containers', 'Library/Mobile Documents', 'Music', 'Pictures'], cached: true, refreshing: true, scannedAt: Date.now() - 4 * MIN });
     return send(200, sub ? { tree: findNode(map.tree, sub) || { name: path.basename(sub), path: sub, size: 0, children: [] } } : map);
   }
+  if (url.pathname === '/api/disk-map/access') return send(200, { needed: NO_FDA, node: '/usr/local/bin/node', settingsUrl: 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles' });
   if (url.pathname === '/api/range') return send(200, range(url.searchParams.get('r')));
   if (url.pathname === '/api/history') {
     const now = Date.now();

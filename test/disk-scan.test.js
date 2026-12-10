@@ -52,12 +52,12 @@ test('scan keeps partial du output', { skip: process.getuid?.() === 0 && 'root c
   fs.mkdirSync(path.join(locked, 'inner'), { recursive: true }); fs.chmodSync(locked, 0o000);
   t.after(() => fs.chmodSync(locked, 0o755));
   // watch du itself: it must really have failed for this test to mean anything
-  const orig = server._diskHooks.du; let res;
-  server._diskHooks.du = async (...a) => (res = await orig(...a));
+  const orig = server._diskHooks.du; let res; // home is measured a folder at a time now: keep the call that failed
+  server._diskHooks.du = async (...a) => { const r = await orig(...a); if (!r.ok) res = r; return r; };
   t.after(() => { server._diskHooks.du = orig; });
   server.clearDiskView();
   const v = await server.scanDisk();
-  assert.equal(res.ok, false, 'du exited non-zero');
+  assert.equal(res?.ok, false, 'du exited non-zero');
   assert.match(res.err, /Permission denied|Operation not permitted/);
   assert.ok(find(v.tree, path.join(home, 'Downloads')), 'the readable folders are still there');
   assert.ok(!find(v.tree, path.join(locked, 'inner')), 'nothing made up for the locked folder');
@@ -252,4 +252,66 @@ test('a typed place keeps working with a trailing slash', async () => {
   const v = await server.scanDisk(outside + '/');
   assert.equal(v.root, outside);
   assert.ok((await server.scanDisk(path.join(outside, 'proj'), 2, outside + '/')).tree, 'drilling in with the slashed root');
+});
+
+// ---------- faster, and one permission instead of many ----------
+const H = server._diskHooks;
+function spyDu() { // record what du is asked to measure, and how many run at once
+  const realDu = H.du, seen = []; let now = 0, most = 0;
+  H.du = async (dir, depth, t) => { seen.push(dir); now++; most = Math.max(most, now); try { return await realDu(dir, depth, t); } finally { now--; } };
+  return { seen, most: () => most, restore: () => { H.du = realDu; } };
+}
+
+test('home is measured a folder at a time, a few at once, and adds up', async () => {
+  setup(); file('a/x', 1 * MB); file('b/x', 1 * MB); file('c/x', 1 * MB); file('top.bin', 1 * MB);
+  for (let i = 0; i < 9; i++) file(`many${i}/x`, 10 * 1024);
+  const spy = spyDu();
+  try {
+    server.clearDiskView(); const v = await server.scanDisk();
+    assert.ok(!spy.seen.includes(home), 'never one du over the whole home');
+    assert.ok(spy.seen.includes(path.join(home, 'a')) && spy.seen.includes(path.join(home, 'code')));
+    assert.ok(spy.most() > 1 && spy.most() <= 6, `at most 6 at once, saw ${spy.most()}`);
+    const kids = v.tree.children.reduce((s, c) => s + c.size, 0);
+    assert.ok(v.tree.size >= kids + 1 * MB, 'files right in home count too');
+    assert.ok(find(v.tree, path.join(home, 'code/app/node_modules')));
+  } finally { spy.restore(); }
+});
+
+test("without Full Disk Access, folders macOS protects are skipped and listed, so it doesn't ask again and again", async () => {
+  setup(); file('Desktop/notes.txt', 1 * MB); file('Library/Containers/com.app.x/Data/f', 1 * MB); file('Library/Mobile Documents/f', 1 * MB);
+  const spy = spyDu(), mustAsk = H.mustAsk; H.mustAsk = () => true;
+  try {
+    server.clearDiskView(); const v = await server.scanDisk();
+    for (const p of ['Desktop', 'Downloads', 'Library/Containers', 'Library/Mobile Documents']) assert.ok(!spy.seen.some((d) => d === path.join(home, p) || d.startsWith(path.join(home, p) + '/')), `never asks about ${p}`);
+    assert.ok(v.notMeasured.includes('Desktop') && v.notMeasured.includes('Downloads') && v.notMeasured.includes('Library/Containers'));
+    assert.ok(!find(v.tree, path.join(home, 'Desktop')));
+    assert.ok(find(v.tree, path.join(home, 'code/app/node_modules')), 'everything else is measured');
+    assert.ok(find(v.tree, path.join(home, CACHE)) || process.platform === 'linux', 'Library/Caches still counts');
+  } finally { spy.restore(); H.mustAsk = mustAsk; }
+  server.clearDiskView(); const all = await server.scanDisk();
+  assert.ok(find(all.tree, path.join(home, 'Desktop')) && !(all.notMeasured || []).length, 'with access, everything');
+});
+
+test('the last map shows at once after a restart, marked old, and refreshes itself', async () => {
+  setup();
+  server.clearDiskView(); await server.scanDisk();
+  server.forgetDiskScan(); // as if DevMon had just restarted
+  assert.equal(server.loadDiskCache(), true);
+  const spy = spyDu();
+  try {
+    const first = server.diskHomeState();
+    assert.equal(first.cached, true); assert.ok(first.tree && first.scannedAt);
+    assert.equal(first.refreshing, true, 'a fresh scan started');
+    await server.scanDisk();
+    assert.ok(spy.seen.length > 0);
+    const after = server.diskHomeState();
+    assert.ok(!after.cached, 'the fresh map replaces it');
+  } finally { spy.restore(); }
+});
+
+test('Full Disk Access status says what to add, and only for the real home on macOS', () => {
+  const s = server.diskAccess();
+  assert.equal(typeof s.needed, 'boolean');
+  assert.ok(s.node && path.isAbsolute(s.node));
+  if (s.needed) assert.match(s.settingsUrl, /^x-apple\.systempreferences:.*Privacy_AllFiles/);
 });
