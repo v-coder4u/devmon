@@ -1174,9 +1174,12 @@ async function dmRestart() {
   setTimeout(() => { DMACCESS = null; dmOpen() && loadDiskMap(); }, 5000);
 }
 async function loadDiskMap() {
-  if (!DMACCESS && !DMROOT) DMACCESS = await (await fetch('/api/disk-map/access')).json().catch(() => null);
+  if (!DMACCESS && !DMROOT) DMACCESS = await fetch('/api/disk-map/access').then((r) => r.json()).catch(() => null);
   const r = await fetch('/api/disk-map' + dmQuery()), v = await r.json();
   clearTimeout(dmPoll);
+  // while the old map is up and a fresh one is being measured, wait quietly: redrawing would pull you out of
+  // folders you opened since; the fresh map replaces it once, when it's ready
+  if (!DMROOT && v.cached && v.refreshing && DMV && DMV.cached && !DMV.error) { dmPoll = setTimeout(() => dmOpen() && loadDiskMap(), 3000); return; }
   const where = DMROOT ? esc(dmPlace().name) : 'your home folder';
   if (!r.ok || v.error) {
     $('mBody').innerHTML = `${dmPicker()}<div class="dm-wait"><div style="font-size:15px;color:var(--tx);margin-bottom:6px">Couldn't measure ${where}</div><div>${esc(v.error || v.msg)}</div><div style="margin-top:12px"><button onclick="${r.ok ? 'dmRescan()' : 'dmGo(null)'}">${r.ok ? 'Try again' : 'Back to Home'}</button></div></div>`;
@@ -1242,9 +1245,11 @@ function drawDiskMap() {
   const nm = !DMROOT && DMV.notMeasured?.length && DMACCESS?.needed ? `<div class="dm-access">
       <b>${DMV.notMeasured.length} folders macOS protects weren't measured</b> <span class="sub">(${esc(DMV.notMeasured.slice(0, 5).map((p) => p.replace(/^Library\//, '')).join(', '))}${DMV.notMeasured.length > 5 ? '…' : ''})</span>
       <div class="sub">macOS asks separately for each of them, and once per app for apps' data: hundreds of prompts. Give DevMon's Node Full Disk Access once instead:</div>
-      <ol><li><button onclick="post('/api/disk-map/open-access')">Open Full Disk Access</button></li>
-        <li>Click <b>+</b> and add Node: <button onclick="post('/api/disk-map/show-node')">Show Node in Finder</button> and drag it into the list, or press ⌘⇧G and paste <code>${esc(DMACCESS.node)}</code> <button onclick="copy(DMACCESS.node)">Copy</button></li>
-        <li><button class="primary" onclick="dmRestart()">Restart DevMon</button> so it takes effect</li></ol></div>` : '';
+      ${DMACCESS.addTo === 'app' ? `<ol><li>DevMon was started from <b>${esc(DMACCESS.app)}</b>, and macOS checks that app, not Node. Either give ${esc(DMACCESS.app)} Full Disk Access (<button onclick="post('/api/disk-map/open-access')">Open Full Disk Access</button>, click <b>+</b>, choose ${esc(DMACCESS.app)}) and restart it,</li>
+        <li>or run <code>devmon install</code> so DevMon starts on its own at login; then this panel shows the steps for Node.</li></ol>`
+      : `<ol><li><button onclick="post('/api/disk-map/open-access')">Open Full Disk Access</button></li>
+        <li>Click <b>+</b> and add Node: <button onclick="post('/api/disk-map/show-node')">Show Node in Finder</button> and drag it into the list, or press ⌘⇧G and paste <code>${esc(DMACCESS.node)}</code> <button onclick="copy(DMACCESS.node)">Copy</button>${DMACCESS.brew ? '<br><span class="sub">This Node is from Homebrew: after <code>brew upgrade node</code>, add it again.</span>' : ''}</li>
+        <li><button class="primary" onclick="dmRestart()">Restart DevMon</button> so it takes effect</li></ol>`}</div>` : '';
   $('mBody').innerHTML = `${dmPicker()}${nm}${stale}<div class="dm">
     <div>
       <nav class="dm-crumbs" aria-label="Folder">${crumbs.map(([name, i], j) => j === crumbs.length - 1 ? `<b>${esc(name)}</b>` : `<button onclick="dmUp(${i})">${esc(name)}</button>›`).join('')}${DMV.viewOnly ? '<span class="dm-vo">View only</span>' : ''}</nav>
