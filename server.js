@@ -884,7 +884,15 @@ const SHELL_FILES = ['.zshrc', '.zprofile', '.zshenv', '.zlogin', '.bash_profile
 // Seams for tests: every command the scan or a quarantine runs.
 const _secHooks = {
   platform: process.platform, systemDirs: null, exists: (p) => fs.existsSync(p),
-  plist: async (f) => { const r = await run('plutil', ['-convert', 'json', '-o', '-', f]); if (!r.ok) throw new Error(r.err); return JSON.parse(r.out); },
+  plist: async (f) => {
+    const r = await run('plutil', ['-convert', 'json', '-o', '-', f]);
+    if (r.ok) return JSON.parse(r.out);
+    // a <date> or <data> value can't become JSON: take just the keys the check needs
+    const get = async (k, fmt) => { const x = await run('plutil', ['-extract', k, fmt, '-o', '-', f]); return x.ok ? (fmt === 'json' ? JSON.parse(x.out) : x.out.trim()) : undefined; };
+    const j = { Label: await get('Label', 'raw'), Program: await get('Program', 'raw'), ProgramArguments: await get('ProgramArguments', 'json') };
+    if (!j.Label && !j.Program && !j.ProgramArguments) throw new Error(r.err);
+    return j;
+  },
   codesign: async (f) => (await run('codesign', ['-dv', '--verbose=2', f])).err,
   launchctl: (args) => run('launchctl', args),
   systemctl: (args) => run('systemctl', ['--user', ...args]),
@@ -902,7 +910,10 @@ const ageDays = (f) => { try { return (Date.now() - fs.statSync(f).mtimeMs) / 86
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 function finish(item, trusted) {
   // DevMon's own login items (installed by install.sh / devmon install) are not something to warn about
-  if (/^local\.devmon\./.test(item.label || '') && [__dirname, STATE_DIR].some((d) => String(item.command || '').includes(d)))
+  const a = item.args || [], dirs = [__dirname, path.join(STATE_DIR, 'app')];
+  const ownCmd = dirs.some((d) => (a.length === 2 && /\/node$/.test(a[0]) && a[1] === path.join(d, 'server.js'))
+    || (a[0] === '/usr/bin/open' && a.includes(path.join(d, 'menubar', 'DevMonBar.app')) && a.every((x) => !/[;|&`$]/.test(x))));
+  if (/^local\.devmon\./.test(item.label || '') && ownCmd)
     return { ...item, level: null, reasons: [], own: true, trusted: false, shortFile: item.file.startsWith(SEC_HOME + '/') ? '~' + item.file.slice(SEC_HOME.length) : item.file };
   const j = item.level !== undefined ? { level: item.level, reasons: item.reasons } : SEC.judge({ ...item, home: SEC_HOME });
   return { ...item, ...j, trusted: trusted.has(item.id), shortFile: item.file.startsWith(SEC_HOME + '/') ? '~' + item.file.slice(SEC_HOME.length) : item.file };
@@ -956,9 +967,11 @@ async function securityScan() {
   })();
   return SECV.running;
 }
+const QID = /^\d+-[0-9a-f]{6}$/;
 function quarantineList() {
   let dirs = []; try { dirs = fs.readdirSync(QUARANTINE); } catch { return []; }
-  return dirs.map((q) => { try { return JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')); } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
+  // the id is the folder's own name (checked), never what record.json claims, so it is safe to put in the page
+  return dirs.filter((q) => QID.test(q)).map((q) => { try { return { ...JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')), qid: q }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
 }
 const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList() });
 const moveFile = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(from, to); fs.unlinkSync(from); } };
@@ -1008,9 +1021,10 @@ async function quarantineItem(id) {
   if (it.kind === 'launchagent') await _secHooks.launchctl(['bootout', `gui/${process.getuid()}/${it.label}`]); // may not be loaded: fine
   if (it.kind === 'systemd') await _secHooks.systemctl(['disable', '--now', unit]);
   const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, name: unit, reasons: it.reasons });
-  moveFile(it.file, path.join(q.dir, unit));
+  q.save(); // the record first: if anything after the move fails, it's still listed and can be restored
+  try { moveFile(it.file, path.join(q.dir, unit)); } catch (e) { fs.rmSync(q.dir, { recursive: true, force: true }); return { ok: false, msg: `Couldn't move it: ${e.message}` }; }
+  gone();
   if (it.kind === 'systemd') await _secHooks.systemctl(['daemon-reload']);
-  q.save(); gone();
   return { ok: true, msg: `Stopped and quarantined ${it.label}. Nothing was deleted; Restore puts it back.` };
 }
 async function restoreItem(qid) {
