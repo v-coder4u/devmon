@@ -189,6 +189,7 @@
   .pkg-idle{display:flex;gap:14px;align-items:center;justify-content:space-between;padding:10px 12px;margin-bottom:10px;border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--acc) 7%,transparent);color:var(--tx)}
   .pkg-h td{font-size:12px;color:var(--soft-tx);padding-top:12px;font-weight:600}
   .pkg-dup{display:flex;gap:14px;align-items:center;justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
+  .ask-acts{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0 6px}
   .happened{margin-top:14px;border-top:1px solid var(--line);padding-top:12px;display:grid;gap:8px}
   .happened h3{margin:0;font-size:13.5px;font-weight:600;display:flex;gap:8px;align-items:baseline}
   .hap{padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--row)}
@@ -603,7 +604,7 @@ function drawRange() {
   } else $('pattern').textContent = '';
 }
 const clearEvents = () => confirm('Clear the crash list?') && post('/api/events/clear').then(tick);
-const applyProfile = (id, name) => confirm(`Switch to "${name}"?`) && post('/api/profile', { id });
+const applyProfile = (id, name) => confirm(`Switch to "${name}"?`) && startChecked('/api/profile', { id });
 
 function toast(msg, ok = true) {
   const t = $('toast'); t.textContent = msg; t.style.borderColor = ok ? cssVar('--ok') : cssVar('--bad');
@@ -616,7 +617,32 @@ async function post(url, body) {
 const kill = (pid, name, force) => confirm(`${force ? 'Force-stop' : 'Stop'} ${name} (PID ${pid})?`) && post('/api/kill', { pid, force });
 const killGroup = (group) => confirm(`Stop all your "${group}" processes?`) && post('/api/kill-group', { group });
 const freeMem = () => post('/api/free-memory');
-const svc = (action, id, name) => (action === 'start' || confirm(`${action === 'stop' ? 'Stop' : 'Restart'} ${name}?`)) && post('/api/service/' + action, { id });
+const svc = (action, id, name) => action === 'start' ? startChecked('/api/service/start', { id }) : confirm(`${action === 'stop' ? 'Stop' : 'Restart'} ${name}?`) && post('/api/service/' + action, { id });
+// starting asks first when memory would end up tight (step 3): stop what it names and start, start anyway, or cancel
+let startBusy = false;
+async function startChecked(url, body) {
+  if (startBusy) return; startBusy = true;
+  let j;
+  try { const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify(body) }); j = await r.json().catch(() => ({ ok: false, msg: `DevMon answered ${r.status}` })); }
+  catch (e) { j = { ok: false, msg: `DevMon didn't answer (${e.message})` }; }
+  finally { startBusy = false; }
+  if (!j.confirm) { toast(j.msg, j.ok); setTimeout(tick, 1200); return j; }
+  const c = j.confirm, names = c.stop.map((x) => x.name).join(' and ');
+  window._startAsk = { url, body, stop: c.stop.map((x) => x.id) };
+  modalPid = null; $('modal').classList.add('on'); $('mTitle').textContent = 'Memory would get tight';
+  $('mBody').innerHTML = `<p>${esc(c.text)}</p>
+    <div class="ask-acts">
+      ${c.stop.length ? `<button class="primary" onclick="startAskGo('stop')">Stop ${esc(names)} and start</button>` : ''}
+      <button class="${c.stop.length ? '' : 'primary'}" onclick="startAskGo('force')">Start anyway</button>
+      <button onclick="closeModal()">Cancel</button></div>
+    <p class="sub">${c.fits ? 'Nothing is stopped unless you choose it.' : "Even then it won't fit comfortably: consider a profile with fewer servers."} ${c.learned ? 'The estimate comes from what it usually uses.' : 'The estimate comes from its limit or a typical size, until DevMon has seen it run.'}</p>`;
+  return j;
+}
+async function startAskGo(how) {
+  const a = window._startAsk; if (!a) return; window._startAsk = null; closeModal(); // one click, one start
+  if (how === 'stop') toast(`Stopping ${a.stop.length} server${a.stop.length > 1 ? 's' : ''} first, then starting…`, true);
+  return startChecked(a.url, { ...a.body, ...(how === 'stop' ? { stopFirst: a.stop } : { force: true }) });
+}
 const setCap = (id, v) => post('/api/service/cap', { id, capMb: +v });
 async function clearCache(c) { if (confirm(`Clear ${c.kind} (${fmt(c.size)})?\n\n${c.after || ''}\n\nDeletes: ${c.path}`)) { await post('/api/clear-cache', { path: c.path }); loadCaches(); } }
 const COST = { safe: ['ok', 'Safe'], rebuild: ['', 'Slower next build'], download: ['warn', 'Re-downloads'], custom: ['', 'Your folder'] };
@@ -669,7 +695,7 @@ function render(d) {
       const who = b.agent && b.agent !== 'Claude' ? esc(b.agent) + ' · ' : '';
       return b.kind === 'security'
         ? `<div style="margin-top:6px">${ago(b.t)} · <span class="tag ${b.asked ? 'warn' : 'bad'}">${b.asked ? 'asked you' : 'refused'}</span> ${who}${esc(b.reason[0].toUpperCase() + b.reason.slice(1))}</div><div class="cmd" title="${esc(b.cmd)}" style="margin-bottom:4px">${esc(b.cmd)}</div>`
-        : `<div class="cmd" title="${esc(b.cmd)}">${ago(b.t)} · ${b.freePct}% free · ${who}${esc(b.cmd)}</div>`;
+        : `<div class="cmd" title="${esc(b.cmd)}">${ago(b.t)} · ${b.asked ? '<span class="tag warn">asked you</span> ' : ''}${b.freePct >= 0 ? `${b.freePct}% free · ` : ''}${who}${esc(b.cmd)}</div>`;
     }).join('') + '</div>' : '<div>Nothing stopped yet.</div>'}`;
   const tm = f.minutesLeft ?? f.trendMinutes;
   const fc = tm != null ? `At this rate memory runs out in about ${Math.round(tm)} min${f.minutesLeft == null ? ' (plenty free for now)' : ''}` : f.availSlopeMbMin == null ? 'Collecting a trend (2 min)…' : 'Memory use is steady';

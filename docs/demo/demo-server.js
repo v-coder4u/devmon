@@ -262,6 +262,13 @@ const fixed = {
 http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
+  // Start asks first (step 3); "Start anyway" or "Stop … and start" go through
+  if (req.method === 'POST' && url.pathname === '/api/service/start') { let raw = ''; req.on('data', (c) => { raw += c; }); req.on('end', () => {
+    let b = {}; try { b = JSON.parse(raw || '{}'); } catch {}
+    if (b.force || b.stopFirst) return send(200, { ok: true, msg: 'Demo mode: nothing was changed.' });
+    send(200, { ok: false, confirm: { level: 'tight', fits: true,
+    text: 'shop-api usually uses about 1.4 GB. Starting now would leave about 9% free (tight is below 25%), and macOS would start swapping or closing apps. Stopping admin (920 MB) first would leave about 20% free.',
+    stop: [{ id: 'admin', name: 'admin', mb: 920 }] } }); }); return; }
   if (req.method === 'POST' && url.pathname === '/api/packages/duplicates') return send(200, { packages: 2140, extra: 690 * MB, top: [{ pkg: 'typescript@5.9.3', projects: 4, extra: 69 * MB }, { pkg: '@next/swc-darwin-arm64@15.1.0', projects: 2, extra: 48 * MB }, { pkg: 'lucide-react@0.562.0', projects: 2, extra: 44 * MB }, { pkg: 'esbuild@0.24.0', projects: 3, extra: 20 * MB }] });
   if (req.method === 'POST') return send(200, { ok: true, msg: 'Demo mode: nothing was changed.' });
   if (url.pathname === '/') return send(200, fs.readFileSync(PAGE, 'utf8'), 'text/html; charset=utf-8');
