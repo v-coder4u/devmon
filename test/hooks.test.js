@@ -19,7 +19,7 @@ test('installs into an empty settings file', () => {
   fs.rmSync(file, { force: true });
   assert.equal(install(false, 7777).ok, true);
   const s = read();
-  assert.equal(s.hooks.PreToolUse[0].matcher, 'Bash');
+  assert.equal(s.hooks.PreToolUse[0].matcher, 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit');
   assert.ok(s.statusLine.command.endsWith(`${path.join(ROOT, 'claude', 'statusline.sh')}"`));
   assert.equal(commands(s).length, 2);
 });
@@ -75,7 +75,7 @@ test('installs into Codex hooks.json with the agent named, and removes cleanly',
   const f = process.env.CODEX_HOOKS;
   assert.equal(install(false, 7777, 'codex').ok, true);
   const s = JSON.parse(fs.readFileSync(f, 'utf8'));
-  assert.equal(s.hooks.PreToolUse[0].matcher, 'Bash');
+  assert.equal(s.hooks.PreToolUse[0].matcher, 'Bash|apply_patch');
   assert.match(s.hooks.PreToolUse[0].hooks[0].command, /pretool\.sh" codex$/);
   assert.match(s.hooks.UserPromptSubmit[0].hooks[0].command, /prompt\.sh" codex$/);
   assert.equal(s.hooks.PreToolUse[0].hooks[0].timeout, 5); // seconds
@@ -95,7 +95,7 @@ test('installs into Gemini CLI settings with its own event names and millisecond
   assert.equal(s.theme, 'Dracula');
   assert.equal(s.hooks.BeforeTool.length, 2);
   const ours = s.hooks.BeforeTool[1];
-  assert.equal(ours.matcher, 'run_shell_command');
+  assert.equal(ours.matcher, 'run_shell_command|read_file|read_many_files|write_file|replace');
   assert.equal(ours.hooks[0].timeout, 5000);
   assert.match(ours.hooks[0].command, /^DEVMON=http:\/\/127\.0\.0\.1:8123 ".*pretool\.sh" gemini$/);
   assert.match(s.hooks.BeforeAgent[0].hooks[0].command, /prompt\.sh" gemini$/);
@@ -125,4 +125,27 @@ test('reports hooks that point at scripts which no longer exist', () => {
   assert.deepEqual(install.status().claude.missing, ['/Users/old/devmon/claude/pretool.sh']);
   install(false, 7777);
   assert.deepEqual(install.status().claude.missing, []); // reinstalling fixes it
+});
+
+test('an older install that only watched Bash is widened to file tools, once', () => {
+  fs.writeFileSync(file, JSON.stringify({ hooks: { PreToolUse: [
+    { matcher: 'Edit', hooks: [{ type: 'command', command: 'my-lint.sh' }] },
+    { matcher: 'Bash', hooks: [{ type: 'command', command: `"${path.join(ROOT, 'claude', 'pretool.sh')}"` }] }] } }));
+  assert.equal(install.status().claude.files, false);
+  install(false, 7777);
+  const pre = read().hooks.PreToolUse;
+  const ours = pre.filter((m) => m.hooks.some((h) => h.command.includes('pretool.sh')));
+  assert.equal(ours.length, 1);
+  assert.equal(ours[0].matcher, 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit');
+  assert.ok(pre.some((m) => m.matcher === 'Edit' && m.hooks[0].command === 'my-lint.sh'), "the user's own hook stays");
+  assert.equal(install.status().claude.files, true);
+});
+
+test('Codex watches apply_patch too', () => {
+  fs.rmSync(process.env.CODEX_HOOKS, { force: true });
+  install(false, 7777, 'codex');
+  const j = JSON.parse(fs.readFileSync(process.env.CODEX_HOOKS, 'utf8'));
+  assert.equal(j.hooks.PreToolUse[0].matcher, 'Bash|apply_patch');
+  assert.equal(install.status().codex.files, true);
+  install(true, 7777, 'codex');
 });

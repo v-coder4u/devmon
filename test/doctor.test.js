@@ -46,3 +46,11 @@ test('reads the script a LaunchAgent or systemd unit runs', () => {
   assert.equal(doctor.launchTarget('<string>/usr/bin/open</string><string>-W</string><string>-a</string><string>/Users/me/devmon/menubar/DevMonBar.app</string>'), '/Users/me/devmon/menubar/DevMonBar.app');
   assert.equal(doctor.launchTarget('[Service]\nExecStart=/usr/bin/node /home/me/.devmon/app/server.js\n'), '/home/me/.devmon/app/server.js');
 });
+
+test('an agent whose guard only watches shell commands is told to reconnect', async () => {
+  const home = tempDir('doc-files');
+  const list = await doctor.checks({ home, stateDir: path.join(home, '.devmon'), port: await freePort(), appDir: ROOT,
+    hooksStatus: { claude: { name: 'Claude Code', present: true, guard: true, prompt: true, files: false, missing: [] } } });
+  const c = find(list, 'Claude Code');
+  assert.equal(c.level, 'warn'); assert.match(c.detail, /only watches shell commands/); assert.equal(c.fix, 'devmon hooks claude');
+});
