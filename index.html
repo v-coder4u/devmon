@@ -182,6 +182,9 @@
   .sys-row.off{background:color-mix(in srgb,var(--bad) 8%,transparent)}
   .sys-row .sub{font-size:13px}.sys-how{margin-top:2px;color:var(--soft-tx)}
   @media (max-width:700px){.sys-row{grid-template-columns:1fr}}
+  .sug-list{display:grid;gap:8px}
+  .sug{display:flex;gap:14px;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r,9px);background:var(--row)}
+  .sug>div{min-width:0}.sug b{color:var(--tx);font-weight:600}.sug .sub{margin-top:2px}
   .sec-bulk{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 4px}
   .sec-untrack{margin-top:14px;display:grid;gap:6px}.sec-untrack .sec-fix{grid-column:auto}.sec-untrack .sec-fix button{margin-left:6px;height:22px;font-size:11px}
   .sec-h{font-size:14px;font-weight:600;color:var(--tx);margin:16px 0 4px}.sec-h:first-child{margin-top:4px}
@@ -402,6 +405,12 @@
       <dt>Work profile</dt><dd>A named set of servers. Choosing one stops the servers not in it, then starts the rest one at a time.</dd>
       <dt>Restart … past its limit</dt><dd>When on, a server more than 30% over its limit (50% for Java) that is still growing gets restarted, at most once every 15 min.</dd>
     </dl></details>
+  </section>
+  </div>
+  <div class="blk" data-blk="suggest">
+  <section class="card c12" id="sec-suggest">
+    <h2>Suggestions <span class="sp"></span><span class="sub" id="sugNote"></span></h2>
+    <div id="suggest" class="sub">Learning what's normal for your servers…</div>
   </section>
   </div>
   <div class="blk" data-blk="growing">
@@ -986,6 +995,13 @@ function doList(d, lv) {
     if (svcOf && svcOf.managed) out.push({ mb: l.rss, text: `<b>${name(svcOf.name)}</b> keeps growing (+${l.growth.toFixed(0)} MB/min, now ${fmt(l.rss)})`, detail: 'Restarting gives the memory back.', btn: 'Restart', run: () => svc('restart', svcOf.id, svcOf.name) });
     else if (tight || l.growth > 30) out.push({ mb: l.rss, text: `<b>${name(l.name)}</b> keeps growing (+${l.growth.toFixed(0)} MB/min, now ${fmt(l.rss)})`, detail: 'It may have a memory leak.', btn: 'Stop', danger: true, run: () => kill(l.pid, l.name, false) });
   }
+  // unusual for you: well above what this server normally uses (learned over days, not a fixed number)
+  for (const u of (d.patterns?.unusual || []).slice(0, 2)) {
+    const sv = [...d.services, ...(d.detected || [])].find((x) => x.id === u.id);
+    if (!sv || out.some((o) => o.text.includes(`<b>${name(sv.name || sv.label)}</b>`))) continue;
+    out.push({ mb: u.rss - u.normal, text: `<b>${name(sv.name || sv.label)}</b> is at ${fmt(u.rss)}: unusual for it`, detail: `Over the last ${u.days} days it stayed under ${fmt(u.normal)}. Restarting usually gives the memory back.`,
+      btn: sv.managed ? 'Restart' : 'Stop', danger: !sv.managed, run: () => svc(sv.managed ? 'restart' : 'stop', sv.id, sv.name || sv.label) });
+  }
   const orphanMb = d.orphans.reduce((a, p) => a + p.rss, 0);
   if (orphanMb > 150 * MB) out.push({ mb: orphanMb, text: `Stop ${d.orphans.length} leftover test or browser process${d.orphans.length > 1 ? 'es' : ''} (${fmt(orphanMb)})`, detail: 'Their parent has ended; nothing uses them.', btn: 'Stop leftovers', run: freeMem });
   const daemons = d.groups.find((g) => g.name === 'Build daemons');
@@ -1003,6 +1019,29 @@ function doList(d, lv) {
 }
 
 // ---------- section bar ----------
+// ---------- suggestions: learned from how you use your servers; nothing changes until you apply one ----------
+async function loadSuggestions() {
+  const v = await (await fetch('/api/patterns')).json();
+  const learning = v.days < v.minDays;
+  $('sugNote').textContent = learning ? `learning: ${v.days} of ${v.minDays} days` : `learned from the last ${v.days} day${v.days > 1 ? 's' : ''}`;
+  const lim = v.limits.map((l) => `<div class="sug"><div><b>${esc(l.name || l.id)}</b>: limit ${Number(l.current) || '—'} → <b>${Number(l.mb)} MB</b><div class="sub">${esc(l.why)}</div></div>
+      <button class="primary" onclick="sugApply('${esc(nq(l.id))}',${Number(l.mb)},'${esc(nq(l.name || l.id))}',${Number(l.current) || 0})">Apply</button></div>`).join('');
+  const prof = v.profiles.map((p, i) => `<div class="sug"><div><b>${esc(p.names.join(' + '))}</b> as a work profile<div class="sub">${esc(p.why)} One click would then start them together and stop the rest.</div></div>
+      <button onclick="sugProfile(${i})">Save as profile</button></div>`).join('');
+  window._sugProfiles = v.profiles;
+  $('suggest').innerHTML = lim || prof ? `<div class="sug-list">${lim}${prof}</div><p class="sub" style="margin:8px 0 0">DevMon only suggests. Nothing changes until you apply one, and a new limit takes effect on the server's next start.</p>`
+    : learning ? `DevMon is learning what's normal for each server: how much memory it uses, and when you run what. Suggestions start after ${v.minDays} days (${v.days} so far).`
+    : 'Nothing to suggest: your limits fit how your servers really use memory.';
+}
+async function sugApply(id, mb, label, cur) {
+  if (!confirm(`Set ${label}'s memory limit to ${mb} MB${cur ? ` (now ${cur} MB)` : ''}?\n\nIt takes effect on its next start.`)) return;
+  const j = await post('/api/patterns/apply-limit', { id, mb }); if (j.ok) loadSuggestions();
+}
+async function sugProfile(i) {
+  const p = (window._sugProfiles || [])[i]; if (!p) return;
+  const name = prompt(`Save ${p.names.join(' + ')} as a work profile. Name:`, p.names.join(' + ')); if (name == null) return;
+  const j = await post('/api/patterns/save-profile', { services: p.services, name }); if (j.ok) loadSuggestions();
+}
 // ---------- pages: a sidebar with a count where something needs you, and one page at a time ----------
 const ICON = {
   overview: '<path d="M3 11.5 10 4l7 7.5M5.5 9.5V16h9V9.5"/>',
@@ -1033,6 +1072,7 @@ function showPage(p) {
   const first = !SEEN.has(p); SEEN.add(p);
   if (p === 'disk') { if (first) dmStart(); else { if (DMV) drawDiskMap(); if (!DMV || DMV.cached) loadDiskMap(); } }
   if (p === 'security' && first) loadSecurity().catch(() => {});
+  if (p === 'servers') loadSuggestions().catch(() => {});
 }
 // show the page in the address; an old #sec-… link also scrolls to its card
 function route() { showPage(pageFromHash()); const id = location.hash.slice(1); if (/^[\w-]+$/.test(id) && $(id)?.closest('.page')) $(id).scrollIntoView({ block: 'start' }); }
@@ -1087,6 +1127,7 @@ const BLOCKS = { // [name, what it holds, page]
   tiles: ['Pages at a glance', 'One tile per page, with what needs you there', 'overview'],
   history: ['History chart', 'Memory, CPU and pressure over time', 'overview'],
   servers: ['Dev servers', 'Start, stop and cap your servers', 'servers'],
+  suggest: ['Suggestions', 'Limits and profiles learned from how you use your servers', 'servers'],
   growing: ['Growing fast', 'Possible memory leaks, and leftovers', 'servers'],
   dbs: ['Databases & containers', 'Postgres and Docker', 'servers'],
   agents: ['Sessions and the guard', 'Running agent sessions, next to the guard for coding agents', 'agents'],
