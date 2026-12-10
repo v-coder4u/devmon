@@ -976,7 +976,7 @@ function quarantineList() {
   // the id is the folder's own name (checked), never what record.json claims, so it is safe to put in the page
   return dirs.filter((q) => QID.test(q)).map((q) => { try { return { ...JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')), qid: q }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
 }
-const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 }, secrets: SECRETS_V.view || { idle: true, items: [] } });
+const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 }, secrets: SECRETS_V.view || { idle: true, items: [] }, system: SYSV.view || { idle: true, items: [], toLookAt: 0 } });
 const moveFile = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(from, to); fs.unlinkSync(from); } };
 const stamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
 function newQuarantine(record) {
@@ -1152,7 +1152,7 @@ async function quitProgram(id) {
   PROGV.view.items = PROGV.view.items.filter((i) => i.id !== id);
   return { ok: true, msg: `Asked ${it.label} to quit.${others.length ? ` Others run as another user: sudo kill ${others.join(' ')}` : ''}${keptMsg}` };
 }
-async function securityScanAll() { clearSecurity(); clearPrograms(); await Promise.all([securityScan(), programsScan()]); return securityView(); }
+async function securityScanAll() { clearSecurity(); clearPrograms(); await Promise.all([securityScan(), programsScan(), systemProtection().catch(() => null)]); return securityView(); }
 
 // ---------- security, step 4: exposed secrets ----------
 // On demand: keys in files git tracks, .env files git would commit, key files other users can read, keys in shell
@@ -1305,6 +1305,53 @@ async function ignoreSecret(id) {
   }
   if (it.type === 'env-unignored') SECRETS_V.view.items = SECRETS_V.view.items.filter((i) => i.id !== id);
   return { ok: true, msg: it.type === 'env-tracked' ? `Added ${line} to .gitignore. git still tracks it until you run: ${it.command}` : `Added ${line} to ${secShort(gi)}.` };
+}
+
+// ---------- security, step 5: system protection ----------
+// Reads (never changes) the firewall, disk encryption, Gatekeeper, SIP, automatic updates and sharing services.
+// The page can ask to open a System Settings page, but only by check id: URLs come from SYSTEM.SETTINGS.
+const SYSTEM = require('./lib/security/system.js');
+const outOf = (r) => (r.ok ? r.out : `${r.out}\n${r.err}`); // some of these print their answer on stderr
+const _sysHooks = {
+  platform: process.platform,
+  read: async () => {
+    if (_sysHooks.platform === 'linux') {
+      const file = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
+      const src = (await run('findmnt', ['-no', 'SOURCE', '/'])).out.trim();
+      const ls = src ? await run('lsblk', ['-s', '-ln', '-o', 'TYPE', src]) : { ok: false };
+      const fwd = await run('systemctl', ['is-active', 'firewalld']), dnf = await run('systemctl', ['is-enabled', 'dnf-automatic.timer']), dnf5 = await run('systemctl', ['is-enabled', 'dnf5-automatic.timer']);
+      const unit = (r) => (/^(active|inactive|failed|enabled|disabled)$/.test(r.out.trim()) ? r.out.trim() : null); // "not found" etc. → unknown
+      return { lsblk: ls.ok ? ls.out : null, ufw: file('/etc/ufw/ufw.conf'), firewalld: unit(fwd), apt: file('/etc/apt/apt.conf.d/20auto-upgrades'),
+        dnf: unit(dnf) === 'enabled' || unit(dnf5) === 'enabled' ? 'enabled' : unit(dnf) || unit(dnf5), ss: (await run('ss', ['-Htln'])).out };
+    }
+    const d = async (k) => { const r = await run('defaults', ['read', '/Library/Preferences/com.apple.SoftwareUpdate', k]); return r.ok ? r.out.trim() : null; };
+    const [firewall, filevault, gatekeeper, sip, netstat] = await Promise.all([run('/usr/libexec/ApplicationFirewall/socketfilterfw', ['--getglobalstate']), run('fdesetup', ['status']),
+      run('spctl', ['--status']), run('csrutil', ['status']), run('netstat', ['-an', '-p', 'tcp'])]);
+    const keys = ['AutomaticCheckEnabled', 'AutomaticDownload', 'CriticalUpdateInstall', 'ConfigDataInstall'];
+    const vals = await Promise.all(keys.map(d));
+    return { firewall: outOf(firewall), filevault: outOf(filevault), gatekeeper: outOf(gatekeeper), sip: outOf(sip), netstat: netstat.out,
+      updates: fs.existsSync('/Library/Preferences/com.apple.SoftwareUpdate.plist') ? Object.fromEntries(keys.map((k, i) => [k, vals[i]])) : null };
+  },
+  open: (url) => run(_sysHooks.platform === 'linux' ? 'xdg-open' : 'open', [url]),
+};
+let SYSV = { view: null, running: null };
+function systemProtection() { // not async: a check already running is returned as is
+  if (SYSV.running) return SYSV.running;
+  SYSV.running = (async () => {
+    try {
+      const r = await _sysHooks.read();
+      const items = _sysHooks.platform === 'linux' ? SYSTEM.judgeLinux(r) : SYSTEM.judgeMac(r);
+      SYSV.view = { scannedAt: Date.now(), items, toLookAt: SYSTEM.toLookAt(items) };
+      return SYSV.view;
+    } finally { SYSV.running = null; }
+  })();
+  return SYSV.running;
+}
+async function openSettings(id) {
+  const url = _sysHooks.platform === 'linux' ? null : SYSTEM.settingsUrl(String(id));
+  if (!url) return { ok: false, msg: id === 'sip' ? 'SIP can only be turned on from Recovery: see the steps on the card.' : 'There is no settings page for that here: see the steps on the card.' };
+  const r = await _sysHooks.open(url);
+  return r.ok ? { ok: true, msg: 'Opened System Settings.' } : { ok: false, msg: r.err.split('\n')[0] || "Couldn't open System Settings." };
 }
 
 // ---------- Claude sessions ----------
@@ -2009,8 +2056,9 @@ const server = http.createServer(async (req, res) => {
           if (root && root !== DISK_HOME) { const bad = folderProblem(root); if (bad) return { ok: false, msg: bad }; PLACE_SCANS.delete(root); scanPlace(root).catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring…' }; }
           clearDiskView(); scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
-        '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
+        '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length + (v.system.toLookAt || 0); return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
         '/api/security/quit': () => quitProgram(String(b.id || '')),
+        '/api/security/open-settings': () => openSettings(String(b.id || '')),
         '/api/security/secrets-scan': async () => { clearSecrets(); const v = await secretsScan(); const n = v.secrets.items.filter((i) => !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} to fix.` : `Nothing exposed in ${v.secrets.repos} project${v.secrets.repos === 1 ? '' : 's'}.` }; },
         '/api/security/fix': () => fixSecret(String(b.id || '')),
         '/api/security/ignore': () => ignoreSecret(String(b.id || '')),
@@ -2048,6 +2096,6 @@ if (require.main === module) start();
 module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
-  securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, clearSecrets, _secretHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
+  securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

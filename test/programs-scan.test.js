@@ -30,6 +30,7 @@ function setup(platform = 'darwin', list) {
     kill: (pid, sig) => kills.push([pid, sig]),
     protectedPids: async () => new Set(),
   });
+  server._sysHooks.read = async () => ({}); // never the real status commands
   server.clearPrograms();
 }
 const byExe = (v, end) => v.programs.items.find((i) => i.exe.endsWith(end));
@@ -130,4 +131,24 @@ test('minor: a program run by you and by another user can still be quit for your
   assert.deepEqual([it.myPids, it.otherPids], [[60], [61]]);
   const r = await server.quitProgram(it.id);
   assert.equal(r.ok, true); assert.deepEqual(kills, [[60, 'SIGTERM']]); assert.match(r.msg, /sudo kill 61/);
+});
+
+// ---------- security step 5: system protection, through the server ----------
+test('system protection: read through hooks, part of every Scan, and Open Settings only from the fixed table', async () => {
+  setup();
+  const S = server._sysHooks;
+  S.platform = 'darwin';
+  S.read = async () => ({ firewall: 'Firewall is disabled. (State = 0)', filevault: 'FileVault is On.', gatekeeper: 'assessments enabled', sip: 'System Integrity Protection status: enabled.',
+    updates: { AutomaticCheckEnabled: null, AutomaticDownload: '1', CriticalUpdateInstall: '1', ConfigDataInstall: '1' }, netstat: 'tcp4 0 0 *.22 *.* LISTEN\n' });
+  const opened = []; S.open = async (url) => { opened.push(url); return { ok: true, out: '', err: '' }; };
+  await server.securityScanAll();
+  const sys = server.securityView().system;
+  assert.equal(sys.items.find((c) => c.id === 'firewall').state, 'off');
+  assert.equal(sys.items.find((c) => c.id === 'remote-login').state, 'info');
+  assert.equal(sys.toLookAt, 1);
+  assert.equal((await server.openSettings('firewall')).ok, true);
+  assert.deepEqual(opened, ['x-apple.systempreferences:com.apple.Network-Settings.extension']);
+  assert.equal((await server.openSettings('sip')).ok, false, 'Recovery only');
+  assert.equal((await server.openSettings('x-apple.systempreferences:evil')).ok, false);
+  assert.equal(opened.length, 1);
 });

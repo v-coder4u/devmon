@@ -78,6 +78,15 @@ function demoSecurity() {
       it({ id: 'c9'.repeat(20), kind: 'cron', label: '0 9 * * 1 /opt/homebrew/bin/brew update', file: 'crontab', line: 1, command: '/opt/homebrew/bin/brew update' }),
       it({ id: 'd0'.repeat(20), kind: 'launchagent', label: 'local.devmon.server', file: `${A}/local.devmon.server.plist`, command: `/opt/homebrew/bin/node ${H}/.devmon/app/server.js`, own: true }),
     ],
+    system: { scannedAt: Date.now() - 3 * MIN, toLookAt: 1, items: [
+      { id: 'firewall', name: 'Firewall', state: 'off', why: "blocks other computers on the network from connecting to programs you didn't allow", how: 'System Settings → Network → Firewall: turn it on', url: 'x-apple.systempreferences:com.apple.Network-Settings.extension' },
+      { id: 'filevault', name: 'FileVault', state: 'on', why: "encrypts the disk, so a lost or stolen Mac doesn't give away your files and keys", how: '' },
+      { id: 'gatekeeper', name: 'Gatekeeper', state: 'on', why: 'only opens apps from the App Store or identified developers unless you say otherwise', how: '' },
+      { id: 'sip', name: 'System Integrity Protection', state: 'on', why: 'stops anything, even with your admin password, from changing macOS itself', how: '' },
+      { id: 'security-updates', name: 'Security updates', state: 'on', why: "installs security fixes and XProtect (macOS's built-in malware list) as soon as they come out", how: '' },
+      { id: 'software-updates', name: 'Software updates', state: 'on', why: 'checks for and downloads macOS updates, which carry most security fixes', how: '' },
+      { id: 'remote-login', name: 'Remote Login (SSH)', state: 'info', why: 'is on: anyone on your network with your password can log in to a Terminal on this Mac', how: "If you don't use it: System Settings → General → Sharing, turn it off", url: 'x-apple.systempreferences:com.apple.Sharing-Settings.extension' },
+    ] },
     secrets: { scannedAt: Date.now() - 5 * MIN, repos: 14, files: 6210, root: '~', note: '', items: [
       { id: 's1'.repeat(20), kind: 'secret', type: 'committed', label: 'config.ts', file: `${H}/code/shop/api/src/config.ts`, shortFile: '~/code/shop/api/src/config.ts', level: 'high', trusted: false,
         keys: [{ name: 'Stripe live key', masked: 'sk_l…9QzT', line: 14, rotate: 'https://dashboard.stripe.com/apikeys' }],
