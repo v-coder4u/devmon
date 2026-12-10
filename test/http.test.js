@@ -157,3 +157,13 @@ test('demo serves disk map places and a view-only drive', { skip: !mac && 'macOS
   const kinds = new Set(); const w2 = (n) => { kinds.add(n.kind); n.children.forEach(w2); }; w2(home.tree);
   for (const k of ['devtools', 'backups', 'games']) assert.ok(kinds.has(k), `demo has a ${k} block`);
 });
+
+test('demo serves a security scan', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });
+  const v = await (await get(port, '/api/security')).json();
+  const levels = new Set(v.items.map((i) => i.level));
+  for (const l of ['high', 'medium', 'low', null]) assert.ok(levels.has(l), `a ${l} item`);
+  assert.ok(v.items.every((i) => i.id && i.kind && i.label && Array.isArray(i.reasons)));
+  assert.ok(v.quarantine.length >= 1 && v.quarantine[0].qid);
+});
