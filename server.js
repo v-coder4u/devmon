@@ -975,7 +975,7 @@ function quarantineList() {
   // the id is the folder's own name (checked), never what record.json claims, so it is safe to put in the page
   return dirs.filter((q) => QID.test(q)).map((q) => { try { return { ...JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')), qid: q }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
 }
-const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList() });
+const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 } });
 const moveFile = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(from, to); fs.unlinkSync(from); } };
 const stamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
 function newQuarantine(record) {
@@ -1053,19 +1053,85 @@ async function restoreItem(qid) {
   SECV.view = null; // what's on the list changed: the page scans again
   return { ok: true, msg: `Restored ${rec.label}.` };
 }
+const findSecItem = (id) => SECV.view?.items.find((i) => i.id === id) || PROGV.view?.items.find((i) => i.id === id);
 function trustItem(id) {
-  const it = SECV.view?.items.find((i) => i.id === id);
+  const it = findSecItem(id);
   if (!it) return { ok: false, msg: 'That item is not in the latest scan. Scan again.' };
   config.securityTrust = [...(config.securityTrust || []).filter((t) => t.id !== id), { id, file: it.file, label: String(it.label).slice(0, 200), at: Date.now() }];
   saveConfig(); it.trusted = true;
   return { ok: true, msg: `DevMon won't flag ${it.label} again, unless it changes.` };
 }
 async function revealSecurityItem(id) {
-  const it = SECV.view?.items.find((i) => i.id === id);
+  const it = findSecItem(id);
   if (!it || it.kind === 'cron') return { ok: false, msg: 'Nothing to show there.' };
   const r = secMac() ? await run('open', ['-R', it.file]) : await run('xdg-open', [path.dirname(it.file)]);
   return r.ok ? { ok: true, msg: 'Opened.' } : { ok: false, msg: r.err.split('\n')[0] };
 }
+
+// ---------- security, step 3: running programs ----------
+// On demand: every running program judged by lib/security/programs.js (where it runs from, its name, whether its
+// file was deleted, its signature where that means something, whether it accepts connections). Quit stops your own.
+const PROG = require('./lib/security/programs.js');
+const procEntry = (pid) => { // Linux: /proc/<pid>/exe (others' processes can't be read: skipped)
+  try { const l = fs.readlinkSync(`/proc/${pid}/exe`); const deleted = l.endsWith(' (deleted)'); return { pid: +pid, uid: fs.statSync(`/proc/${pid}`).uid, exe: deleted ? l.slice(0, -10) : l, deleted }; } catch { return null; }
+};
+const _progHooks = {
+  platform: process.platform, uid: () => process.getuid(),
+  list: async () => (_progHooks.platform === 'linux'
+    ? fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).map(procEntry).filter(Boolean)
+    : PROG.parsePsComm((await run('ps', ['-axo', 'pid=,uid=,comm='])).out)),
+  exeOf: async (pid) => (_progHooks.platform === 'linux' ? procEntry(pid) : PROG.parsePsComm((await run('ps', ['-o', 'pid=,uid=,comm=', '-p', String(pid)])).out)[0] || null),
+  codesign: (f) => _secHooks.codesign(f),
+  ports: () => ports(true),
+  stat: (f) => fs.statSync(f),
+  kill: (pid, sig) => process.kill(pid, sig),
+};
+let PROGV = { view: null, running: null };
+const clearPrograms = () => { PROGV.view = null; };
+const progId = (exe) => { let st = null; try { st = _progHooks.stat(exe); } catch {} return SEC.itemId(exe, st ? `${st.size}:${st.mtimeMs}` : 'missing'); };
+function programsScan() { // not async: a scan already running is returned as is
+  if (PROGV.running) return PROGV.running;
+  PROGV.running = (async () => {
+    try {
+      const platform = _progHooks.platform, me = _progHooks.uid(), trusted = trustedIds();
+      const [list, listen] = await Promise.all([_progHooks.list(), _progHooks.ports().catch(() => ({}))]);
+      const byExe = new Map();
+      for (const p of list) { const g = byExe.get(p.exe) || { exe: p.exe, pids: [], uids: new Set(), deleted: false, listening: [] }; g.pids.push(p.pid); g.uids.add(p.uid); g.deleted ||= !!p.deleted; g.listening.push(...(listen[p.pid] || [])); byExe.set(p.exe, g); }
+      // signatures: once per program, a few at a time, only where it means something
+      const need = [...byExe.keys()].filter((e) => PROG.needsSignature(e, SEC_HOME, platform)), sigs = new Map();
+      for (let i = 0; i < need.length; i += 6) await Promise.all(need.slice(i, i + 6).map(async (e) => { try { sigs.set(e, SEC.parseCodesign(await _progHooks.codesign(e))); } catch {} }));
+      const items = []; let fine = 0;
+      for (const g of byExe.values()) {
+        const j = PROG.judgeProgram({ exe: g.exe, deleted: g.deleted, signature: sigs.get(g.exe), listening: [...new Set(g.listening)], home: SEC_HOME, platform });
+        if (!j.level) { fine++; continue; }
+        const id = progId(g.exe);
+        items.push({ id, kind: 'program', exe: g.exe, file: g.exe, label: path.basename(g.exe), shortExe: g.exe.startsWith(SEC_HOME + '/') ? '~' + g.exe.slice(SEC_HOME.length) : g.exe,
+          pids: g.pids.sort((a, b) => a - b), mine: [...g.uids].every((u) => u === me), listening: [...new Set(g.listening)], ...j, trusted: trusted.has(id) });
+      }
+      const order = { high: 0, medium: 1, low: 2 };
+      items.sort((a, b) => order[a.level] - order[b.level] || a.label.localeCompare(b.label));
+      PROGV.view = { scannedAt: Date.now(), items, fine };
+      return securityView();
+    } finally { PROGV.running = null; }
+  })();
+  return PROGV.running;
+}
+async function quitProgram(id) {
+  const it = PROGV.view?.items.find((i) => i.id === id);
+  if (!it) return { ok: false, msg: 'That program is not in the latest scan. Scan again.' };
+  const me = _progHooks.uid(), stopped = [], others = [];
+  for (const pid of it.pids) {
+    const now = await _progHooks.exeOf(pid); // pids get reused: only stop it if it still runs the same program
+    if (!now || now.exe !== it.exe) continue;
+    if (now.uid !== me) { others.push(pid); continue; }
+    try { _progHooks.kill(pid, 'SIGTERM'); stopped.push(pid); } catch {}
+  }
+  if (others.length && !stopped.length) return { ok: false, msg: `${it.label} belongs to another user (or the system), so DevMon won't stop it. In Terminal: sudo kill ${others.join(' ')}` };
+  if (!stopped.length) return { ok: false, msg: `${it.label} is no longer running.` };
+  PROGV.view.items = PROGV.view.items.filter((i) => i.id !== id);
+  return { ok: true, msg: `Asked ${it.label} to quit.${others.length ? ` Others run as another user: sudo kill ${others.join(' ')}` : ''}` };
+}
+async function securityScanAll() { clearSecurity(); clearPrograms(); await Promise.all([securityScan(), programsScan()]); return securityView(); }
 
 // ---------- Claude sessions ----------
 function readChunk(file, start, len) {
@@ -1761,7 +1827,8 @@ const server = http.createServer(async (req, res) => {
           if (root && root !== DISK_HOME) { const bad = folderProblem(root); if (bad) return { ok: false, msg: bad }; PLACE_SCANS.delete(root); scanPlace(root).catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring…' }; }
           clearDiskView(); scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
-        '/api/security/scan': async () => { clearSecurity(); const v = await securityScan(); const n = v.items.filter((i) => i.level && !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious starts by itself.' }; },
+        '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
+        '/api/security/quit': () => quitProgram(String(b.id || '')),
         '/api/security/quarantine': () => quarantineItem(String(b.id || '')),
         '/api/security/restore': () => restoreItem(String(b.qid || '')),
         '/api/security/trust': () => trustItem(String(b.id || '')),
@@ -1796,6 +1863,6 @@ if (require.main === module) start();
 module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
-  securityScan, securityView, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
+  securityScan, securityView, programsScan, quitProgram, clearPrograms, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

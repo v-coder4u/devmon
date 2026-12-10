@@ -78,6 +78,14 @@ function demoSecurity() {
       it({ id: 'c9'.repeat(20), kind: 'cron', label: '0 9 * * 1 /opt/homebrew/bin/brew update', file: 'crontab', line: 1, command: '/opt/homebrew/bin/brew update' }),
       it({ id: 'd0'.repeat(20), kind: 'launchagent', label: 'local.devmon.server', file: `${A}/local.devmon.server.plist`, command: `/opt/homebrew/bin/node ${H}/.devmon/app/server.js`, own: true }),
     ],
+    programs: { scannedAt: Date.now() - 3 * MIN, fine: 412, items: [
+      { id: 'p1'.repeat(20), kind: 'program', label: 'syncd', exe: '/private/tmp/.cache-x/syncd', shortExe: '/private/tmp/.cache-x/syncd', pids: [8812], mine: true, listening: ['4444'], level: 'high', trusted: false,
+        reasons: ['runs from a temporary folder, where installed programs never live', 'is not signed', 'accepts connections from the network (port 4444)'] },
+      { id: 'p2'.repeat(20), kind: 'program', label: 'kernel_task', exe: `${H}/Library/Application Support/.helper/kernel_task`, shortExe: '~/Library/Application Support/.helper/kernel_task', pids: [9120], mine: true, listening: [], level: 'high', trusted: false,
+        reasons: ["is named like part of macOS (kernel_task) but isn't one of its programs", 'runs from a hidden folder'] },
+      { id: 'p3'.repeat(20), kind: 'program', label: 'vpnagent', exe: '/Library/Application Support/VPNClient/vpnagent', shortExe: '/Library/Application Support/VPNClient/vpnagent', pids: [402], mine: false, listening: [], level: 'medium', trusted: false,
+        reasons: ['is not signed by a known developer'] },
+    ] },
     quarantine: [{ qid: `${Date.now() - 2 * day}-a1b2c3`, kind: 'launchagent', from: `${A}/com.mac.optimizer.plist`, label: 'com.mac.optimizer', name: 'com.mac.optimizer.plist', at: Date.now() - 2 * day,
       reasons: ['runs a program straight from your Downloads folder'] }],
   };
