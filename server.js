@@ -965,7 +965,9 @@ async function removeDiskItem(p, action) {
   const freed = await duBytes(p);
   const late = recheck();
   if (late) return { ok: false, msg: late };
-  if (action === 'delete') await fs.promises.rm(p, { recursive: true, force: true }); // async: a big node_modules must not stall the hooks
+  if (action === 'delete') { // async: a big node_modules must not stall the hooks
+    try { await fs.promises.rm(p, { recursive: true, force: true }); } catch (e) { DISK_SCAN.view = null; return { ok: false, msg: `Couldn't remove all of it (${e.code || e.message}): some files are read-only or in use.` }; }
+  }
   else { // trash: never overwrite something already there
     const taken = (f) => { try { fs.lstatSync(f); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; } };
     let name;
@@ -1752,6 +1754,137 @@ function explainView(points, now = Date.now(), extra = {}) {
 }
 const whyAt = (points, t) => EXPLAIN.explainAt(points, t, explainOpts(t));
 
+// ---------- project packages: node_modules across your projects ----------
+// Found on demand (the Caches page), never in the sampler: projects below the home folder with a package.json next to
+// their node_modules. Removing goes through the disk map's own checks and remove (removeDiskItem), so the rules are
+// the same everywhere: only a package folder next to its package.json, never an app's or a version manager's, never
+// while that project's server runs.
+const PKG = require('./lib/packages.js');
+const PKG_SKIP = new Set(['node_modules', 'Library', 'Applications', 'Pictures', 'Music', 'Movies', 'Public', 'vendor', 'Pods', 'dist', 'build', 'target']);
+let PKG_CACHE = { t: 0, view: null }, PKG_RUN = null, DUP_RUN = null;
+const TOP_SKIP_TCC = ['Desktop', 'Documents', 'Downloads'];
+const WHOLE_FOLDERS = new Set(['Desktop', 'Documents', 'Downloads']); // a stray package.json in one of these
+const readJson = async (f) => { try { return JSON.parse(await fs.promises.readFile(f, 'utf8')); } catch { return null; } };
+const mtimeOf = async (f) => { try { return (await fs.promises.stat(f)).mtimeMs; } catch { return 0; } };
+// when a project was last worked on: folder times change only when files are added or removed, so also look at git,
+// the dev server's and the installer's own files, and a bounded look at the source files
+async function lastUsedOf(dir, ents, whole) {
+  const pkgFile = /^(package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/;
+  let t = 0;
+  for (const e of ents) if (e.name !== 'node_modules' && e.name !== '.DS_Store' && (!whole || pkgFile.test(e.name))) t = Math.max(t, await mtimeOf(path.join(dir, e.name)));
+  if (whole) return t;
+  for (const f of ['.git/index', '.git/HEAD', '.git/logs/HEAD', 'node_modules/.vite', 'node_modules/.cache', 'node_modules/.package-lock.json', 'node_modules/.modules.yaml', '.next', 'dist'])
+    t = Math.max(t, await mtimeOf(path.join(dir, f)));
+  let budget = 400; // files looked at in the source folders, at most
+  const look = async (d, depth) => {
+    let es; try { es = await fs.promises.readdir(d, { withFileTypes: true }); } catch { return; }
+    for (const e of es) {
+      if (budget-- <= 0) return;
+      const f = path.join(d, e.name);
+      if (e.name.startsWith('.')) continue; // .DS_Store and friends change when Finder looks, not when you work
+      if (e.isFile()) t = Math.max(t, await mtimeOf(f));
+      else if (e.isDirectory() && depth < 3 && !e.name.startsWith('.') && e.name !== 'node_modules') await look(f, depth + 1);
+    }
+  };
+  for (const src of ['src', 'app', 'pages', 'lib', 'components']) if (ents.some((e) => e.name === src && e.isDirectory())) await look(path.join(dir, src), 1);
+  return t;
+}
+// a workspace member (no lockfile of its own) restores from the workspace root
+async function workspaceOf(dir, root) {
+  for (let d = path.dirname(dir); d.startsWith(root + path.sep) || d === root; d = path.dirname(d)) {
+    let names; try { names = await fs.promises.readdir(d); } catch { continue; }
+    if (names.includes('pnpm-workspace.yaml') || (names.includes('package.json') && (await readJson(path.join(d, 'package.json')))?.workspaces)) return { workspaceRoot: d, rootFiles: names };
+    if (d === root) break;
+  }
+  return null;
+}
+async function findPackageProjects(root = DISK_HOME) {
+  const found = [], skip = _diskHooks.mustAsk() ? new Set(TOP_SKIP_TCC) : new Set(), homeDev = _diskHooks.devOf(root);
+  const notMeasured = [...skip].filter((n) => fs.existsSync(path.join(root, n))).sort();
+  const walk = async (dir, depth) => {
+    let ents; try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
+    const names = ents.map((e) => e.name);
+    if (depth > 0 && names.includes('package.json') && ents.some((e) => e.name === 'node_modules' && e.isDirectory())) {
+      const whole = path.dirname(dir) === root && WHOLE_FOLDERS.has(path.basename(dir));
+      const pkg = await readJson(path.join(dir, 'package.json'));
+      let nvmrc = null; try { nvmrc = (await fs.promises.readFile(path.join(dir, '.nvmrc'), 'utf8')).trim().slice(0, 20); } catch {}
+      const hasLock = names.some((n) => /^(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?)$/.test(n));
+      found.push({ dir, files: names, lastUsed: await lastUsedOf(dir, ents, whole), pnpm: names.includes('node_modules') && fs.existsSync(path.join(dir, 'node_modules', '.pnpm')),
+        ...PKG.managerOf(names, { pkg, nvmrc, ...(hasLock ? {} : await workspaceOf(dir, root)) }) });
+    }
+    if (depth >= 6) return;
+    for (const e of ents) {
+      if (!e.isDirectory() || e.name.startsWith('.') || PKG_SKIP.has(e.name) || e.name.endsWith('.app')) continue;
+      if (depth === 0 && skip.has(e.name)) continue; // macOS would ask (or refuse) without Full Disk Access
+      const sub = path.join(dir, e.name);
+      if (_diskHooks.devOf(sub) !== homeDev) continue; // another disk mounted in home (a network share, say)
+      await walk(sub, depth + 1);
+    }
+  };
+  await walk(root, 0);
+  return { found, notMeasured };
+}
+// one scan at a time: a second request while one runs gets the same answer
+function packagesView(force) {
+  if (!force && PKG_CACHE.view && Date.now() - PKG_CACHE.t < 10 * 60000) return Promise.resolve(PKG_CACHE.view);
+  if (PKG_RUN) return PKG_RUN;
+  PKG_RUN = (async () => {
+    const ctx = diskCtx(), { found, notMeasured } = await findPackageProjects();
+    const list = [];
+    for (const p of found) {
+      const nm = path.join(p.dir, 'node_modules');
+      if (DM.actionFor({ path: nm, name: 'node_modules', size: 0, children: [] }, ctx) !== 'delete') continue; // not one DevMon may remove
+      const size = +((await run('du', ['-skx', nm], 60000)).out.split(/\s/)[0] || 0) * 1024;
+      list.push({ ...p, path: nm, size, blocked: DM.removeProblem(nm, 'delete', ctx), label: '~' + path.sep + path.relative(DISK_HOME, p.dir) });
+    }
+    const v = PKG.judge(list.filter((p) => p.size > 0), Date.now());
+    for (const p of v.projects) delete p.files;
+    v.notMeasured = notMeasured;
+    PKG_CACHE = { t: Date.now(), view: v };
+    return v;
+  })().finally(() => { PKG_RUN = null; });
+  return PKG_RUN;
+}
+async function removePackages(p) {
+  if (typeof p !== 'string' || path.basename(p) !== 'node_modules') return { ok: false, msg: 'Only a node_modules folder can be removed here.' };
+  if (path.dirname(p).split(path.sep).some((x) => x === 'node_modules' || x === '.pnpm')) return { ok: false, msg: "That node_modules is inside another one: remove the project's own node_modules instead." };
+  const r = await removeDiskItem(p, 'delete');
+  if (r.ok && PKG_CACHE.view) {
+    const v = PKG_CACHE.view, hit = v.projects.find((x) => x.path === p);
+    if (hit) r.msg = `Removed node_modules in ${hit.label} (${mbOrGb(hit.size)}). To get it back: ${hit.restore}`;
+    PKG_CACHE.view = { ...PKG.judge(v.projects.filter((x) => x.path !== p), Date.now()), notMeasured: v.notMeasured };
+  }
+  return r;
+}
+// on demand only: reads each package's package.json and measures the ones stored more than once
+function packageDuplicates() {
+  if (!DUP_RUN) DUP_RUN = countDuplicates().finally(() => { DUP_RUN = null; });
+  return DUP_RUN;
+}
+async function countDuplicates() {
+  const v = await packagesView(true); // asked for now: look again
+  const per = [];
+  const sizeOf = async (d) => { let t = 0; const st = [d]; while (st.length) { const x = st.pop(); let es; try { es = await fs.promises.readdir(x, { withFileTypes: true }); } catch { continue; } for (const e of es) { const f = path.join(x, e.name); if (e.isDirectory()) st.push(f); else if (e.isFile()) try { t += (await fs.promises.stat(f)).blocks * 512; } catch {} } } return t; };
+  for (const p of v.projects) {
+    const pkgs = [];
+    const read = async (d) => {
+      let es; try { es = await fs.promises.readdir(d); } catch { return; }
+      for (const n of es) {
+        if (n.startsWith('.')) continue;
+        const q = path.join(d, n);
+        if (n.startsWith('@')) { await read(q); continue; }
+        try { const j = JSON.parse(await fs.promises.readFile(path.join(q, 'package.json'), 'utf8')); if (j.name && j.version) pkgs.push([`${j.name}@${j.version}`, q]); } catch {}
+      }
+    };
+    await read(p.path);
+    per.push({ dir: p.dir, pnpm: p.pnpm, pkgs });
+  }
+  const count = new Map(); for (const { pkgs } of per) for (const [k] of pkgs) count.set(k, (count.get(k) || 0) + 1);
+  const bytes = new Map(); // measure one copy of each that appears more than once
+  for (const { pkgs } of per) for (const [k, q] of pkgs) if (count.get(k) > 1 && !bytes.has(k)) bytes.set(k, await sizeOf(q));
+  return PKG.duplicates(per.map(({ dir, pnpm, pkgs }) => ({ dir, pnpm, pkgs: pkgs.map(([k]) => [k, bytes.get(k) || 0]) })));
+}
+
 // ---------- crash reports ----------
 let EVENTS = readJsonl(EVENTS_FILE).slice(-100);
 function addEvent(e) {
@@ -2236,6 +2369,7 @@ const server = http.createServer(async (req, res) => {
         if (!snap) await sample();
         return send(res, 200, snap);
       }
+      if (url.pathname === '/api/packages') return send(res, 200, await packagesView(url.searchParams.has('refresh')));
       if (url.pathname === '/api/caches') return send(res, 200, await caches(url.searchParams.has('refresh')));
       if (url.pathname === '/api/security') return send(res, 200, securityView());
       if (url.pathname === '/api/disk-map/places') return send(res, 200, await diskPlaces());
@@ -2309,6 +2443,8 @@ const server = http.createServer(async (req, res) => {
         '/api/disk-map/show-node': async () => { if (IS_LINUX) return { ok: false, msg: 'Only on macOS.' }; const r = await run('open', ['-R', diskAccess().node]); return r.ok ? { ok: true, msg: 'Showing Node in Finder: drag it into the Full Disk Access list.' } : { ok: false, msg: r.err.split('\n')[0] }; },
         '/api/disk-map/restart': async () => { setTimeout(restartSelf, 300); return { ok: true, msg: 'Restarting DevMon…' }; },
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
+        '/api/packages/remove': () => removePackages(b.path),
+        '/api/packages/duplicates': () => packageDuplicates(),
         '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length + (v.system.toLookAt || 0); return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
         '/api/security/quit': () => quitProgram(String(b.id || '')),
         '/api/patterns/apply-limit': () => applyLimit(String(b.id || ''), b.mb),
@@ -2355,6 +2491,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
+  packagesView, removePackages, packageDuplicates,
   historyExtras, explainView, whyAt, rangeHistory,
   recordPatterns, patternsView, patternsSummary, safePatterns, resetPatterns, reloadPatterns, applyLimit, saveProfile,
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
