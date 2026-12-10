@@ -48,15 +48,20 @@ test('suggests a limit from real use, rounded, within what this Mac has', () => 
   assert.equal(big.mb, 4096, 'never more than half of this Mac'); assert.match(big.why, /half of this Mac/);
 });
 
-test('servers you run together share what this Mac has', () => {
+test('servers you run together share what this Mac has, but never below what they normally use', () => {
   const s = P.empty();
   days(s, 'svc:a', 4, 3000, { with: [] }); days(s, 'svc:b', 4, 3000, { with: [] });
   for (let d = 0; d < 4; d++) for (let m = 0; m < 120; m += 5) P.record(s, [{ key: 'svc:a', rss: 3000 * MB }, { key: 'svc:b', rss: 3000 * MB }], T0 + d * DAY + m * 60e3);
   const now = T0 + 4 * DAY;
   const out = P.suggestLimits(s, [{ key: 'svc:a', id: 'a', capMb: 1024, kind: 'node' }, { key: 'svc:b', id: 'b', capMb: 1024, kind: 'node' }], { totalRam: 8 * GB, now });
-  const sum = out.reduce((a, x) => a + x.mb, 0);
-  assert.ok(sum * MB <= 0.6 * 8 * GB + 256 * MB, `together ${sum} MB`);
-  assert.ok(out.every((x) => /together/.test(x.why)));
+  for (const x of out) assert.ok(x.mb >= 3300, `${x.id}: ${x.mb} MB would be below what it normally uses`);
+  assert.ok(out.every((x) => /don't all fit|together/.test(x.why)));
+  assert.ok(out.every((x) => /don't all fit/.test(x.why)), 'says plainly that they do not fit together');
+  // when they do fit, they are scaled to share 60%
+  const s2 = P.empty();
+  for (let d = 0; d < 4; d++) for (let m = 0; m < 120; m += 5) P.record(s2, [{ key: 'svc:a', rss: 1500 * MB }, { key: 'svc:b', rss: 1500 * MB }], T0 + d * DAY + m * 60e3);
+  const fit = P.suggestLimits(s2, [{ key: 'svc:a', id: 'a', capMb: 8192, kind: 'node' }, { key: 'svc:b', id: 'b', capMb: 8192, kind: 'node' }], { totalRam: 8 * GB, now });
+  assert.ok(fit.reduce((a, x) => a + x.mb, 0) * MB <= 0.6 * 8 * GB + 256 * MB);
 });
 
 test('suggests a profile for saved servers you keep running together', () => {
@@ -73,4 +78,28 @@ test('suggests a profile for saved servers you keep running together', () => {
 test('the store stays small: whole MB, a capped list per day', () => {
   const s = days(P.empty(), 'svc:web', 14, 1000);
   assert.ok(JSON.stringify(s).length < 200 * 1024, `${JSON.stringify(s).length} bytes`);
+});
+
+// ---------- final review ----------
+test('review: only servers that all ran with each other count as run together', () => {
+  const s = P.empty();
+  days(s, 'svc:a', 4, 500, { with: ['svc:b'] });
+  days(s, 'svc:c', 4, 500, { with: ['svc:b'], start: T0 + 10 * 3600e3 }); // b with c in the evening; a and c never at once
+  const sv = [{ key: 'svc:a', id: 'a' }, { key: 'svc:b', id: 'b' }, { key: 'svc:c', id: 'c' }];
+  const sug = P.suggestProfiles(s, sv, [], T0 + 4 * DAY).map((x) => x.services.join('+')).sort();
+  assert.deepEqual(sug, ['a+b', 'b+c']);
+});
+
+test('review: a clock that jumps ahead does not wipe what was learned', () => {
+  const s = days(P.empty(), 'svc:web', 4, 1000);
+  P.record(s, [{ key: 'svc:web', rss: 1000 * MB }], T0 + 400 * DAY); // a wrong clock, a year ahead
+  P.record(s, [{ key: 'svc:web', rss: 1000 * MB }], T0 + 4 * DAY);  // back to normal
+  assert.equal(P.baseline(s, 'svc:web', T0 + 4 * DAY).days, 5);
+});
+
+test('review: a malformed store is cleaned, not fatal', () => {
+  const s = P.clean({ v: 1, days: { '2026-12-10': {}, '2026-12-11': { keys: { 'svc:x': { rss: null } } }, bad: 3 } });
+  assert.deepEqual(Object.keys(s.days), []);
+  assert.equal(P.baseline(s, 'svc:x', T0), null);
+  assert.deepEqual(P.clean(null), P.empty());
 });
