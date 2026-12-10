@@ -48,6 +48,7 @@ const DEFAULT_CONFIG = {
   guardCommands: [],
   appGroups: [], // [{ pattern, name }]: your own "By app" groups, checked before the built-in ones
   extraCaches: [], // [{ path, label }]: ~/… or /… = a shared cache; anything else = a folder inside each project
+  secretsRoot: '',             // the secrets scan looks for git projects here ('' = the home folder)
   securityTrust: [], // [{ id, file, label, at }]: items the security check was told to trust (until they change)
   diskRules: [], // [{ path, as, label }]: disk map rules; as = cache (Delete) | files (Move to Trash) | keep (never a button)
   // Postgres panel: psql is found automatically; set user/db/password only if the defaults don't connect. false = hide.
@@ -975,7 +976,7 @@ function quarantineList() {
   // the id is the folder's own name (checked), never what record.json claims, so it is safe to put in the page
   return dirs.filter((q) => QID.test(q)).map((q) => { try { return { ...JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')), qid: q }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
 }
-const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 } });
+const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 }, secrets: SECRETS_V.view || { idle: true, items: [] } });
 const moveFile = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(from, to); fs.unlinkSync(from); } };
 const stamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
 function newQuarantine(record) {
@@ -1053,7 +1054,7 @@ async function restoreItem(qid) {
   SECV.view = null; // what's on the list changed: the page scans again
   return { ok: true, msg: `Restored ${rec.label}.` };
 }
-const findSecItem = (id) => SECV.view?.items.find((i) => i.id === id) || PROGV.view?.items.find((i) => i.id === id);
+const findSecItem = (id) => SECV.view?.items.find((i) => i.id === id) || PROGV.view?.items.find((i) => i.id === id) || SECRETS_V.view?.items.find((i) => i.id === id);
 function trustItem(id) {
   const it = findSecItem(id);
   if (!it) return { ok: false, msg: 'That item is not in the latest scan. Scan again.' };
@@ -1151,6 +1152,153 @@ async function quitProgram(id) {
   return { ok: true, msg: `Asked ${it.label} to quit.${others.length ? ` Others run as another user: sudo kill ${others.join(' ')}` : ''}${keptMsg}` };
 }
 async function securityScanAll() { clearSecurity(); clearPrograms(); await Promise.all([securityScan(), programsScan()]); return securityView(); }
+
+// ---------- security, step 4: exposed secrets ----------
+// On demand: keys in files git tracks, .env files git would commit, key files other users can read, keys in shell
+// history. Only masked keys leave lib/security/secrets.js. Fixes: chmod 600 (700 for ~/.ssh) and a .gitignore line.
+const SECRETS = require('./lib/security/secrets.js');
+const SKIP_DIRS = new Set(['Library', 'node_modules', 'Applications', 'Pictures', 'Movies', 'Music', 'Photos Library.photoslibrary', 'vendor', 'Pods']);
+const SKIP_FILES = /(^|\/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb|Cargo\.lock|poetry\.lock|Gemfile\.lock|composer\.lock|go\.sum)$|\.(png|jpe?g|gif|ico|webp|pdf|zip|gz|tgz|jar|woff2?|ttf|otf|mp[34]|mov|wasm|map|min\.js)$/i;
+const MAX_FILES = 50000;
+let SECRETS_V = { view: null, running: null };
+// "your projects": no commits yet, or at least one commit by you (git's user.email). Clones of other people's code
+// (an SDK, a course repo) hold their own test keys and would bury what matters.
+const _secretHooks = { myEmail: async () => (await run('git', ['config', '--global', 'user.email'])).out.trim() };
+// git present? (on macOS without the Command Line Tools, /usr/bin/git is a stub that opens an install dialog)
+const defaultHasGit = async () => (process.platform !== 'darwin' || (await run('xcode-select', ['-p'])).ok) && (await run('git', ['--version'])).ok;
+async function ownedRepo(repo, globalEmail) {
+  // the project's own email counts too (set in the repo, or through includeIf for work folders)
+  const emails = [...new Set([globalEmail, (await run('git', ['-C', repo, 'config', 'user.email'])).out.trim()].filter(Boolean))];
+  if (!emails.length) return true;
+  const any = await run('git', ['-C', repo, 'log', '-1', '--format=%H'], 30000);
+  if (!any.ok || !any.out.trim()) return true;
+  for (const e of emails) if ((await run('git', ['-C', repo, 'log', '-1', '--format=%H', '--fixed-strings', `--author=${e}`], 30000)).out.trim()) return true;
+  return false;
+}
+// read a small regular file (never a pipe, socket or device, which could block forever)
+const readSmall = (f, enc, max = 1024 * 1024) => { try { const st = fs.lstatSync(f); return st.isFile() && st.size <= max ? fs.readFileSync(f, enc) : null; } catch { return null; } };
+const PUBLIC_KEY_FILES = new Set(['google-services.json', 'GoogleService-Info.plist', 'firebase.json', 'firebaseConfig.js']); // Firebase client keys are public by design
+const clearSecrets = () => { SECRETS_V.view = null; };
+const secretsRoot = () => config.secretsRoot || SEC_HOME;
+const secShort = (f) => (f.startsWith(SEC_HOME + '/') ? '~' + f.slice(SEC_HOME.length) : f);
+const breathe = () => new Promise((r) => setImmediate(r));
+// git projects under root, at most 4 folders deep; hidden folders, Library, node_modules and the like are skipped
+function findRepos(root) {
+  const out = [];
+  const walk = (d, depth) => {
+    let ents; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    if (ents.some((e) => e.name === '.git')) out.push(d); // and keep looking inside: home may itself be a (dotfiles) repo
+    if (depth >= 4) return;
+    for (const e of ents) if (e.isDirectory() && !e.name.startsWith('.') && !SKIP_DIRS.has(e.name)) walk(path.join(d, e.name), depth + 1);
+  };
+  walk(root, 0);
+  return out;
+}
+const gitList = async (repo, extra = []) => { const r = await run('git', ['-C', repo, 'ls-files', '-z', ...extra], 30000); return r.ok ? r.out.split('\0').filter(Boolean) : []; };
+const keysOf = (fs_) => fs_.map(({ name, masked, line, rotate }) => ({ name, masked, line, rotate }));
+function secretItem(type, file, extra) {
+  const detail = extra.keys ? extra.keys.map((k) => k.masked).join(',') : extra.mode != null ? extra.mode.toString(8) : '';
+  return { id: SEC.itemId(file, `${type}:${detail}`), kind: 'secret', type, file, shortFile: secShort(file), label: path.basename(file), ...extra };
+}
+function secretsScan() { // not async: a scan already running is returned as is
+  if (SECRETS_V.running) return SECRETS_V.running;
+  SECRETS_V.running = (async () => {
+    try {
+      const items = [], trusted = trustedIds(); let files = 0, capped = false;
+      const gitOk = await (_secretHooks.hasGit || defaultHasGit)().catch(() => false);
+      const found_ = gitOk ? findRepos(secretsRoot()) : [], email = gitOk ? await _secretHooks.myEmail().catch(() => '') : '';
+      const repos = []; for (const r of found_) if (await ownedRepo(r, email)) repos.push(r);
+      const envPerm = new Set();
+      for (const repo of repos) {
+        // untracked: only .env files are of interest, so git is asked for just those (a home-folder repo has a lot)
+        const tracked = await gitList(repo), untracked = await gitList(repo, ['--others', '--exclude-standard', '--', ':(glob)**/.env', ':(glob)**/.env.*']);
+        for (const rel of tracked) {
+          if (++files > MAX_FILES) { capped = true; break; }
+          if (files % 200 === 0) await breathe();
+          const f = path.join(repo, rel), name = path.basename(rel);
+          if (SECRETS.isEnvFile(name)) {
+            items.push(secretItem('env-tracked', f, { repo, rel, level: 'medium', reasons: ['git tracks this .env file, so what is in it is in the repository'], command: `git -C ${shq(repo)} rm --cached ${shq(rel)}` }));
+            envPerm.add(f);
+          }
+          if (SKIP_FILES.test(rel) || rel.split('/').includes('node_modules')) continue; // lockfiles, media, third-party code
+          let st; try { st = fs.lstatSync(f); } catch { continue; }
+          if (!st.isFile() || st.size > 1024 * 1024) continue; // symlinks, folders, big files
+          let buf; try { buf = fs.readFileSync(f); } catch { continue; }
+          if (buf.subarray(0, 8000).includes(0)) continue; // binary
+          const found = SECRETS.findSecrets(buf.toString('utf8')).filter((k) => !(k.rule === 'google' && PUBLIC_KEY_FILES.has(name)));
+          if (found.length) {
+            const names = [...new Set(found.map((k) => k.name))];
+            items.push(secretItem('committed', f, { repo, rel, keys: keysOf(found), level: 'high',
+              reasons: [`${found.length > 1 ? `${found.length} keys` : `a${/^[AEIOU]/.test(names[0]) ? 'n' : ''} ${names[0]}`} in a file git tracks: anyone with the repository has ${found.length > 1 ? 'them' : 'it'}`,
+                'moving it out of the file is not enough, it stays in git history: replace the key with its provider'] }));
+          }
+        }
+        for (const rel of untracked) if (SECRETS.isEnvFile(path.basename(rel))) {
+          const f = path.join(repo, rel); envPerm.add(f);
+          items.push(secretItem('env-unignored', f, { repo, rel, level: 'medium', reasons: ["git isn't ignoring this .env file: one `git add .` would commit it"] }));
+        }
+        // .env files git ignores are still worth a permissions check (the project folder and one level down)
+        for (const d of [repo, ...(() => { try { return fs.readdirSync(repo, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith('.') && !SKIP_DIRS.has(e.name)).map((e) => path.join(repo, e.name)); } catch { return []; } })()])
+          try { for (const n of fs.readdirSync(d)) if (SECRETS.isEnvFile(n)) envPerm.add(path.join(d, n)); } catch {}
+        if (capped) break;
+      }
+      const readable = (f, why, dir) => { let st; try { st = fs.lstatSync(f); } catch { return; } if (st.isSymbolicLink() || !SECRETS.othersCanRead(st.mode)) return;
+        items.push(secretItem('readable', f, { mode: st.mode & 0o777, dir: !!dir, level: 'medium', reasons: [`${why}, and other users on this ${IS_LINUX ? 'computer' : 'Mac'} can read it (permissions ${(st.mode & 0o777).toString(8)})`] })); };
+      for (const f of envPerm) readable(f, 'this .env file usually holds keys');
+      const ssh = path.join(SEC_HOME, '.ssh');
+      readable(ssh, 'your SSH folder holds your private keys', true);
+      for (const n of (() => { try { return fs.readdirSync(ssh); } catch { return []; } })()) {
+        const f = path.join(ssh, n); if (n.endsWith('.pub')) continue;
+        const head = (readSmall(f, 'latin1') || '').slice(0, 200);
+        if (/PRIVATE KEY-----/.test(head)) readable(f, 'this is a private SSH key');
+      }
+      const creds = [['.aws/credentials', null, 'this file holds your AWS keys'], ['.netrc', null, 'this file holds logins'], ['.git-credentials', null, 'this file holds git passwords or tokens'],
+        ['.pgpass', null, 'this file holds database passwords'], ['.npmrc', /_authToken|_auth\s*=/, 'this file holds an npm token'], ['.docker/config.json', /"auth"\s*:/, 'this file holds registry logins']];
+      for (const [rel, needs, why] of creds) { const f = path.join(SEC_HOME, rel); if (needs && !needs.test(readSmall(f, 'utf8') || '')) continue; readable(f, why); }
+      for (const rel of ['.zsh_history', '.bash_history', '.local/share/fish/fish_history']) {
+        const f = path.join(SEC_HOME, rel), t = readSmall(f, 'latin1', 50 * 1024 * 1024); if (t == null) continue;
+        const found = SECRETS.findSecrets(t);
+        if (found.length) items.push(secretItem('history', f, { keys: keysOf(found), level: 'medium',
+          reasons: [`your shell history has ${found.length > 1 ? `${found.length} keys` : 'a key'} in it: delete ${found.length > 1 ? 'those lines' : 'that line'} (with the shell closed), then replace the key`] }));
+      }
+      for (const it of items) it.trusted = trusted.has(it.id);
+      const order = { high: 0, medium: 1 };
+      items.sort((a, b) => order[a.level] - order[b.level] || a.shortFile.localeCompare(b.shortFile));
+      const skipped = found_.length - repos.length;
+      SECRETS_V.view = { scannedAt: Date.now(), items, repos: repos.length, skipped, files, root: secShort(secretsRoot()), note: !gitOk ? "git isn't installed, so your projects weren't checked (key files and shell history were)." : capped ? `Stopped after ${MAX_FILES} files; set a smaller projects folder in Settings to check the rest.` : '' };
+      return securityView();
+    } finally { SECRETS_V.running = null; }
+  })();
+  return SECRETS_V.running;
+}
+const secretIn = (id) => SECRETS_V.view?.items.find((i) => i.id === id);
+async function fixSecret(id) {
+  const it = secretIn(id);
+  if (!it || it.type !== 'readable') return { ok: false, msg: 'That is not in the latest scan. Scan again.' };
+  let st; try { st = fs.lstatSync(it.file); } catch { return { ok: false, msg: `${it.shortFile} is gone.` }; }
+  if ((st.mode & 0o777) !== it.mode || st.isSymbolicLink()) return { ok: false, msg: `${it.shortFile} changed since the scan. Scan again.` };
+  fs.chmodSync(it.file, it.dir ? 0o700 : 0o600);
+  SECRETS_V.view.items = SECRETS_V.view.items.filter((i) => i.id !== id);
+  return { ok: true, msg: `Only you can read ${it.shortFile} now.` };
+}
+async function ignoreSecret(id) {
+  const it = secretIn(id);
+  if (!it || !/^env-/.test(it.type)) return { ok: false, msg: 'That is not in the latest scan. Scan again.' };
+  if (/[\r\n]/.test(it.rel)) return { ok: false, msg: 'That path has a line break in it, which a .gitignore line cannot hold.' };
+  // a gitignore pattern: [ ] * ? \ and a trailing space are special, so they are escaped to match only this file
+  const line = '/' + it.rel.split(path.sep).join('/').replace(/[[\]*?\\]/g, '\\$&').replace(/ $/, '\\ ');
+  const gi = path.join(it.repo, '.gitignore');
+  let st = null; try { st = fs.lstatSync(gi); } catch {}
+  try { if (!fs.lstatSync(it.repo).isDirectory()) throw 0; } catch { return { ok: false, msg: `${secShort(it.repo)} is gone or changed. Scan again.` }; }
+  if (st && !st.isFile()) return { ok: false, msg: `${secShort(gi)} is a link to another file, so DevMon won't write through it. Add this line yourself: ${line}` };
+  const cur = st ? fs.readFileSync(gi, 'utf8') : '';
+  if (!cur.split(/\r?\n/).includes(line)) {
+    const fd = fs.openSync(gi, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o644);
+    try { fs.writeSync(fd, (cur && !cur.endsWith('\n') ? '\n' : '') + `# added by DevMon\n${line}\n`); } finally { fs.closeSync(fd); }
+  }
+  if (it.type === 'env-unignored') SECRETS_V.view.items = SECRETS_V.view.items.filter((i) => i.id !== id);
+  return { ok: true, msg: it.type === 'env-tracked' ? `Added ${line} to .gitignore. git still tracks it until you run: ${it.command}` : `Added ${line} to ${secShort(gi)}.` };
+}
 
 // ---------- Claude sessions ----------
 function readChunk(file, start, len) {
@@ -1624,7 +1772,7 @@ function settingsView() {
     port: PORT, savedPort: config.port || 7777, file: CONFIG_FILE, version: VERSION,
     notify: config.notify, autoCleanup: config.autoCleanup, autoRestart: config.autoRestart, guardClaude: config.guardClaude, guardSecurity: config.guardSecurity !== false, checkUpdates: config.checkUpdates !== false,
     thresholds: config.thresholds, guardCommands: config.guardCommands || [], root: config.root || '',
-    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [], diskRules: config.diskRules || [], securityTrust: config.securityTrust || [],
+    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [], diskRules: config.diskRules || [], securityTrust: config.securityTrust || [], secretsRoot: config.secretsRoot || '',
     services: config.services.map((s) => ({ ...s, env: s.env || {} })), profiles: config.profiles,
     postgres: config.postgres === false ? { off: true } : { user: pg.user || '', db: pg.db || '', port: pg.port || '', psql: pg.psql || '', hasPassword: !!pg.password },
   };
@@ -1636,6 +1784,12 @@ function saveSettings(b) {
   for (const k of ['notify', 'autoCleanup', 'autoRestart', 'guardClaude', 'guardSecurity', 'checkUpdates']) if (typeof b[k] === 'boolean') next[k] = b[k];
   if (b.port != null) { const p = int(b.port, 1024, 65535); if (p == null) return err('Port must be a number from 1024 to 65535'); next.port = p; }
   if (b.root != null) { if (b.root) next.root = String(b.root); else delete next.root; }
+  if (b.secretsRoot != null) {
+    const r = String(b.secretsRoot).trim().replace(/^~(?=\/|$)/, SEC_HOME);
+    if (r && path.resolve(r) !== SEC_HOME && !path.resolve(r).startsWith(SEC_HOME + '/')) return err('The projects folder for the secrets scan must be inside your home folder');
+    if (r && !(() => { try { return fs.statSync(r).isDirectory(); } catch { return false; } })()) return err(`The projects folder ${r} doesn't exist`);
+    next.secretsRoot = r ? path.resolve(r) : '';
+  }
   if (b.thresholds) {
     const t = {}, lim = { warnFreePct: 99, criticalFreePct: 99, warnMinutes: 240, criticalMinutes: 240, alertMinutes: 240 };
     for (const k in lim) { const v = int(b.thresholds[k] ?? config.thresholds[k], 1, lim[k]); if (v == null) return err(`${k} must be a whole number from 1 to ${lim[k]}`); t[k] = v; }
@@ -1848,6 +2002,9 @@ const server = http.createServer(async (req, res) => {
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
         '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
         '/api/security/quit': () => quitProgram(String(b.id || '')),
+        '/api/security/secrets-scan': async () => { clearSecrets(); const v = await secretsScan(); const n = v.secrets.items.filter((i) => !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} to fix.` : `Nothing exposed in ${v.secrets.repos} project${v.secrets.repos === 1 ? '' : 's'}.` }; },
+        '/api/security/fix': () => fixSecret(String(b.id || '')),
+        '/api/security/ignore': () => ignoreSecret(String(b.id || '')),
         '/api/security/quarantine': () => quarantineItem(String(b.id || '')),
         '/api/security/restore': () => restoreItem(String(b.qid || '')),
         '/api/security/trust': () => trustItem(String(b.id || '')),
@@ -1882,6 +2039,6 @@ if (require.main === module) start();
 module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
-  securityScan, securityView, programsScan, quitProgram, clearPrograms, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
+  securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, clearSecrets, _secretHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

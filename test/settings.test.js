@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const { loadServer } = require('./helpers');
 
-const m = loadServer('settings', { postgres: { user: 'me', password: 'secret' } });
+const m = loadServer('settings', { postgres: { user: 'me', password: 'pg-pw-7f3k' } });
 const onDisk = () => JSON.parse(fs.readFileSync(m.CONFIG_FILE, 'utf8'));
 
 test('starts with generic defaults', () => {
@@ -16,7 +16,7 @@ test('starts with generic defaults', () => {
 test('never sends the Postgres password to the page', () => {
   const v = m.settingsView();
   assert.equal(v.postgres.hasPassword, true);
-  assert.equal(JSON.stringify(v).includes('secret'), false);
+  assert.equal(JSON.stringify(v).includes('pg-pw-7f3k'), false);
 });
 
 test('rejects invalid settings without saving anything', () => {
@@ -59,7 +59,7 @@ test('saves servers and profiles, dropping profile entries for servers that no l
 
 test('keeps the saved password unless a new one is given or it is cleared', () => {
   m.saveSettings({ postgres: { user: 'me', db: 'app', password: '' } });
-  assert.equal(onDisk().postgres.password, 'secret');
+  assert.equal(onDisk().postgres.password, 'pg-pw-7f3k');
   m.saveSettings({ postgres: { user: 'me', password: 'new' } });
   assert.equal(onDisk().postgres.password, 'new');
   m.saveSettings({ postgres: { user: 'me', clearPassword: true } });

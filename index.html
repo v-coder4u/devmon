@@ -113,6 +113,7 @@
   .blk{display:contents}.blk[hidden]{display:none}
   /* security card */
   .sec-list{display:grid;gap:8px;margin-top:10px}
+  .sec-cmd a{color:var(--acc)}
   .sec-h{font-size:14px;font-weight:600;color:var(--tx);margin:16px 0 4px}.sec-h:first-child{margin-top:4px}
   .sec-item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;align-items:start;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--row)}
   .sec-lv{font:600 11px ui-monospace,"SF Mono",Menlo,monospace;padding:2px 8px;border-radius:999px;margin-top:2px;border:1px solid currentColor}
@@ -678,9 +679,14 @@ async function secScan() {
   await post('/api/security/scan');
   await loadSecurity();
 }
+async function secretsScan() {
+  unfold('sec-security');
+  post('/api/security/secrets-scan').then(loadSecurity);
+  const b = document.querySelector('#security .sec-h button'); if (b) { b.disabled = true; b.textContent = 'Scanning…'; }
+}
 async function loadSecurity() {
   const v = await (await fetch('/api/security')).json();
-  if (v.idle && !v.quarantine.length) return;
+  if (v.idle && !v.quarantine.length && (!v.secrets || v.secrets.idle)) { if (!$('security').querySelector('.sec-h')) $('security').insertAdjacentHTML('beforeend', '<h3 class="sec-h">Secrets <button style="margin-left:8px" onclick="secretsScan()">Scan for secrets</button></h3>'); return; }
   const open = v.items.filter((i) => i.level && !i.trusted), fine = v.items.filter((i) => !i.level || i.trusted);
   const P = v.programs || { idle: true, items: [], fine: 0 };
   const progOpen = P.items.filter((i) => !i.trusted), progFine = P.fine + P.items.filter((i) => i.trusted).length;
@@ -698,6 +704,27 @@ async function loadSecurity() {
       </div>
       ${i.mine ? '' : `<div class="sec-fix">It runs as another user, so DevMon won't stop it. To stop it yourself, in Terminal: sudo kill ${i.pids.map(Number).join(' ')}</div>`}
     </div>`;
+  const K = v.secrets || { idle: true, items: [] };
+  const kOpen = K.items.filter((i) => !i.trusted);
+  const SECRET_KIND = { committed: 'in a file git tracks', 'env-tracked': '.env file git tracks', 'env-unignored': '.env file git would commit', readable: 'others can read it', history: 'shell history' };
+  const keyList = (i) => i.keys ? `<div class="sec-cmd">${i.keys.slice(0, 4).map((k) => `${esc(k.name)} ${esc(k.masked)} · line ${Number(k.line)}${k.rotate ? ` · <a href="${esc(k.rotate)}" target="_blank" rel="noopener">replace it</a>` : ''}`).join('<br>')}${i.keys.length > 4 ? `<br>and ${i.keys.length - 4} more` : ''}</div>` : '';
+  const secretRow = (i) => `<div class="sec-item">
+      <span class="sec-lv ${i.level}">${i.level}</span>
+      <div><b>${esc(i.label)}</b> <span class="sub">· ${esc(SECRET_KIND[i.type] || i.type)} · ${esc(i.shortFile)}</span>
+        ${keyList(i)}
+        <ul class="sec-why">${i.reasons.map((r) => `<li>${esc(r[0].toUpperCase() + r.slice(1))}</li>`).join('')}</ul></div>
+      <div class="sec-acts">
+        <button onclick="post('/api/security/reveal',{id:'${i.id}'})">Show in ${IS_MAC() ? 'Finder' : 'Files'}</button>
+        ${i.type === 'readable' ? `<button class="primary" onclick="secAct('fix','${i.id}')">Make private</button>` : ''}
+        ${/^env-/.test(i.type) ? `<button class="primary" onclick="secAct('ignore','${i.id}')">Add to .gitignore</button>` : ''}
+        <button onclick="secAct('trust','${i.id}')">Trust</button>
+      </div>
+      ${i.command ? `<div class="sec-fix">To stop git tracking it (your file stays), in Terminal: ${esc(i.command)}</div>` : ''}
+    </div>`;
+  const secretsHtml = `<h3 class="sec-h">Secrets <button style="margin-left:8px" onclick="secretsScan()">${K.idle ? 'Scan for secrets' : 'Scan again'}</button></h3>
+    ${K.idle ? '<div>Looks for keys and tokens in files git tracks, .env files git would commit, key files other users can read, and keys in your shell history. Reads more than the other checks, so it has its own button.</div>'
+      : `${kOpen.length ? `<div class="sec-list">${kOpen.map(secretRow).join('')}</div>` : '<div>Nothing exposed.</div>'}
+    <div class="sub" style="margin-top:6px">Checked ${Number(K.repos)} git project${K.repos === 1 ? '' : 's'} in ${esc(K.root || '~')} (${Number(K.files).toLocaleString()} files) ${ago(K.scannedAt)}${K.skipped ? `; skipped ${Number(K.skipped)} you haven't committed to` : ''}. Keys are shown masked and never leave your ${IS_MAC() ? 'Mac' : 'computer'}. ${esc(K.note || '')}</div>`}`;
   const progHtml = P.idle ? '' : `<h3 class="sec-h">Running programs</h3>${progOpen.length ? `<div class="sec-list">${progOpen.map(progRow).join('')}</div>` : '<div>No running program looks suspicious.</div>'}
     <div class="sub" style="margin-top:6px">${progFine} other program${progFine === 1 ? '' : 's'} look${progFine === 1 ? 's' : ''} fine. ${esc(P.note || '')}</div>`;
   const where = (i) => i.kind === 'cron' ? 'your crontab' : esc(i.shortFile || i.file) + (i.line && i.kind !== 'shell' ? `, line ${i.line}` : '');
@@ -720,11 +747,13 @@ async function loadSecurity() {
       <div><button onclick="secAct('restore','${esc(q.qid)}')">Restore</button></div>`).join('')}</div></details>` : ''}
     ${fine.length ? `<details><summary>Looks fine (${fine.length})</summary><div class="sec-fine">${fine.map((i) => `<div>${esc(i.label)} <span class="sub">· ${esc(SEC_KIND[i.kind] || i.kind)}</span></div><div class="sub">${who(i)}</div>`).join('')}</div></details>` : ''}
     ${progHtml}
+    ${secretsHtml}
     ${v.idle ? '' : `<div class="sub" style="margin-top:10px">Checked ${ago(v.scannedAt)}. Login items in System Settings → General → Login Items aren't checked yet. This is not an antivirus: macOS's own protection (XProtect) still does that.</div>`}`;
 }
 async function secAct(what, id) {
   const sv = what === 'restore' ? null : await (await fetch('/api/security')).json();
-  const it = sv && [...sv.items, ...(sv.programs?.items || [])].find((i) => i.id === id);
+  const it = sv && [...sv.items, ...(sv.programs?.items || []), ...(sv.secrets?.items || [])].find((i) => i.id === id);
+  if (what === 'ignore' && !confirm(`Add ${it?.label} to the project's .gitignore?\n\nDevMon adds one line to the .gitignore at the top of that git project.`)) return;
   if (what === 'quit' && !confirm(`Quit ${it?.label}${it?.pids?.length > 1 ? ` (${it.pids.length} copies)` : ''}?\n\nDevMon asks it to stop (like closing it), after checking it is still the same program. Anything unsaved in it may be lost.`)) return;
   if (what === 'quarantine' && !confirm(`Disable ${it?.label}?\n\n${it?.kind === 'shell' || it?.kind === 'cron' ? 'The line is commented out' : 'It is stopped and its file moved to DevMon\'s quarantine folder'}; nothing is deleted, and Restore puts it back.`)) return;
   if (what === 'trust' && !confirm(`Trust ${it?.label}?\n\nDevMon won't flag it again unless its ${it?.kind === 'program' ? 'program is updated or rebuilt' : 'file changes'}.`)) return;
@@ -985,7 +1014,8 @@ function drawSettings() {
       ? '. Clicking one opens Script Editor (a macOS limitation). Install the menu-bar icon (<code>devmon install</code>) or <code>brew install terminal-notifier</code>, and clicking opens DevMon instead.' : '; clicking one opens this dashboard.'}
       <button style="margin-left:6px" onclick="post('/api/test-notification')">Send a test</button></p>
     <div class="grid"><label>Port (DevMon restarts, hooks follow)${field('port', S.port, 'number', 'min="1024" max="65535"')}</label>
-      <label style="grid-column:span 2">Projects folder for the cache scan (optional)${field('root', S.root, 'text', 'placeholder="the folders of your dev servers"')}</label></div>
+      <label style="grid-column:span 2">Projects folder for the cache scan (optional)${field('root', S.root, 'text', 'placeholder="the folders of your dev servers"')}</label>
+      <label style="grid-column:span 2">Projects folder for the secrets scan (optional)${field('secretsRoot', S.secretsRoot, 'text', 'placeholder="your home folder (git projects up to 4 folders deep)"')}</label></div>
 
     <h3>When memory counts as low</h3>
     <div class="grid">
