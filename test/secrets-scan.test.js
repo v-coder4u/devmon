@@ -1,0 +1,137 @@
+// Security step 4 on the server: real git repos in a temp home. The developer's own git config is kept out
+// (a global excludesfile could hide .env files), and nothing outside the temp home is read or changed.
+process.env.GIT_CONFIG_GLOBAL = '/dev/null';
+process.env.GIT_CONFIG_NOSYSTEM = '1';
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const { loadServer, tempDir } = require('./helpers');
+
+const server = loadServer('secretscan');
+const home = process.env.DEVMON_SEC_HOME;
+const j = (...p) => p.join('');
+const AWS = j('AKIA', 'Z7Q2', 'MXL4', 'P9RT', 'BC3F');
+const GH = j('gh', 'p_', 'R8sT2vX9qL4mN7bK1cD5fG3hJ6kP0wY2zA8e');
+const PRIV = j('-----BEGIN ', 'OPENSSH PRIVATE KEY-----\nb3Blbg==\n-----END ', 'OPENSSH PRIVATE KEY-----\n');
+const repo = path.join(home, 'code', 'app');
+const outside = tempDir('secret-outside');
+
+const put = (rel, body, mode, root = home) => { const p = path.join(root, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, body); if (mode) fs.chmodSync(p, mode); return p; };
+const git = (...a) => execFileSync('git', ['-C', repo, ...a], { stdio: 'pipe' });
+function setup() {
+  fs.rmSync(home, { recursive: true, force: true }); fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true }); git('init', '-q');
+  put('code/app/config.js', `const region = 'eu';\nconst key = '${AWS}';\n`);
+  put('code/app/.env.example', `AWS_KEY=${j('AKIA', 'IOSFODNN7', 'EXAMPLE')}\n`);
+  put('code/app/package-lock.json', `{"integrity": "sha512-${'a'.repeat(80)}", "x": "${AWS}"}`);
+  put('code/app/big.txt', `${AWS}\n${'x'.repeat(1.2 * 1024 * 1024)}`);
+  put('code/app/logo.png', Buffer.concat([Buffer.from([0x89, 0x50, 0x00, 0x00]), Buffer.from(AWS)]));
+  fs.writeFileSync(path.join(outside, 'k.txt'), AWS); fs.symlinkSync(path.join(outside, 'k.txt'), path.join(repo, 'link.txt'));
+  put('code/app/.gitignore', '.env.local');
+  put('code/app/.env.tracked', 'A=1\n'); // a .env file git tracks
+  git('add', '-A');
+  put('code/app/.env', `TOKEN=${GH}\n`, 0o644); // not ignored
+  put('code/app/.env.local', 'B=2\n', 0o600); // ignored and private: fine
+  put('.ssh/id_ed25519', PRIV, 0o644); fs.chmodSync(path.join(home, '.ssh'), 0o755);
+  put('.ssh/id_ed25519.pub', 'ssh-ed25519 AAAA me', 0o644);
+  put('.ssh/config', 'Host x\n', 0o644);
+  put('.zsh_history', `: 1700000000:0;ls\n: 1700000001:0;export GITHUB_TOKEN=${GH}\n`, 0o600);
+  put('Library/code/x/.env', `T=${GH}`); // Library is skipped
+  server.clearSecrets();
+}
+const find = (v, type, end) => v.secrets.items.find((i) => i.type === type && (!end || i.file.endsWith(end)));
+
+test('scan finds what the spec lists, and nothing it should skip', async () => {
+  setup();
+  const a = server.secretsScan(), b = server.secretsScan();
+  assert.strictEqual(a, b, 'a scan already running is shared');
+  const v = await a;
+  const c = find(v, 'committed', 'config.js');
+  assert.equal(c.level, 'high'); assert.equal(c.keys[0].line, 2); assert.equal(c.keys[0].masked, `${AWS.slice(0, 4)}…${AWS.slice(-4)}`);
+  assert.match(c.keys[0].rotate, /^https:\/\/console\.aws/);
+  assert.equal(v.secrets.items.filter((i) => i.type === 'committed').length, 1, 'not the example, lockfile, big file, binary or symlink');
+  assert.equal(find(v, 'env-unignored', '/.env').level, 'medium');
+  assert.equal(find(v, 'env-tracked', '/.env.tracked').level, 'medium');
+  assert.match(find(v, 'env-tracked').command, /^git -C '.*\/code\/app' rm --cached '\.env\.tracked'$/);
+  assert.ok(find(v, 'readable', '/code/app/.env'));
+  assert.ok(!find(v, 'readable', '.env.local') && !find(v, 'env-unignored', '.env.local'));
+  assert.ok(find(v, 'readable', '/.ssh/id_ed25519') && find(v, 'readable', '/.ssh'));
+  assert.ok(!find(v, 'readable', '.pub') && !find(v, 'readable', '/.ssh/config'));
+  assert.equal(find(v, 'history', '.zsh_history').keys.length, 1);
+  assert.ok(!v.secrets.items.some((i) => i.file.includes('/Library/')));
+  assert.equal(v.secrets.repos, 1);
+  const json = JSON.stringify(v);
+  assert.ok(!json.includes(AWS) && !json.includes(GH) && !json.includes('b3Blbg'), 'no whole secret in the answer');
+});
+
+test('Fix permissions makes a key private, and refuses a file that changed since the scan', async () => {
+  setup();
+  const v = await server.secretsScan();
+  const key = find(v, 'readable', '/.ssh/id_ed25519');
+  assert.equal((await server.fixSecret(key.id)).ok, true);
+  assert.equal(fs.statSync(path.join(home, '.ssh/id_ed25519')).mode & 0o777, 0o600);
+  assert.equal((await server.fixSecret(find(v, 'readable', '/.ssh').id)).ok, true);
+  assert.equal(fs.statSync(path.join(home, '.ssh')).mode & 0o777, 0o700);
+  const env = find(v, 'readable', '/code/app/.env');
+  fs.chmodSync(path.join(repo, '.env'), 0o664);
+  const r = await server.fixSecret(env.id);
+  assert.equal(r.ok, false); assert.match(r.msg, /changed since/);
+  assert.equal((await server.fixSecret('0'.repeat(40))).ok, false);
+});
+
+test('Add to .gitignore adds one line, once', async () => {
+  setup();
+  fs.writeFileSync(path.join(repo, '.gitignore'), '.env.local'); // no trailing newline
+  const v = await server.secretsScan();
+  const it = find(v, 'env-unignored', '/.env');
+  assert.equal((await server.ignoreSecret(it.id)).ok, true);
+  assert.equal(fs.readFileSync(path.join(repo, '.gitignore'), 'utf8'), '.env.local\n# added by DevMon\n/.env\n');
+  await server.ignoreSecret(it.id);
+  server.clearSecrets(); const v2 = await server.secretsScan();
+  assert.ok(!find(v2, 'env-unignored', '/.env'), 'git now ignores it');
+  assert.equal(fs.readFileSync(path.join(repo, '.gitignore'), 'utf8').match(/^\/\.env$/gm).length, 1);
+});
+
+test('Trust lasts until a new key shows up in the file', async (t) => {
+  setup();
+  let v = await server.secretsScan();
+  assert.equal((await server.trustItem(find(v, 'committed').id)).ok, true);
+  t.after(() => { server.getConfig().securityTrust = []; });
+  server.clearSecrets(); v = await server.secretsScan();
+  assert.equal(find(v, 'committed').trusted, true);
+  fs.appendFileSync(path.join(repo, 'config.js'), `const gh = '${GH}';\n`);
+  server.clearSecrets(); v = await server.secretsScan();
+  assert.equal(find(v, 'committed').trusted, false);
+});
+
+test('a projects folder can be set, inside home only', async () => {
+  setup();
+  assert.match(server.saveSettings({ secretsRoot: '/etc' }).msg || '', /inside your home/);
+  assert.equal(server.saveSettings({ secretsRoot: path.join(home, 'elsewhere') }).ok, false, 'must exist');
+  fs.mkdirSync(path.join(home, 'elsewhere'));
+  assert.equal(server.saveSettings({ secretsRoot: path.join(home, 'elsewhere') }).ok, true);
+  try { const v = await server.secretsScan(); assert.equal(v.secrets.repos, 0); }
+  finally { server.saveSettings({ secretsRoot: '' }); }
+  assert.equal(server.settingsView().secretsRoot, '');
+});
+
+test('real-world: projects you never committed to, node_modules and Firebase config are skipped', async () => {
+  setup();
+  const vendor = path.join(home, 'code', 'vendor-sdk');
+  fs.mkdirSync(vendor, { recursive: true });
+  const g = (...a) => execFileSync('git', ['-C', vendor, ...a], { stdio: 'pipe' });
+  g('init', '-q'); put('code/vendor-sdk/key.js', `const k = '${AWS}';\n`);
+  g('add', '-A'); g('-c', 'user.name=Other', '-c', 'user.email=other@example.org', 'commit', '-qm', 'x');
+  put('code/app/node_modules/pkg/README.md', `key ${AWS}\n`); git('add', '-f', 'node_modules/pkg/README.md');
+  put('code/app/android/app/google-services.json', `{"current_key": "${j('AI', 'za', 'SyB7kQ2mX9pL4nR7tYv3BwC8dE1fG5hJ6kL')}"}`); git('add', '-A');
+  server._secretHooks.myEmail = async () => 'me@example.org';
+  try {
+    const v = await server.secretsScan();
+    assert.ok(!v.secrets.items.some((i) => i.file.includes('vendor-sdk')), "someone else's project");
+    assert.ok(!v.secrets.items.some((i) => i.file.includes('node_modules') || i.file.endsWith('google-services.json')));
+    assert.ok(find(v, 'committed', 'config.js'), 'your own project (no commits yet) is still checked');
+    assert.equal(v.secrets.repos, 1); assert.equal(v.secrets.skipped, 1);
+  } finally { server._secretHooks.myEmail = async () => ''; }
+});

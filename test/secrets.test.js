@@ -8,11 +8,11 @@ const j = (...p) => p.join('');
 const FAKE = {
   aws: j('AKIA', 'Z7Q2', 'MXL4', 'P9RT', 'BC3F'),
   github: j('gh', 'p_', 'R8sT2vX9qL4mN7bK1cD5fG3hJ6kP0wY2zA8e'),
-  githubPat: j('github', '_pat_', '11ABCDEFG0', 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUV_wx'),
+  githubPat: j('github', '_pat_', '11AQ7ZK3D0', 'Rt5Wq8Zp2Lm6Nx4Kv9Bc3Df7Gh1Jy5Ts0Ue8Ia2Ob6Pc4Hd9Fg3Ek7Mj1Nl5_Wx'),
   slack: j('xo', 'xb-', '2849302', '-', '1948372', '-', 'aZ8kQ2mX9pL4nR7t'),
   stripe: j('sk', '_live_', '51HqZ8kQ2mX9pL4nR7tYv3B'),
   google: j('AI', 'za', 'SyB7kQ2mX9pL4nR7tYv3BwC8dE1fG5hJ6kL'),
-  openai: j('sk', '-proj-', 'Q2mX9pL4nR7tYv3BwC8dE1fG5hJ6kL0'),
+  openai: j('sk', '-proj-', 'Q2mX9pL4nR7tYv3BwC8dE1fG5hJ6kL0Zr4Ws8Ut2Vb6Nc1Md5'),
   anthropic: j('sk', '-ant-', 'api03-Q2mX9pL4nR7tYv3BwC8dE1fG5hJ6kL0aB'),
 };
 
@@ -29,7 +29,7 @@ test('finds each kind of key, masked, with its line', () => {
 });
 
 test('finds private key blocks', () => {
-  const f = S.findSecrets(`x\n${j('-----BEGIN ', 'OPENSSH PRIVATE KEY-----')}\nb3BlbnNzaA\n`);
+  const f = S.findSecrets(`x\n${j('-----BEGIN ', 'OPENSSH PRIVATE KEY-----')}\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n`);
   assert.deepEqual([f[0].rule, f[0].line], ['private-key', 2]);
   assert.equal(S.findSecrets(j('-----BEGIN ', 'PUBLIC KEY-----')).length, 0);
 });
@@ -58,4 +58,19 @@ test('a long line of look-alike text is judged quickly', () => {
   for (const t of ['AKIA'.repeat(50000), 'sk-'.repeat(60000), 'ghp_'.repeat(50000), 'x'.repeat(300000)]) {
     const s = Date.now(); S.findSecrets(t); assert.ok(Date.now() - s < 200, `${t.slice(0, 8)} took ${Date.now() - s} ms`);
   }
+});
+
+// ---------- from a read-only run on a real developer Mac ----------
+test('real-world look-alikes are not keys', () => {
+  for (const t of ['key sk-abcdef0123456789abcdefgh', '"#sk-container-id-1 label.sk-toggleable__label-arrow:before {\\n"', 'sk-1234567890abcdefghijklmnopqrstuvwxyz1234']) assert.deepEqual(S.findSecrets(t), [], t);
+  assert.equal(S.findSecrets(j('sk-', 'Zr4Ws8Ut2Vb6Nc1Md5Q2mX9pL4nR7tYv3BwC8dE1fG5hJ')).length, 1, 'a legacy 48-character key still counts');
+});
+
+test('a private key counts only with its body, not the header on its own', () => {
+  const H = j('-----BEGIN ', 'RSA PRIVATE KEY-----'), body = 'MIIEowIBAAKCAQEA7q1Lp0VxW3nZ8k2Qm4XyRt6Uv9Bc3Df5Gh8Jk1Lm2Np4Qr6St8Uv0Wx';
+  assert.deepEqual(S.findSecrets(`.replace("${H}", "")\n.replace("-----END", "")`), []);
+  assert.deepEqual(S.findSecrets(`Copy the output (including \`${H}\`) into the secret`), []);
+  assert.equal(S.findSecrets(`${H}\n${body}\n`).length, 1, 'a .pem file');
+  assert.equal(S.findSecrets(`  "private_key": "${H}\\n${body}\\n-----END",`).length, 1, 'a key inside JSON with \\n');
+  assert.equal(S.findSecrets(`${H}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB12\n\n${body}\n`).length, 1, 'an encrypted PEM');
 });
