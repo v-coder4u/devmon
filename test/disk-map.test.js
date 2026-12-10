@@ -1,10 +1,10 @@
 // Disk map: turning `du` output into a tree, what kind each folder is, and what may be done to it.
 const test = require('node:test');
 const assert = require('node:assert');
-const { parseDu, prune, kindOf, actionFor, removeProblem } = require('../lib/disk-map.js');
+const { parseDu, prune, kindOf, actionFor, removeProblem, whatOf } = require('../lib/disk-map.js');
 
 const ctx = {
-  home: '/Users/me', trash: '/Users/me/.Trash',
+  home: '/Users/me', trash: '/Users/me/.Trash', platform: 'darwin', userRules: [],
   safe: ['/Users/me/.npm/_cacache'], projectCaches: ['.next/cache'],
   running: ['/Users/me/code/shop/web'], own: ['/Users/me/.devmon'],
   // project marker files that "exist" in this made-up home
@@ -36,7 +36,7 @@ test('prune folds small children', () => {
 
 test('kindOf classifies', () => {
   const cases = {
-    [H('.Trash/x')]: 'trash', [H('Library/Developer/Xcode/DerivedData')]: 'xcode', [H('code/a/node_modules')]: 'deps',
+    [H('.Trash/x')]: 'trash', [H('Library/Developer/Xcode/DerivedData')]: 'devtools', [H('code/a/node_modules')]: 'deps',
     [H('.npm/_cacache')]: 'cache', [H('Library/Caches/Foo')]: 'cache', [H('code/a/.next/cache')]: 'cache',
     [H('code/a/target')]: 'build', [H('Movies/x')]: 'media', [H('Downloads/x.zip')]: 'docs',
     '/Applications/X.app': 'apps', '/usr/local/lib': 'system', [H('Library/Mail')]: 'library', [H('code')]: 'other',
@@ -111,4 +111,74 @@ test('package folders are only "safe to delete" inside a real project', () => {
   assert.equal(kindOf(H('ios/Pods'), c), 'deps');
   assert.equal(kindOf(H('ml/.venv'), c), 'deps');
   assert.notEqual(kindOf(H('Applications/Foo.app/Contents/Resources/app/node_modules'), c), 'deps', 'inside an app');
+});
+
+const act = (p, c = ctx) => actionFor({ path: p, name: p.split('/').pop(), size: 1, children: [] }, c);
+const linux = { ...ctx, home: '/home/me', trash: '/home/me/.local/share/Trash', platform: 'linux', safe: [], own: ['/home/me/.devmon'], running: [] };
+const L = (p) => '/home/me/' + p;
+
+test('many more tools are recognised', () => {
+  const cases = [ // path, kind, action
+    [H('.android/avd/Pixel_8.avd'), 'devtools', 'trash'], [H('.android/avd'), 'devtools', null],
+    [H('Library/Android/sdk/system-images/android-34'), 'devtools', 'trash'],
+    [H('Library/Developer/Xcode/Archives/2026-01-02'), 'devtools', 'trash'],
+    [H('Library/Developer/Xcode/iOS DeviceSupport'), 'devtools', 'delete'],
+    [H('Library/Application Support/MobileSync/Backup/00008110-AAAA'), 'backups', 'trash'],
+    [H('Library/Application Support/MobileSync/Backup'), 'backups', null],
+    [H('Parallels/Windows 11.pvm'), 'backups', 'trash'], [H('VirtualBox VMs/ubuntu'), 'backups', 'trash'],
+    [H('Library/Application Support/Steam/steamapps/common/Game'), 'games', null],
+    [H('Library/Containers/com.apple.Safari/Data/Library/Caches'), 'cache', 'delete'],
+    [H('miniconda3/pkgs'), 'cache', 'delete'], [H('.conda/pkgs'), 'cache', 'delete'],
+    [H('go/pkg/mod'), 'cache', null],
+    [H('Library/Caches/JetBrains/IntelliJIdea2025.1'), 'cache', 'delete'],
+  ];
+  for (const [p, kind, action] of cases) {
+    assert.equal(kindOf(p, ctx), kind, `kind of ${p}`);
+    assert.equal(act(p), action, `action for ${p}`);
+  }
+  assert.match(whatOf(H('go/pkg/mod'), ctx), /go clean -modcache/);
+  assert.match(whatOf(H('Library/Application Support/Steam/steamapps/common/Game'), ctx), /Steam/);
+});
+
+test('rules apply per platform', () => {
+  assert.equal(kindOf(L('.var/app/org.gimp.GIMP/cache'), linux), 'cache');
+  assert.equal(act(L('.var/app/org.gimp.GIMP/cache'), linux), 'delete');
+  assert.equal(kindOf(L('snap/firefox/common/.cache'), linux), 'cache');
+  assert.equal(kindOf(L('Videos/holiday'), linux), 'media');
+  assert.equal(kindOf(L('.local/share/Steam/steamapps/common/X'), linux), 'games');
+  assert.equal(kindOf(L('Android/Sdk/system-images/android-34'), linux), 'devtools');
+  assert.equal(kindOf(L('.local/share/Trash/files/x'), linux), 'trash');
+  // a macOS-only rule never applies on Linux, and the other way round
+  assert.notEqual(kindOf(L('Library/Developer/Xcode/DerivedData'), linux), 'devtools');
+  assert.notEqual(kindOf(H('.var/app/x/cache'), ctx), 'cache');
+});
+
+test('protected folders never get buttons', () => {
+  for (const rel of ['.ssh', '.ssh/id_ed25519', '.gnupg/private-keys-v1.d', 'Library/Keychains/login.keychain-db', '.password-store/x', '.kube/config', '.aws/credentials']) {
+    assert.equal(act(H(rel)), null, rel);
+    assert.ok(removeProblem(H(rel), 'trash', ctx), rel);
+  }
+  // not even when the user calls it a cache
+  const c = { ...ctx, userRules: [{ path: H('.ssh'), as: 'cache' }] };
+  assert.equal(act(H('.ssh/old'), c), null);
+});
+
+test('your own rules win over the built-in ones', () => {
+  const c = { ...ctx, userRules: [
+    { path: H('work/datasets'), as: 'cache', label: 'Datasets' }, { name: '.terraform', as: 'cache' },
+    { path: H('Downloads/keep-me'), as: 'keep' }, { path: H('Library/Caches/Important'), as: 'keep' }, { path: H('scratch'), as: 'files' },
+  ] };
+  assert.deepEqual([kindOf(H('work/datasets'), c), act(H('work/datasets'), c)], ['cache', 'delete']);
+  assert.deepEqual([kindOf(H('infra/prod/.terraform'), c), act(H('infra/prod/.terraform'), c)], ['cache', 'delete']);
+  assert.equal(act(H('Downloads/keep-me'), c), null);
+  assert.equal(act(H('Downloads/keep-me/a'), c), null, 'and everything inside');
+  assert.equal(act(H('Library/Caches/Important'), c), null);
+  assert.equal(act(H('scratch'), c), 'trash', 'a folder right in home, because you said so');
+  assert.match(whatOf(H('work/datasets'), c), /Datasets/);
+});
+
+test('descriptions match the exact folder only', () => {
+  assert.match(whatOf(H('.Trash'), ctx), /moved to the Trash/);
+  assert.doesNotMatch(whatOf(H('Documents/Trash'), ctx) || '', /moved to the Trash/);
+  assert.match(whatOf(H('Library/Developer/Xcode/DerivedData'), ctx), /next build/);
 });

@@ -112,7 +112,7 @@
   .clickable{cursor:pointer}
   .blk{display:contents}.blk[hidden]{display:none}
   /* disk map: one colour per kind of storage. Deliberately not green/amber/red, which mean status. */
-  :root{--k-cache:#22a9bd;--k-deps:#8576f2;--k-build:#b08ef0;--k-xcode:#e0679f;--k-docker:#3f86d1;--k-media:#c2875f;--k-docs:#a9a35c;--k-apps:#5fa898;--k-library:#677996;--k-other:#4f5f7a;--k-system:#33405a;--k-trash:#8a96ab}
+  :root{--k-cache:#22a9bd;--k-deps:#8576f2;--k-build:#b08ef0;--k-devtools:#e0679f;--k-games:#d0a03c;--k-backups:#5aa0e0;--k-docker:#3f86d1;--k-media:#c2875f;--k-docs:#a9a35c;--k-apps:#5fa898;--k-library:#677996;--k-other:#4f5f7a;--k-system:#33405a;--k-trash:#8a96ab}
   #sec-disk{cursor:pointer;transition:border-color .15s}#sec-disk:hover{border-color:color-mix(in srgb,var(--acc) 55%,var(--line))}
   #sec-disk .more{color:var(--acc);font-size:12px;margin-top:8px}
   .dm{display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:16px;align-items:start}
@@ -989,7 +989,9 @@ const DM_KIND = {
   cache: ['Cache', 'Files that apps and tools keep to work faster. Deleting is safe: they are rebuilt or downloaded again when needed.'],
   deps: ['Installed packages', 'Packages installed for a project. Deleting is safe: npm install (or pip install, pod install) brings them back.'],
   build: ['Build output', 'Made by building a project. The next build makes it again, just more slowly.'],
-  xcode: ['Xcode', 'Xcode build data, iOS simulators and device support files.'],
+  devtools: ['Developer tools', 'Xcode, Android and simulator data.'],
+  games: ['Games', 'Installed games. Uninstall them in their launcher so it knows they are gone.'],
+  backups: ['Backups & VMs', 'Device backups and virtual machines. Each is either needed or not; check before removing.'],
   docker: ['Docker', 'Docker images, containers and volumes. Free space with "docker system prune" or in Docker Desktop.'],
   media: ['Photos, music and video', 'Your own media. Moving it to the Trash can be undone until you empty the Trash.'],
   docs: ['Your files', 'Desktop, Documents and Downloads. Moving to the Trash can be undone until you empty the Trash.'],

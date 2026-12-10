@@ -101,7 +101,7 @@ test('demo serves the disk map', { skip: !mac && 'macOS and Linux only' }, async
   assert.ok(v.tree && v.tree.children.length > 3, 'a tree with several top-level blocks');
   assert.ok(v.disk.total > 0 && v.outside >= 0);
   const kinds = new Set(); const walk = (n) => { kinds.add(n.kind); n.children.forEach(walk); }; walk(v.tree);
-  for (const k of ['cache', 'deps', 'xcode', 'docs', 'media', 'trash']) assert.ok(kinds.has(k), `demo has a ${k} block`);
+  for (const k of ['cache', 'deps', 'devtools', 'docs', 'media', 'trash']) assert.ok(kinds.has(k), `demo has a ${k} block`);
   assert.equal((await get(port, '/treemap.js')).status, 200);
 });
 
