@@ -271,8 +271,7 @@ test('home is measured a folder at a time, a few at once, and adds up', async ()
     assert.ok(!spy.seen.includes(home), 'never one du over the whole home');
     assert.ok(spy.seen.includes(path.join(home, 'a')) && spy.seen.includes(path.join(home, 'code')));
     assert.ok(spy.most() > 1 && spy.most() <= 6, `at most 6 at once, saw ${spy.most()}`);
-    const kids = v.tree.children.reduce((s, c) => s + c.size, 0);
-    assert.ok(v.tree.size >= kids + 1 * MB, 'files right in home count too');
+    assert.ok(v.tree.children.some((c) => c.files && c.size >= 1 * MB), 'files right in home count too, as their own block');
     assert.ok(find(v.tree, path.join(home, 'code/app/node_modules')));
   } finally { spy.restore(); }
 });
@@ -316,4 +315,78 @@ test('Full Disk Access status says what to add, and only for the real home on ma
   assert.equal(typeof s.needed, 'boolean');
   assert.ok(s.node && path.isAbsolute(s.node));
   if (s.needed) assert.match(s.settingsUrl, /^x-apple\.systempreferences:.*Privacy_AllFiles/);
+});
+
+// ---------- final review of #13 ----------
+test('review: files right in home and in Library get a "Files here" block, and blocks are largest first', async () => {
+  setup(); file('a/x', 1 * MB); file('b/x', 3 * MB); file('top.bin', 8 * MB); file('Library/loose.bin', 6 * MB); file('Library/Small/x', 1 * MB);
+  server.clearDiskView(); const v = await server.scanDisk();
+  const here = v.tree.children.find((c) => c.files);
+  assert.ok(here && here.size >= 8 * MB, 'the 8 MB file in home is on the map');
+  const sizes = v.tree.children.map((c) => c.size);
+  assert.deepEqual(sizes, [...sizes].sort((x, y) => y - x), 'top level sorted');
+  const lib = find(v.tree, path.join(home, 'Library'));
+  if (lib && process.platform !== 'linux') {
+    assert.ok(lib.children.some((c) => c.files && c.size >= 6 * MB), 'the file in Library too');
+    const ls = lib.children.map((c) => c.size); assert.deepEqual(ls, [...ls].sort((x, y) => y - x));
+  }
+});
+
+test('review: a folder on another disk (a mount point inside home) is left out, as before', async () => {
+  setup(); file('mnt-data/big', 2 * MB);
+  const spy = spyDu(), devOf = H.devOf; const homeDev = devOf(home);
+  H.devOf = (p) => (p === path.join(home, 'mnt-data') ? homeDev + 1 : devOf(p));
+  try {
+    server.clearDiskView(); await server.scanDisk();
+    assert.ok(!spy.seen.includes(path.join(home, 'mnt-data')));
+  } finally { spy.restore(); H.devOf = devOf; }
+});
+
+test('review: Pictures and Music are measured even without Full Disk Access (only their libraries are protected, and those refuse quietly)', async () => {
+  setup(); file('Pictures/shot.png', 1 * MB); file('Music/song.mp3', 1 * MB);
+  const spy = spyDu(), mustAsk = H.mustAsk; H.mustAsk = () => true;
+  try {
+    server.clearDiskView(); const v = await server.scanDisk();
+    assert.ok(spy.seen.includes(path.join(home, 'Pictures')) && spy.seen.includes(path.join(home, 'Music')));
+    assert.ok(!v.notMeasured.includes('Pictures'));
+  } finally { spy.restore(); H.mustAsk = mustAsk; }
+});
+
+test('review: a removal is kept in the saved map, also when it happened during a re-scan', async () => {
+  setup();
+  server.clearDiskView(); await server.scanDisk();
+  const nm = path.join(home, 'code/app/node_modules');
+  assert.equal((await server.removeDiskItem(nm, 'delete')).ok, true);
+  server.forgetDiskScan(); server.loadDiskCache();
+  assert.ok(!find(server.diskHomeState().tree, nm), 'the saved map no longer has it');
+  await server.scanDisk();
+  // removed while a scan that already measured it is still running
+  file('code/app/node_modules/lib/index.js', 2 * MB);
+  const realDu = H.du; let release; const gate = new Promise((r) => (release = r));
+  H.du = async (...a) => { const r = await realDu(...a); await gate; return r; };
+  try {
+    const scan = server.scanDisk();
+    await new Promise((r) => setTimeout(r, 200)); // du has measured node_modules by now
+    fs.rmSync(nm, { recursive: true }); await server.removeDiskItem(nm, 'delete'); // the page's view: gone
+    release(); const v = await scan;
+    assert.ok(!find(v.tree, nm), 'the fresh map does not bring it back');
+  } finally { H.du = realDu; }
+});
+
+test('review: a saved map of the wrong shape is ignored', () => {
+  fs.writeFileSync(path.join(process.env.DEVMON_HOME, 'disk-home.json'), JSON.stringify({ home, tree: { name: 'x' } }));
+  server.forgetDiskScan();
+  assert.equal(server.loadDiskCache(), false);
+});
+
+test('review: the access advice depends on how DevMon was started', () => {
+  const by = H.launchedBy;
+  try {
+    H.launchedBy = () => ({ launchd: true, app: null });
+    assert.equal(server.diskAccess().addTo, 'node');
+    H.launchedBy = () => ({ launchd: false, app: 'Terminal' });
+    const s = server.diskAccess();
+    assert.equal(s.addTo, 'app'); assert.equal(s.app, 'Terminal');
+    assert.ok('granted' in s);
+  } finally { H.launchedBy = by; }
 });

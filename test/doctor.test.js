@@ -71,3 +71,18 @@ test('says when DevMon has no Full Disk Access, as reported by the running serve
     assert.equal(c.level, 'warn'); assert.match(c.detail, /Desktop, Documents/); assert.match(c.fix, /\/usr\/local\/bin\/node/);
   } finally { srv.close(); }
 });
+
+test("says it couldn't check Full Disk Access instead of claiming it's granted", async () => {
+  const srv = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (req.url === '/api/stats') return res.end(JSON.stringify({ version: '0.3.0', mem: { freePct: 40 } }));
+    if (req.url === '/api/disk-map/access') return res.end(JSON.stringify({ needed: false, granted: null, node: '/usr/local/bin/node' }));
+    res.statusCode = 404; res.end('{}');
+  }).listen(0, '127.0.0.1');
+  await new Promise((r) => srv.on('listening', r));
+  try {
+    const home = tempDir('doc-fda2');
+    const c = find(await doctor.checks({ home, stateDir: path.join(home, '.devmon'), port: srv.address().port, appDir: ROOT, hooksStatus: {}, platform: 'darwin' }), 'Full Disk Access');
+    assert.match(c.detail, /couldn't check/);
+  } finally { srv.close(); }
+});
