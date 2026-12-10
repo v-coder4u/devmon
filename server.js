@@ -1377,7 +1377,10 @@ function secretsScan() { // not async: a scan already running is returned as is
       const order = { high: 0, medium: 1 };
       items.sort((a, b) => order[a.level] - order[b.level] || a.shortFile.localeCompare(b.shortFile));
       const skipped = found_.length - repos.length;
-      SECRETS_V.view = { scannedAt: Date.now(), items, repos: repos.length, skipped, files, root: secShort(secretsRoot()), note: !gitOk ? "git isn't installed, so your projects weren't checked (key files and shell history were)." : capped ? `Stopped after ${MAX_FILES} files; set a smaller projects folder in Settings to check the rest.` : '' };
+      // one command per project that stops git tracking all its .env files (the files themselves stay)
+      const tracked = new Map(); for (const it of items) if (it.type === 'env-tracked') (tracked.get(it.repo) || tracked.set(it.repo, []).get(it.repo)).push(it.rel);
+      const untrack = [...tracked].map(([repo, rels]) => ({ repo: secShort(repo), files: rels.length, command: `git -C ${shq(repo)} rm --cached -- ${rels.sort().map(shq).join(' ')}` }));
+      SECRETS_V.view = { scannedAt: Date.now(), items, untrack, repos: repos.length, skipped, files, root: secShort(secretsRoot()), note: !gitOk ? "git isn't installed, so your projects weren't checked (key files and shell history were)." : capped ? `Stopped after ${MAX_FILES} files; set a smaller projects folder in Settings to check the rest.` : '' };
       return securityView();
     } finally { SECRETS_V.running = null; }
   })();
@@ -1398,23 +1401,45 @@ async function fixSecret(id) {
   SECRETS_V.view.items = SECRETS_V.view.items.filter((i) => i.id !== id);
   return { ok: true, msg: `Only you can read ${it.shortFile} now.` };
 }
-async function ignoreSecret(id) {
-  const it = secretIn(id);
-  if (!it || !/^env-/.test(it.type)) return { ok: false, msg: 'That is not in the latest scan. Scan again.' };
-  if (/[\r\n]/.test(it.rel)) return { ok: false, msg: 'That path has a line break in it, which a .gitignore line cannot hold.' };
-  // a gitignore pattern: [ ] * ? \ and a trailing space are special, so they are escaped to match only this file
-  const line = '/' + it.rel.split(path.sep).join('/').replace(/[[\]*?\\]/g, '\\$&').replace(/ $/, '\\ ');
-  const gi = path.join(it.repo, '.gitignore');
-  let st = null; try { st = fs.lstatSync(gi); } catch {}
-  try { if (!fs.lstatSync(it.repo).isDirectory()) throw 0; } catch { return { ok: false, msg: `${secShort(it.repo)} is gone or changed. Scan again.` }; }
-  if (st && !st.isFile()) return { ok: false, msg: `${secShort(gi)} is a link to another file, so DevMon won't write through it. Add this line yourself: ${line}` };
-  const cur = st ? fs.readFileSync(gi, 'utf8') : '';
-  if (!cur.split(/\r?\n/).includes(line)) {
-    const fd = fs.openSync(gi, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o644);
-    try { fs.writeSync(fd, (cur && !cur.endsWith('\n') ? '\n' : '') + `# added by DevMon\n${line}\n`); } finally { fs.closeSync(fd); }
+// a gitignore pattern for one file: [ ] * ? \ and a trailing space are special, so they are escaped to match only it
+const ignoreLine = (rel) => '/' + rel.split(path.sep).join('/').replace(/[[\]*?\\]/g, '\\$&').replace(/ $/, '\\ ');
+// Add these .env files to their projects' .gitignore: one "# added by DevMon" block per project, nothing twice,
+// never through a link.
+async function ignoreSecrets(ids) {
+  const items = [...new Set(ids.map(String))].map(secretIn);
+  if (!items.length || items.some((it) => !it || !/^env-/.test(it.type))) return { ok: false, msg: 'That is not in the latest scan. Scan again.' };
+  const byRepo = new Map(), problems = [], added = [];
+  for (const it of items) {
+    if (/[\r\n]/.test(it.rel)) { problems.push(`${it.shortFile}: its path has a line break, which a .gitignore line cannot hold`); continue; }
+    (byRepo.get(it.repo) || byRepo.set(it.repo, []).get(it.repo)).push(it);
   }
-  if (it.type === 'env-unignored') SECRETS_V.view.items = SECRETS_V.view.items.filter((i) => i.id !== id);
-  return { ok: true, msg: it.type === 'env-tracked' ? `Added ${line} to .gitignore. git still tracks it until you run: ${it.command}` : `Added ${line} to ${secShort(gi)}.` };
+  for (const [repo, list] of byRepo) {
+    const gi = path.join(repo, '.gitignore');
+    try { if (!fs.lstatSync(repo).isDirectory()) throw 0; } catch { problems.push(`${secShort(repo)} is gone or changed`); continue; }
+    let st = null; try { st = fs.lstatSync(gi); } catch {}
+    const lines = list.map((it) => ignoreLine(it.rel));
+    if (st && !st.isFile()) { problems.push(`${secShort(gi)} is a link to another file, so DevMon won't write through it. Add these lines yourself: ${lines.join(' ')}`); continue; }
+    const cur = st ? fs.readFileSync(gi, 'utf8') : '', have = new Set(cur.split(/\r?\n/)), missing = [...new Set(lines)].filter((l) => !have.has(l));
+    if (missing.length) {
+      const fd = fs.openSync(gi, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o644);
+      try { fs.writeSync(fd, (cur && !cur.endsWith('\n') ? '\n' : '') + `# added by DevMon\n${missing.join('\n')}\n`); } finally { fs.closeSync(fd); }
+    }
+    added.push(...list);
+  }
+  const done = new Set(added.filter((it) => it.type === 'env-unignored').map((it) => it.id));
+  SECRETS_V.view.items = SECRETS_V.view.items.filter((i) => !done.has(i.id));
+  const tracked = added.filter((it) => it.type === 'env-tracked').length;
+  if (!added.length) return { ok: false, msg: problems.join('. ') };
+  const msg = added.length === 1 ? `Added ${ignoreLine(added[0].rel)} to ${secShort(path.join(added[0].repo, '.gitignore'))}.` : `Added ${added.length} files to .gitignore in ${byRepo.size} project${byRepo.size > 1 ? 's' : ''}.`;
+  return { ok: true, msg: msg + (tracked ? ` git still tracks ${tracked === 1 ? 'it' : `${tracked} of them`} until you run the untrack command shown on the card.` : '') + (problems.length ? ` Not done: ${problems.join('; ')}.` : '') };
+}
+const ignoreSecret = (id) => ignoreSecrets([id]);
+// Make private: each file on its own (each is re-checked), reported together
+async function fixSecrets(ids) {
+  let ok = 0; const failed = [];
+  for (const id of [...new Set(ids.map(String))]) { const r = await fixSecret(id); if (r.ok) ok++; else failed.push(r.msg); }
+  if (!ok) return { ok: false, msg: failed[0] || 'Nothing to change.' };
+  return { ok: true, msg: `Only you can read ${ok} file${ok > 1 ? 's' : ''} now.${failed.length ? ` ${failed.length} not changed: ${failed[0]}` : ''}` };
 }
 
 // ---------- security, step 5: system protection ----------
@@ -2182,6 +2207,8 @@ const server = http.createServer(async (req, res) => {
         '/api/security/secrets-scan': async () => { clearSecrets(); const v = await secretsScan(); const n = v.secrets.items.filter((i) => !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} to fix.` : `Nothing exposed in ${v.secrets.repos} project${v.secrets.repos === 1 ? '' : 's'}.` }; },
         '/api/security/fix': () => fixSecret(String(b.id || '')),
         '/api/security/ignore': () => ignoreSecret(String(b.id || '')),
+        '/api/security/ignore-all': () => ignoreSecrets(Array.isArray(b.ids) ? b.ids.slice(0, 500) : []),
+        '/api/security/fix-all': () => fixSecrets(Array.isArray(b.ids) ? b.ids.slice(0, 500) : []),
         '/api/security/quarantine': () => quarantineItem(String(b.id || '')),
         '/api/security/restore': () => restoreItem(String(b.qid || '')),
         '/api/security/trust': () => trustItem(String(b.id || '')),
@@ -2218,6 +2245,6 @@ module.exports = {
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
-  securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
+  securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

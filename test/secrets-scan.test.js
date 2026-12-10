@@ -227,3 +227,36 @@ test('minor: a scan of big text files lets the server breathe by bytes read, not
   try { await server.secretsScan(); } finally { delete server._secretHooks.breathe; }
   assert.ok(n >= 1, `breathed ${n} times`);
 });
+
+// ---------- one row per file, and fixing them all at once ----------
+test('Add all to .gitignore writes one block per project, once', async () => {
+  setup();
+  put('code/app/.env.staging', 'S=1\n', 0o600); git('add', '.env.staging');
+  const v = await server.secretsScan();
+  const ids = v.secrets.items.filter((i) => /^env-/.test(i.type)).map((i) => i.id);
+  assert.ok(ids.length >= 3);
+  const r = await server.ignoreSecrets(ids);
+  assert.equal(r.ok, true, r.msg);
+  const gi = fs.readFileSync(path.join(repo, '.gitignore'), 'utf8');
+  assert.equal(gi.match(/# added by DevMon/g).length, 1, 'one comment for the whole block');
+  for (const l of ['/.env', '/.env.tracked', '/.env.staging']) assert.equal(gi.split('\n').filter((x) => x === l).length, 1, l);
+  await server.ignoreSecrets(ids);
+  assert.equal(fs.readFileSync(path.join(repo, '.gitignore'), 'utf8'), gi, 'running it again changes nothing');
+});
+
+test('Make all private fixes every readable file in one go', async () => {
+  setup();
+  const v = await server.secretsScan();
+  const ids = v.secrets.items.filter((i) => i.type === 'readable').map((i) => i.id);
+  const r = await server.fixSecrets(ids);
+  assert.equal(r.ok, true, r.msg); assert.match(r.msg, new RegExp(`${ids.length}`));
+  for (const f of ['.ssh/id_ed25519', 'code/app/.env']) assert.equal(fs.statSync(path.join(home, f)).mode & 0o077, 0, f);
+});
+
+test('one untrack command per project, for all its tracked .env files', async () => {
+  setup();
+  put('code/app/.env.staging', 'S=1\n'); git('add', '.env.staging');
+  const v = await server.secretsScan();
+  assert.equal(v.secrets.untrack.length, 1);
+  assert.match(v.secrets.untrack[0].command, /^git -C '.*\/code\/app' rm --cached -- '\.env\.staging' '\.env\.tracked'$/);
+});
