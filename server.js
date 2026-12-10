@@ -1077,10 +1077,23 @@ const procEntry = (pid) => { // Linux: /proc/<pid>/exe (others' processes can't 
 };
 const _progHooks = {
   platform: process.platform, uid: () => process.getuid(),
-  list: async () => (_progHooks.platform === 'linux'
-    ? fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).map(procEntry).filter(Boolean)
-    : PROG.parsePsComm((await run('ps', ['-axo', 'pid=,uid=,comm='])).out)),
-  exeOf: async (pid) => (_progHooks.platform === 'linux' ? procEntry(pid) : PROG.parsePsComm((await run('ps', ['-o', 'pid=,uid=,comm=', '-p', String(pid)])).out)[0] || null),
+  // macOS: lsof says which file each of your processes really runs; ps's name is only what the process claims
+  list: async () => {
+    if (_progHooks.platform === 'linux') return fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).map(procEntry).filter(Boolean);
+    const [ps, ls] = await Promise.all([run('ps', ['-axo', 'pid=,uid=,comm=']), run('lsof', ['-nP', '-d', 'txt', '-Fpn'], 30000)]);
+    return PROG.mergeProcs(PROG.parsePsComm(ps.out), PROG.parseLsofTxt(ls.out));
+  },
+  exeOf: async (pid) => {
+    if (_progHooks.platform === 'linux') return procEntry(pid);
+    const [ps, ls] = await Promise.all([run('ps', ['-o', 'pid=,uid=,comm=', '-p', String(pid)]), run('lsof', ['-nP', '-a', '-p', String(pid), '-d', 'txt', '-Fpn'])]);
+    return PROG.mergeProcs(PROG.parsePsComm(ps.out), PROG.parseLsofTxt(ls.out)).procs[0] || null;
+  },
+  // DevMon itself and the processes that started it (a terminal, a Claude session): Quit never stops these
+  protectedPids: async () => {
+    const out = new Set([process.pid]); let pid = process.ppid;
+    for (let i = 0; i < 30 && pid > 1 && !out.has(pid); i++) { out.add(pid); pid = +(await run('ps', ['-o', 'ppid=', '-p', String(pid)])).out.trim() || 0; }
+    return out;
+  },
   codesign: (f) => _secHooks.codesign(f),
   ports: () => ports(true),
   stat: (f) => fs.statSync(f),
@@ -1094,7 +1107,8 @@ function programsScan() { // not async: a scan already running is returned as is
   PROGV.running = (async () => {
     try {
       const platform = _progHooks.platform, me = _progHooks.uid(), trusted = trustedIds();
-      const [list, listen] = await Promise.all([_progHooks.list(), _progHooks.ports().catch(() => ({}))]);
+      const [L, listen] = await Promise.all([_progHooks.list(), _progHooks.ports().catch(() => ({}))]);
+      const list = Array.isArray(L) ? L : L.procs, unknown = Array.isArray(L) ? 0 : L.unknown;
       const byExe = new Map();
       for (const p of list) { const g = byExe.get(p.exe) || { exe: p.exe, pids: [], uids: new Set(), deleted: false, listening: [] }; g.pids.push(p.pid); g.uids.add(p.uid); g.deleted ||= !!p.deleted; g.listening.push(...(listen[p.pid] || [])); byExe.set(p.exe, g); }
       // signatures: once per program, a few at a time, only where it means something
@@ -1110,7 +1124,9 @@ function programsScan() { // not async: a scan already running is returned as is
       }
       const order = { high: 0, medium: 1, low: 2 };
       items.sort((a, b) => order[a.level] - order[b.level] || a.label.localeCompare(b.label));
-      PROGV.view = { scannedAt: Date.now(), items, fine };
+      const note = (platform === 'linux' ? "On Linux, other users' programs can't be read without admin rights, so only your own were checked."
+        : 'Programs run by other users or the system are judged by the path they report, which a program can fake.') + (unknown ? ` ${unknown} couldn't be checked.` : '');
+      PROGV.view = { scannedAt: Date.now(), items, fine, note };
       return securityView();
     } finally { PROGV.running = null; }
   })();
@@ -1119,17 +1135,20 @@ function programsScan() { // not async: a scan already running is returned as is
 async function quitProgram(id) {
   const it = PROGV.view?.items.find((i) => i.id === id);
   if (!it) return { ok: false, msg: 'That program is not in the latest scan. Scan again.' };
-  const me = _progHooks.uid(), stopped = [], others = [];
+  const me = _progHooks.uid(), stopped = [], others = [], keep = await _progHooks.protectedPids(), kept = [];
   for (const pid of it.pids) {
+    if (keep.has(pid)) { kept.push(pid); continue; }
     const now = await _progHooks.exeOf(pid); // pids get reused: only stop it if it still runs the same program
     if (!now || now.exe !== it.exe) continue;
     if (now.uid !== me) { others.push(pid); continue; }
     try { _progHooks.kill(pid, 'SIGTERM'); stopped.push(pid); } catch {}
   }
+  const keptMsg = kept.length ? ` Left ${kept.join(', ')} running: ${kept.length > 1 ? 'they are' : 'it is'} DevMon or what started it.` : '';
+  if (kept.length && !stopped.length && !others.length) return { ok: false, msg: `DevMon won't stop ${it.label}: it is DevMon itself or the program that started it.` };
   if (others.length && !stopped.length) return { ok: false, msg: `${it.label} belongs to another user (or the system), so DevMon won't stop it. In Terminal: sudo kill ${others.join(' ')}` };
   if (!stopped.length) return { ok: false, msg: `${it.label} is no longer running.` };
   PROGV.view.items = PROGV.view.items.filter((i) => i.id !== id);
-  return { ok: true, msg: `Asked ${it.label} to quit.${others.length ? ` Others run as another user: sudo kill ${others.join(' ')}` : ''}` };
+  return { ok: true, msg: `Asked ${it.label} to quit.${others.length ? ` Others run as another user: sudo kill ${others.join(' ')}` : ''}${keptMsg}` };
 }
 async function securityScanAll() { clearSecurity(); clearPrograms(); await Promise.all([securityScan(), programsScan()]); return securityView(); }
 

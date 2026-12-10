@@ -699,7 +699,7 @@ async function loadSecurity() {
       ${i.mine ? '' : `<div class="sec-fix">It runs as another user, so DevMon won't stop it. To stop it yourself, in Terminal: sudo kill ${i.pids.map(Number).join(' ')}</div>`}
     </div>`;
   const progHtml = P.idle ? '' : `<h3 class="sec-h">Running programs</h3>${progOpen.length ? `<div class="sec-list">${progOpen.map(progRow).join('')}</div>` : '<div>No running program looks suspicious.</div>'}
-    <div class="sub" style="margin-top:6px">${progFine} other program${progFine === 1 ? '' : 's'} look${progFine === 1 ? 's' : ''} fine.</div>`;
+    <div class="sub" style="margin-top:6px">${progFine} other program${progFine === 1 ? '' : 's'} look${progFine === 1 ? 's' : ''} fine. ${esc(P.note || '')}</div>`;
   const where = (i) => i.kind === 'cron' ? 'your crontab' : esc(i.shortFile || i.file) + (i.line && i.kind !== 'shell' ? `, line ${i.line}` : '');
   const row = (i) => `<div class="sec-item">
       <span class="sec-lv ${i.level}">${i.level}</span>
@@ -725,7 +725,7 @@ async function loadSecurity() {
 async function secAct(what, id) {
   const sv = what === 'restore' ? null : await (await fetch('/api/security')).json();
   const it = sv && [...sv.items, ...(sv.programs?.items || [])].find((i) => i.id === id);
-  if (what === 'quit' && !confirm(`Quit ${it?.label}?\n\nDevMon asks it to stop (like closing it), after checking it is still the same program. Anything unsaved in it may be lost.`)) return;
+  if (what === 'quit' && !confirm(`Quit ${it?.label}${it?.pids?.length > 1 ? ` (${it.pids.length} copies)` : ''}?\n\nDevMon asks it to stop (like closing it), after checking it is still the same program. Anything unsaved in it may be lost.`)) return;
   if (what === 'quarantine' && !confirm(`Disable ${it?.label}?\n\n${it?.kind === 'shell' || it?.kind === 'cron' ? 'The line is commented out' : 'It is stopped and its file moved to DevMon\'s quarantine folder'}; nothing is deleted, and Restore puts it back.`)) return;
   if (what === 'trust' && !confirm(`Trust ${it?.label}?\n\nDevMon won't flag it again unless its ${it?.kind === 'program' ? 'program is updated or rebuilt' : 'file changes'}.`)) return;
   const j = await post(`/api/security/${what}`, what === 'restore' ? { qid: id } : { id });

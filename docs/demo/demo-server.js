@@ -78,7 +78,7 @@ function demoSecurity() {
       it({ id: 'c9'.repeat(20), kind: 'cron', label: '0 9 * * 1 /opt/homebrew/bin/brew update', file: 'crontab', line: 1, command: '/opt/homebrew/bin/brew update' }),
       it({ id: 'd0'.repeat(20), kind: 'launchagent', label: 'local.devmon.server', file: `${A}/local.devmon.server.plist`, command: `/opt/homebrew/bin/node ${H}/.devmon/app/server.js`, own: true }),
     ],
-    programs: { scannedAt: Date.now() - 3 * MIN, fine: 412, items: [
+    programs: { scannedAt: Date.now() - 3 * MIN, fine: 412, note: 'Programs run by other users or the system are judged by the path they report, which a program can fake.', items: [
       { id: 'p1'.repeat(20), kind: 'program', label: 'syncd', exe: '/private/tmp/.cache-x/syncd', shortExe: '/private/tmp/.cache-x/syncd', pids: [8812], mine: true, listening: ['4444'], level: 'high', trusted: false,
         reasons: ['runs from a temporary folder, where installed programs never live', 'is not signed', 'accepts connections from the network (port 4444)'] },
       { id: 'p2'.repeat(20), kind: 'program', label: 'kernel_task', exe: `${H}/Library/Application Support/.helper/kernel_task`, shortExe: '~/Library/Application Support/.helper/kernel_task', pids: [9120], mine: true, listening: [], level: 'high', trusted: false,
