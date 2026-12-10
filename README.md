@@ -10,7 +10,7 @@ Run a frontend dev server, a backend, a browser full of tabs and two AI coding s
 npx devmon-mac            # try it: opens http://localhost:7777
 ```
 
-![DevMon dashboard: a memory gauge at 21% free, a "Do this now" list with buttons, and the dev servers with their memory limits](docs/screenshot.png?v=0.2.0b)
+![DevMon's overview: a sidebar of pages with counts, the memory gauge at 21% free with a "Do this now" list, memory, swap, CPU and disk, and one tile per page (servers, coding agents, disk, security, apps)](docs/screenshot.png?v=0.4.0)
 
 <sub>Screenshot from the demo, with made-up data. Run <code>node docs/demo/demo-server.js</code> to click around it yourself.</sub>
 
@@ -39,7 +39,7 @@ Click the Disk card to see your home folder as coloured blocks, sized by the spa
 - **Your own rules:** in Settings → Disk map rules, mark a folder (`~/work/datasets`, or a name like `.terraform`) as a cache, as your files, or as never to be touched.
 - **Linux too:** Flatpak and Snap caches, XDG folders, Steam and the Linux Trash are recognised.
 
-<img src="docs/disk-map.png?v=0.3.0b" alt="The disk map inside iPhone backups, with one backup selected" width="720">
+<img src="docs/disk-map.png?v=0.4.0" alt="The Disk page: the home folder as coloured blocks sized by space, with what each kind is and the disk's free space" width="720">
 
 **Stops a tricked coding agent.**
 Instructions hidden in a web page, an issue or a package can talk an agent into something harmful. With the hooks connected, DevMon checks every command (and every file read or edit) before Claude Code, Codex or Gemini CLI runs it. It looks for running code downloaded on the spot, reading SSH keys or cloud logins, sending files to another computer, wiping your home folder or the disk, adding something that starts by itself, turning off Gatekeeper, SIP or the firewall, and changing DevMon's own settings or the agent's hooks. Claude Code asks you first, with DevMon's reason. Codex and Gemini CLI can't ask from a hook, so they're stopped and told to leave it to you. Everyday work (`rm -rf node_modules`, `curl localhost`, `ssh`, `git push`) isn't affected. It's a tripwire for the obvious moves, not a sandbox, and it can be turned off on the guard card.
@@ -52,7 +52,7 @@ A separate "Scan for secrets" looks through your own git projects (ones you've c
 <img src="docs/security.png?v=0.3.1" alt="The Security card with two high findings, a quarantined item and the list of items that look fine" width="720">
 
 **Works the way you do.**
-Light and dark themes, a layout you can reorder and hide ("Arrange" in the header), keyboard shortcuts (`?` lists them), and a menu-bar icon on macOS that shows memory in colour.
+The dashboard is a few pages in a sidebar: an Overview that fits on one screen (the memory gauge, what to do now, the vitals, and a tile per page saying what needs you there), then Servers, Coding agents, Disk, Security, and Apps & processes, each with a count when something needs a look. Light and dark themes, cards you can reorder and hide on each page ("Arrange" in the sidebar), keyboard shortcuts (1–6 switch pages, `?` lists the rest), and a menu-bar icon on macOS that shows memory in colour.
 
 <details>
 <summary>Stacks, commands and caches it knows</summary>
@@ -112,7 +112,7 @@ You can also connect and disconnect them from the dashboard.
 - The hooks never get in the way when DevMon is off: if it isn't running, every command goes ahead.
 - To run a held-back command anyway, tell the agent to run it anyway. It prefixes the command with `DEVMON_FORCE=1`.
 
-![What crashed and the guard for coding agents: a session the system killed for memory, with a resume command; a downloaded install script Claude Code asked about, a credentials read Codex was refused, and builds held back for memory](docs/claude-guard.png?v=0.3.0)
+![The Coding agents page: running sessions with their memory, the guard for coding agents with a download it asked about and a credentials read it refused, and what crashed](docs/claude-guard.png?v=0.4.0)
 
 ### Any other tool
 

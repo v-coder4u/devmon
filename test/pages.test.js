@@ -1,0 +1,34 @@
+// The dashboard is pages now: every card lives on exactly one page, and every page the sidebar links to exists.
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+
+const pages = [...html.matchAll(/<div class="page" data-page="(\w+)"/g)].map((m) => m[1]);
+const script = html.slice(html.indexOf('<script>'));
+const BLOCKS = Object.fromEntries([...script.slice(script.indexOf('const BLOCKS = {'), script.indexOf('const LAYOUT_DEFAULT')).matchAll(/^\s+(\w+): \['[^']*', '[^']*', '(\w+)'\]/gm)].map((m) => [m[1], m[2]]));
+
+test('six pages, the overview first and shown by default', () => {
+  assert.deepEqual(pages, ['overview', 'servers', 'agents', 'disk', 'security', 'processes']);
+  assert.match(html, /<div class="page" data-page="overview">/);
+  for (const p of pages.slice(1)) assert.match(html, new RegExp(`<div class="page" data-page="${p}" hidden>`));
+});
+
+test('every block sits on the page its BLOCKS entry names, once', () => {
+  assert.ok(Object.keys(BLOCKS).length >= 14);
+  const pageOf = {};
+  let cur = null;
+  for (const line of html.split('\n')) {
+    const p = line.match(/<div class="page" data-page="(\w+)"/); if (p) cur = p[1];
+    const b = line.match(/<div class="blk" data-blk="(\w+)">/); if (b) { assert.ok(!pageOf[b[1]], `${b[1]} twice`); pageOf[b[1]] = cur; }
+  }
+  assert.deepEqual(pageOf, BLOCKS);
+});
+
+test('every card the code looks up by id still exists once', () => {
+  for (const id of ['runway', 'tiles', 'sec-disk', 'sec-servers', 'sec-growing', 'sec-dbs', 'sec-agents', 'sec-guard', 'sec-crashes', 'sec-sessions',
+    'sec-diskmap', 'sec-caches', 'sec-security', 'sec-procs', 'sec-apps', 'tabsCard', 'sec-history', 'dBody', 'dTitle', 'sideLinks', 'pageTitle'])
+    assert.equal(html.split(`id="${id}"`).length - 1, 1, id);
+  assert.ok(!/id="jump"/.test(html), 'the old section bar is gone');
+});
