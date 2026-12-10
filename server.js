@@ -471,8 +471,7 @@ async function sample() {
     events: EVENTS.slice(-30).reverse(),
     claudeHooks: claudeHooksInstalled(), agentHooks: agentHooks(), hookCalls: HOOK_CALLS, blocked: blockedList(),
   };
-  recordPatterns(snap, now);
-  snap.patterns = patternsSummary(snap, now); // unusual for you, and how many suggestions are waiting
+  snap.patterns = safePatterns(snap, now); // unusual for you, and how many suggestions are waiting
   const prev = prevSnap; prevSnap = snap;
   persistHistory(snap);
   if (prev) detectExits(prev, snap);
@@ -1665,25 +1664,40 @@ function rangeHistory(r) {
 // Suggestions only: applyLimit / saveProfile change the config when the person confirms one.
 const PAT = require('./lib/patterns.js');
 const PATTERNS_FILE = path.join(DATA_DIR, 'baselines.json');
-let PSTORE = null, lastPatternAt = 0;
-const loadPatterns = () => { if (PSTORE) return PSTORE; try { PSTORE = JSON.parse(fs.readFileSync(PATTERNS_FILE, 'utf8')); if (!PSTORE?.days) throw 0; } catch { PSTORE = PAT.empty(); } return PSTORE; };
-const resetPatterns = () => { PSTORE = PAT.empty(); lastPatternAt = 0; try { fs.rmSync(PATTERNS_FILE, { force: true }); } catch {} };
+let PSTORE = null, PCACHE = null;
+// read once, cleaned: a damaged file loses its bad days, never the sampler
+const loadPatterns = () => { if (PSTORE) return PSTORE; try { PSTORE = PAT.clean(JSON.parse(fs.readFileSync(PATTERNS_FILE, 'utf8'))); } catch { PSTORE = PAT.empty(); } return PSTORE; };
+const reloadPatterns = () => { PSTORE = null; PCACHE = null; };
+const resetPatterns = () => { PSTORE = PAT.empty(); PCACHE = null; try { fs.rmSync(PATTERNS_FILE, { force: true }); } catch {} };
 const patKey = (x) => (x.detected ? `det:${x.project || x.cwd || x.label}` : `svc:${x.id}`);
 function recordPatterns(s, t = Date.now()) {
-  if (t - lastPatternAt < 5 * 60000) return; // one point every 5 minutes
-  lastPatternAt = t;
+  const last = loadPatterns().lastAt; // kept in the file, so a restart doesn't add an extra point
+  if (last != null && t >= last && t - last < 5 * 60000) return; // one point every 5 minutes (a clock set back records again)
   const running = [...(s.services || []), ...(s.detected || [])].filter((x) => x.running && x.rss > 0);
   PAT.record(loadPatterns(), running.map((x) => ({ key: patKey(x), rss: x.rss })), t);
-  try { fs.mkdirSync(DATA_DIR, { recursive: true }); const tmp = PATTERNS_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(PSTORE)); fs.renameSync(tmp, PATTERNS_FILE); } catch {}
+  PCACHE = null;
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); const tmp = `${PATTERNS_FILE}.${process.pid}.tmp`; fs.writeFileSync(tmp, JSON.stringify(PSTORE)); fs.renameSync(tmp, PATTERNS_FILE); } catch {}
 }
 function patternsView(s, now = Date.now()) {
   const store = loadPatterns(), totalRam = s?.mem?.total || os.totalmem();
   const saved = config.services.map((c) => ({ key: `svc:${c.id}`, id: c.id, name: c.name || c.id, capMb: c.capMb, kind: c.kind }));
+  // baselines and suggestions change only when a point is recorded (every 5 min), the day changes, or the config does:
+  // worked out once then, not on every 5-second sample
+  const ck = `${store.lastAt}|${new Date(now).toDateString()}|${totalRam}|${JSON.stringify(saved)}|${JSON.stringify(config.profiles || [])}`;
+  if (!PCACHE || PCACHE.key !== ck) {
+    const base = new Map();
+    const limits = PAT.suggestLimits(store, saved, { totalRam, now }).map((l) => ({ ...l, name: saved.find((x) => x.id === l.id)?.name }));
+    const profiles = PAT.suggestProfiles(store, saved, config.profiles || [], now).map((p) => ({ ...p, names: p.services.map((id) => saved.find((x) => x.id === id)?.name || id) }));
+    PCACHE = { key: ck, base, limits, profiles, days: PAT.learnedDays(store, now) };
+  }
+  const baseOf = (k) => { if (!PCACHE.base.has(k)) PCACHE.base.set(k, PAT.baseline(store, k, now)); return PCACHE.base.get(k); };
   const running = [...(s?.services || []), ...(s?.detected || [])].filter((x) => x.running && x.rss > 0);
-  const unusual = running.map((x) => { const b = PAT.baseline(store, patKey(x), now), u = PAT.unusual(b, x.rss); return u && { id: x.id, label: x.label || x.name || x.id, rss: x.rss, normal: u.normal, days: b.days }; }).filter(Boolean);
-  const limits = PAT.suggestLimits(store, saved, { totalRam, now }).map((l) => ({ ...l, name: saved.find((x) => x.id === l.id)?.name }));
-  const profiles = PAT.suggestProfiles(store, saved, config.profiles || [], now).map((p) => ({ ...p, names: p.services.map((id) => saved.find((x) => x.id === id)?.name || id) }));
-  return { days: PAT.learnedDays(store, now), minDays: PAT.MIN_DAYS, keepDays: PAT.KEEP_DAYS, totalRam, unusual, limits, profiles };
+  const unusual = running.map((x) => { const b = baseOf(patKey(x)), u = PAT.unusual(b, x.rss); return u && { id: x.id, label: x.label || x.name || x.id, rss: x.rss, normal: u.normal, days: b.days }; }).filter(Boolean);
+  return { days: PCACHE.days, minDays: PAT.MIN_DAYS, keepDays: PAT.KEEP_DAYS, totalRam, unusual, limits: PCACHE.limits, profiles: PCACHE.profiles };
+}
+// for the sampler: learning must never stop it (the guard, notifications and crash detection run after this)
+function safePatterns(s, now) {
+  try { recordPatterns(s, now); return patternsSummary(s, now); } catch (e) { console.error('patterns:', e.message); return null; }
 }
 function patternsSummary(s, now = Date.now()) {
   const v = patternsView(s, now);
@@ -2308,7 +2322,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
-  recordPatterns, patternsView, patternsSummary, resetPatterns, applyLimit, saveProfile,
+  recordPatterns, patternsView, patternsSummary, safePatterns, resetPatterns, reloadPatterns, applyLimit, saveProfile,
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,

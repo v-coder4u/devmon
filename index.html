@@ -999,7 +999,7 @@ function doList(d, lv) {
   for (const u of (d.patterns?.unusual || []).slice(0, 2)) {
     const sv = [...d.services, ...(d.detected || [])].find((x) => x.id === u.id);
     if (!sv || out.some((o) => o.text.includes(`<b>${name(sv.name || sv.label)}</b>`))) continue;
-    out.push({ mb: u.rss - u.normal, text: `<b>${name(sv.name || sv.label)}</b> is at ${fmt(u.rss)}: unusual for it`, detail: `Over the last ${u.days} days it stayed under ${fmt(u.normal)}. Restarting usually gives the memory back.`,
+    out.push({ mb: u.rss - u.normal, text: `<b>${name(sv.name || sv.label)}</b> is at ${fmt(u.rss)}: unusual for it`, detail: `On the ${u.days} days it ran lately, it usually stayed under ${fmt(u.normal)}. Restarting usually gives the memory back.`,
       btn: sv.managed ? 'Restart' : 'Stop', danger: !sv.managed, run: () => svc(sv.managed ? 'restart' : 'stop', sv.id, sv.name || sv.label) });
   }
   const orphanMb = d.orphans.reduce((a, p) => a + p.rss, 0);
@@ -1024,8 +1024,9 @@ async function loadSuggestions() {
   const v = await (await fetch('/api/patterns')).json();
   const learning = v.days < v.minDays;
   $('sugNote').textContent = learning ? `learning: ${v.days} of ${v.minDays} days` : `learned from the last ${v.days} day${v.days > 1 ? 's' : ''}`;
-  const lim = v.limits.map((l) => `<div class="sug"><div><b>${esc(l.name || l.id)}</b>: limit ${Number(l.current) || '—'} → <b>${Number(l.mb)} MB</b><div class="sub">${esc(l.why)}</div></div>
-      <button class="primary" onclick="sugApply('${esc(nq(l.id))}',${Number(l.mb)},'${esc(nq(l.name || l.id))}',${Number(l.current) || 0})">Apply</button></div>`).join('');
+  window._sugLimits = v.limits;
+  const lim = v.limits.map((l, i) => `<div class="sug"><div><b>${esc(l.name || l.id)}</b>: limit ${l.current ? `${Number(l.current)} MB` : 'none'} → <b>${Number(l.mb)} MB</b><div class="sub">${esc(l.why)}</div></div>
+      <button class="primary" onclick="sugApply(${i})">Apply</button></div>`).join('');
   const prof = v.profiles.map((p, i) => `<div class="sug"><div><b>${esc(p.names.join(' + '))}</b> as a work profile<div class="sub">${esc(p.why)} One click would then start them together and stop the rest.</div></div>
       <button onclick="sugProfile(${i})">Save as profile</button></div>`).join('');
   window._sugProfiles = v.profiles;
@@ -1033,9 +1034,10 @@ async function loadSuggestions() {
     : learning ? `DevMon is learning what's normal for each server: how much memory it uses, and when you run what. Suggestions start after ${v.minDays} days (${v.days} so far).`
     : 'Nothing to suggest: your limits fit how your servers really use memory.';
 }
-async function sugApply(id, mb, label, cur) {
-  if (!confirm(`Set ${label}'s memory limit to ${mb} MB${cur ? ` (now ${cur} MB)` : ''}?\n\nIt takes effect on its next start.`)) return;
-  const j = await post('/api/patterns/apply-limit', { id, mb }); if (j.ok) loadSuggestions();
+async function sugApply(i) {
+  const l = (window._sugLimits || [])[i]; if (!l) return;
+  if (!confirm(`Set ${l.name || l.id}'s memory limit to ${l.mb} MB${l.current ? ` (now ${l.current} MB)` : ''}?\n\nIt takes effect on its next start.`)) return;
+  const j = await post('/api/patterns/apply-limit', { id: l.id, mb: l.mb }); if (j.ok) loadSuggestions();
 }
 async function sugProfile(i) {
   const p = (window._sugProfiles || [])[i]; if (!p) return;
