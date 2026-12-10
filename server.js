@@ -1319,18 +1319,25 @@ const _sysHooks = {
       const file = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return null; } };
       const src = (await run('findmnt', ['-no', 'SOURCE', '/'])).out.trim();
       const ls = src ? await run('lsblk', ['-s', '-ln', '-o', 'TYPE', src]) : { ok: false };
-      const fwd = await run('systemctl', ['is-active', 'firewalld']), dnf = await run('systemctl', ['is-enabled', 'dnf-automatic.timer']), dnf5 = await run('systemctl', ['is-enabled', 'dnf5-automatic.timer']);
+      const dnf = await run('systemctl', ['is-enabled', 'dnf-automatic.timer']), dnf5 = await run('systemctl', ['is-enabled', 'dnf5-automatic.timer']);
       const unit = (r) => (/^(active|inactive|failed|enabled|disabled)$/.test(r.out.trim()) ? r.out.trim() : null); // "not found" etc. → unknown
-      return { lsblk: ls.ok ? ls.out : null, ufw: file('/etc/ufw/ufw.conf'), firewalld: unit(fwd), apt: file('/etc/apt/apt.conf.d/20auto-upgrades'),
+      return { lsblk: ls.ok ? ls.out : null, ufw: file('/etc/ufw/ufw.conf'), firewalld: await _sysHooks.readLinuxFirewalld(), apt: file('/etc/apt/apt.conf.d/20auto-upgrades'),
         dnf: unit(dnf) === 'enabled' || unit(dnf5) === 'enabled' ? 'enabled' : unit(dnf) || unit(dnf5), ss: (await run('ss', ['-Htln'])).out };
     }
-    const d = async (k) => { const r = await run('defaults', ['read', '/Library/Preferences/com.apple.SoftwareUpdate', k]); return r.ok ? r.out.trim() : null; };
+    // not set (macOS's default applies) is different from couldn't read
+    const d = async (k) => { const r = await run('defaults', ['read', '/Library/Preferences/com.apple.SoftwareUpdate', k]); return r.ok ? r.out.trim() : /does not exist/.test(r.err) ? null : SYSTEM.READ_FAILED; };
     const [firewall, filevault, gatekeeper, sip, netstat] = await Promise.all([run('/usr/libexec/ApplicationFirewall/socketfilterfw', ['--getglobalstate']), run('fdesetup', ['status']),
       run('spctl', ['--status']), run('csrutil', ['status']), run('netstat', ['-an', '-p', 'tcp'])]);
     const keys = ['AutomaticCheckEnabled', 'AutomaticDownload', 'CriticalUpdateInstall', 'ConfigDataInstall'];
     const vals = await Promise.all(keys.map(d));
     return { firewall: outOf(firewall), filevault: outOf(filevault), gatekeeper: outOf(gatekeeper), sip: outOf(sip), netstat: netstat.out,
       updates: fs.existsSync('/Library/Preferences/com.apple.SoftwareUpdate.plist') ? Object.fromEntries(keys.map((k, i) => [k, vals[i]])) : null };
+  },
+  // `systemctl is-active` says "inactive" for a unit that doesn't exist too: only a loaded firewalld can be "off"
+  readLinuxFirewalld: async (r = run) => {
+    if ((await r('systemctl', ['show', '-p', 'LoadState', '--value', 'firewalld'])).out.trim() !== 'loaded') return null;
+    const a = (await r('systemctl', ['is-active', 'firewalld'])).out.trim();
+    return /^(active|inactive|failed)$/.test(a) ? a : null;
   },
   open: (url) => run(_sysHooks.platform === 'linux' ? 'xdg-open' : 'open', [url]),
 };

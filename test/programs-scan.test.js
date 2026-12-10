@@ -152,3 +152,14 @@ test('system protection: read through hooks, part of every Scan, and Open Settin
   assert.equal((await server.openSettings('x-apple.systempreferences:evil')).ok, false);
   assert.equal(opened.length, 1);
 });
+
+test('review: Linux without firewalld installed is "couldn\'t check", not "off"', async () => {
+  setup();
+  const S = server._sysHooks;
+  S.platform = 'linux';
+  const r = await S.readLinuxFirewalld(async (cmd, args) => (args.includes('LoadState') ? { ok: true, out: 'not-found\n', err: '' } : { ok: false, out: 'inactive\n', err: '' }));
+  assert.equal(r, null);
+  const r2 = await S.readLinuxFirewalld(async (cmd, args) => (args.includes('LoadState') ? { ok: true, out: 'loaded\n', err: '' } : { ok: false, out: 'inactive\n', err: '' }));
+  assert.equal(r2, 'inactive');
+  S.platform = 'darwin';
+});

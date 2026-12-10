@@ -59,3 +59,26 @@ test('settings links come from a fixed table', () => {
   assert.equal(Y.settingsUrl('sip'), null);
   assert.equal(Y.settingsUrl('javascript:alert(1)'), null);
 });
+
+// ---------- final review ----------
+test('review: SIP with a custom configuration is not "on"', () => {
+  const sip = 'System Integrity Protection status: enabled (Custom Configuration).\n\nConfiguration:\n\tApple Internal: disabled\n\tFilesystem Protections: disabled\n';
+  assert.equal(state(Y.judgeMac({ ...MAC_OK, sip }), 'sip'), 'off');
+  assert.match(Y.judgeMac({ ...MAC_OK, sip }).find((c) => c.id === 'sip').why, /partly/);
+});
+
+test('review: only the real "on" sentences count', () => {
+  assert.equal(state(Y.judgeMac({ ...MAC_OK, firewall: 'socketfilterfw: firewall management is not enabled for this user' }), 'firewall'), 'unknown');
+  assert.equal(state(Y.judgeMac({ ...MAC_OK, updates: { ...MAC_OK.updates, ConfigDataInstall: Y.READ_FAILED } }), 'security-updates'), 'unknown', 'a failed read is not "on"');
+});
+
+test('review: listening on this machine only is not sharing', () => {
+  const l = Y.judgeMac({ ...MAC_OK, netstat: 'tcp4 0 0 127.0.0.1.5900 *.* LISTEN\ntcp6 0 0 ::1.22 *.* LISTEN\n' });
+  assert.ok(!l.some((c) => c.state === 'info'));
+  assert.ok(!Y.judgeLinux({ ss: 'LISTEN 0 128 127.0.0.1:22 0.0.0.0:*\n' }).some((c) => c.state === 'info'));
+});
+
+test('review: Linux rows never carry a macOS settings link', () => {
+  const l = Y.judgeLinux({ ufw: 'ENABLED=no\n', ss: 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n' });
+  assert.ok(l.every((c) => !c.url), JSON.stringify(l.map((c) => c.url)));
+});
