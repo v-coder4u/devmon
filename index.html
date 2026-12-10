@@ -233,6 +233,15 @@
   .seg button{border-radius:0;padding:3px 9px}.seg button:first-child{border-radius:7px 0 0 7px}.seg button:last-child{border-radius:0 7px 7px 0}
   .seg button.on{background:var(--acc);color:var(--on-acc);border-color:var(--acc)}
   .ev-likely{color:var(--bad-tx)}
+  .set{display:grid;grid-template-columns:184px minmax(0,1fr);gap:0 22px;align-items:start}
+  .set-nav{position:sticky;top:0;display:grid;gap:2px;padding:2px 0}
+  .set-nav button{display:flex;align-items:center;gap:8px;justify-content:space-between;height:34px;padding:0 11px;background:none;border:0;border-radius:8px;color:var(--soft-tx);font-size:13px;text-align:left}
+  .set-nav button:hover{background:var(--hover);color:var(--tx)}
+  .set-nav button.on{background:color-mix(in srgb,var(--acc) 13%,transparent);color:var(--tx);box-shadow:inset 3px 0 0 var(--acc)}
+  .set-nav b{font:600 11px ui-monospace,"SF Mono",Menlo,monospace;color:var(--mut)}
+  .set-main{min-width:0;min-height:340px}
+  .set .foot{grid-column:1/-1}
+  @media (max-width:700px){.set{grid-template-columns:1fr}.set-nav{display:flex;overflow-x:auto;gap:2px;margin-bottom:12px;scrollbar-width:none;top:-16px;background:var(--card);z-index:1}.set-nav button{flex:none;box-shadow:none}.set-nav button.on{box-shadow:inset 0 -2px 0 var(--acc)}}
   .set h3{font-size:14px;color:var(--tx);margin:22px 0 8px;font-weight:600}
   .set h3:first-child{margin-top:0}
   .set input[type=text],.set input[type=password],.set select,.set textarea{background:var(--inset);border:1px solid var(--line);color:var(--tx);border-radius:7px;padding:5px 8px;font:inherit;font-size:12px;width:100%}
@@ -1201,18 +1210,30 @@ function connectAgent(agent, name, file, remove) {
 }
 
 // ---------- settings ----------
-let SET = null;
+let SET = null, SETTAB = 'general';
+// one section of Settings at a time; switching only hides and shows, so what you typed elsewhere is kept until Save
+function setTab(t) {
+  SETTAB = t;
+  for (const b of $('mBody').querySelectorAll('.set-nav button')) { const on = b.dataset.tab === t; b.classList.toggle('on', on); if (on) b.setAttribute('aria-current', 'true'); else b.removeAttribute('aria-current'); }
+  for (const p of $('mBody').querySelectorAll('.set-pane')) p.hidden = p.dataset.tab !== t;
+  $('modal').querySelector('.card').scrollTop = 0;
+}
 const field = (k, v, type = 'text', extra = '') => `<input type="${type}" data-k="${k}" value="${esc(v ?? '')}" ${extra}>`;
 async function openSettings() {
   SET = await (await fetch('/api/config')).json();
   SET.postgres.password = ''; SET.port = SET.savedPort; modalPid = null; ENV_OPEN.clear();
-  $('mTitle').textContent = 'Settings'; $('modal').classList.add('on', 'wide');
+  $('mTitle').textContent = 'Settings'; $('modal').classList.add('on', 'wide'); SETTAB = 'general';
   drawSettings();
 }
 function drawSettings() {
   const S = SET, t = S.thresholds, kinds = ['node', 'java', 'other'];
   const sw = (k, label, tip = '') => `<label class="sw" title="${esc(tip)}"><input type="checkbox" data-k="${k}" ${S[k] ? 'checked' : ''}> ${label}</label>`;
+  const tabs = [['general', 'General', ''], ['memory', 'Memory alerts', ''], ['servers', 'Servers', S.services.length || ''], ['agents', 'Coding agents', S.guardCommands.length || ''],
+    ['groups', 'App groups', S.appGroups.length || ''], ['disk', 'Disk & caches', (S.extraCaches.length + (S.diskRules || []).length) || ''], ['databases', 'Databases', '']];
+  const pane = (t) => `</section><section class="set-pane" data-tab="${t}"${SETTAB === t ? '' : ' hidden'}>`;
   $('mBody').innerHTML = `<div class="set">
+    <nav class="set-nav" aria-label="Settings sections">${tabs.map(([t, name, n]) => `<button type="button" data-tab="${t}" class="${SETTAB === t ? 'on' : ''}"${SETTAB === t ? ' aria-current="true"' : ''} onclick="setTab('${t}')"><span>${name}</span>${n !== '' ? `<b>${n}</b>` : ''}</button>`).join('')}</nav>
+    <div class="set-main"><section class="set-pane" data-tab="general"${SETTAB === 'general' ? '' : ' hidden'}>
     <h3>General</h3>
     <div class="checks" style="margin-bottom:10px">${sw('notify', 'Notifications')}${sw('autoCleanup', 'Auto-cleanup', 'When memory is critical, stop leftover Playwright browsers and test workers whose parent has exited')}${sw('autoRestart', 'Restart servers that keep growing past their limit')}${sw('guardSecurity', 'Security check for coding agents', 'Claude Code asks you first, and Codex and Gemini CLI are stopped, before running downloaded code, reading keys, sending files away, wiping folders, adding startup items or turning off protections')}${sw('guardClaude', 'Low-memory guard for coding agents')}${sw('checkUpdates', 'Check for updates daily', 'Asks GitHub once a day whether a newer release exists. Nothing about you or your Mac is sent.')}</div>
     <p class="sub" style="margin:-4px 0 10px">Notifications are sent via <b style="color:var(--tx)">${esc(last?.notifyVia || '…')}</b>${last?.notifyVia === 'osascript'
@@ -1222,6 +1243,7 @@ function drawSettings() {
       <label style="grid-column:span 2">Projects folder for the cache scan (optional)${field('root', S.root, 'text', 'placeholder="the folders of your dev servers"')}</label>
       <label style="grid-column:span 2">Projects folder for the secrets scan (optional)${field('secretsRoot', S.secretsRoot, 'text', 'placeholder="your home folder (git projects up to 4 folders deep)"')}</label></div>
 
+    ${pane('memory')}
     <h3>When memory counts as low</h3>
     <div class="grid">
       <label>Tight below (% free)${field('thresholds.warnFreePct', t.warnFreePct, 'number', 'min="1" max="99"')}</label>
@@ -1231,6 +1253,7 @@ function drawSettings() {
       <label>Notify and hold back heavy commands at (min)${field('thresholds.alertMinutes', t.alertMinutes, 'number', 'min="1" max="240"')}</label>
     </div>
 
+    ${pane('servers')}
     <h3>Dev servers DevMon can start</h3>
     <table><thead><tr><th>Name</th><th>Folder</th><th>Command</th><th>Port</th><th>Limit MB</th><th>Kind</th><th></th></tr></thead><tbody>
     ${S.services.map((v, i) => `<tr><td>${field(`services.${i}.name`, v.name)}</td><td>${field(`services.${i}.cwd`, v.cwd, 'text', 'placeholder="~/code/app"')}</td>
@@ -1249,6 +1272,7 @@ function drawSettings() {
       <span class="sp"></span><button class="danger" onclick="setDel('profiles',${i})">Remove</button></div>`).join('')}
     <button onclick="setAdd('profiles',{name:'New profile',services:[]})">Add profile</button>
 
+    ${pane('agents')}
     <h3>Extra commands the coding-agent guard holds back</h3>
     <table><thead><tr><th>Pattern (regular expression)</th><th>Described as</th><th>Needs (GB)</th><th></th></tr></thead><tbody>
     ${S.guardCommands.map((g, i) => `<tr><td>${field(`guardCommands.${i}.pattern`, g.pattern, 'text', 'placeholder="\\bmake release\\b"')}</td><td>${field(`guardCommands.${i}.label`, g.label, 'text', 'placeholder="a release build"')}</td>
@@ -1256,6 +1280,7 @@ function drawSettings() {
     </tbody></table>
     <button style="margin-top:6px" onclick="setAdd('guardCommands',{pattern:'',label:'',gb:2})">Add command</button>
 
+    ${pane('groups')}
     <h3>Your own app groups</h3>
     <p class="sub" style="margin:0 0 6px">Processes whose command matches go in this group under "By app", before the built-in groups. Handy for in-house tools.</p>
     <table><thead><tr><th>Command matches (regular expression)</th><th>Group name</th><th></th></tr></thead><tbody>
@@ -1264,6 +1289,7 @@ function drawSettings() {
     </tbody></table>
     <button style="margin-top:6px" onclick="setAdd('appGroups',{pattern:'',name:''})">Add group</button>
 
+    ${pane('disk')}
     <h3>Your own caches</h3>
     <p class="sub" style="margin:0 0 6px"><code>~/…</code> is one shared folder; a plain path like <code>.cache/my-tool</code> is looked for in every project (and never cleared while that project's server runs). Clearing deletes the folder.</p>
     <table><thead><tr><th>Folder</th><th>Described as</th><th></th></tr></thead><tbody>
@@ -1282,6 +1308,7 @@ function drawSettings() {
     </tbody></table>
     <button style="margin-top:6px" onclick="setAdd('diskRules',{path:'',as:'keep',label:''})">Add rule</button>
 
+    ${pane('databases')}
     <h3>Postgres panel</h3>
     <div class="checks" style="margin-bottom:8px"><label class="sw"><input type="checkbox" data-k="postgres.off" ${S.postgres.off ? 'checked' : ''}> Hide it</label></div>
     ${S.postgres.off ? '' : `<div class="grid"><label>User${field('postgres.user', S.postgres.user, 'text', `placeholder="your ${esc(last?.osName || 'macOS')} user"`)}</label><label>Database${field('postgres.db', S.postgres.db, 'text', 'placeholder="postgres"')}</label>
@@ -1289,6 +1316,7 @@ function drawSettings() {
       <label>Password${field('postgres.password', '', 'password', `placeholder="${S.postgres.hasPassword ? 'saved (unchanged)' : 'none, uses ~/.pgpass'}" autocomplete="new-password"`)}</label></div>
       ${S.postgres.hasPassword ? '<label class="sw" style="margin-top:6px"><input type="checkbox" data-k="postgres.clearPassword"> Remove the saved password</label>' : ''}`}
 
+    </section></div>
     <div class="foot"><button class="primary" onclick="saveSettings()">Save</button><button onclick="closeModal()">Cancel</button><span class="sp"></span>
       <span class="sub">Saved to ${esc(S.file)} · DevMon ${esc(S.version)}</span></div></div>`;
   $('mBody').querySelectorAll('[data-k]').forEach((el) => el.addEventListener(el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input', () => {
@@ -1311,11 +1339,18 @@ const ENV_OPEN = new Set();
 const toggleEnv = (i) => { ENV_OPEN.has(i) ? ENV_OPEN.delete(i) : ENV_OPEN.add(i); drawSettings(); };
 const setAdd = (k, v) => { (SET[k] ||= []).push(v); drawSettings(); };
 const setDel = (k, i) => { SET[k].splice(i, 1); if (k === 'services') ENV_OPEN.clear(); drawSettings(); };
+// which Settings section a save error is about (the server's messages name the setting)
+function settingsTabFor(msg) {
+  const pat = (msg.match(/^Not a valid pattern: (.*)$/) || [])[1];
+  if (pat != null) return (SET.guardCommands || []).some((g) => g.pattern === pat) ? 'agents' : 'groups';
+  return [[/^Port must|projects folder/i, 'general'], [/Critical|whole number from 1/, 'memory'], [/^Memory for/, 'agents'], [/^Give the group/, 'groups'],
+    [/^Cache folder|^Disk map rule/, 'disk'], [/Postgres/, 'databases'], [/server|limit must|folder and command|environment variable/i, 'servers']].find(([re]) => re.test(msg))?.[1] || null;
+}
 async function saveSettings() {
   const { file, version, savedPort, ...body } = SET;
   const r = await fetch('/api/config', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify(body) });
   const j = await r.json(); toast(j.msg, j.ok);
-  if (!j.ok) return;
+  if (!j.ok) { const t = settingsTabFor(j.msg || ''); if (t) setTab(t); return; } // show the section the problem is in
   if (j.restartUrl) { setTimeout(() => (location.href = j.restartUrl), 2500); return; }
   closeModal(); tick(); loadCaches();
 }
