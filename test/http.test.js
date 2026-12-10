@@ -38,7 +38,8 @@ test('the page script parses', () => {
 
 test('DevMon server', { skip: !mac && 'macOS and Linux only' }, async (t) => {
   const port = await freePort(), home = tempDir('http');
-  await startServer(path.join(ROOT, 'server.js'), { PORT: String(port), DEVMON_HOME: home, CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') });
+  fs.mkdirSync(path.join(home, 'disk-home', '.Trash'), { recursive: true });
+  await startServer(path.join(ROOT, 'server.js'), { PORT: String(port), DEVMON_HOME: home, DEVMON_DISK_HOME: path.join(home, 'disk-home'), DEVMON_TRASH: path.join(home, 'disk-home', '.Trash'), CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') });
 
   await t.test('serves the page and a full snapshot', async () => {
     assert.equal((await get(port, '/')).status, 200);
@@ -63,6 +64,7 @@ test('DevMon server', { skip: !mac && 'macOS and Linux only' }, async (t) => {
 
   await t.test('refuses actions without the X-DevMon header', async () => {
     assert.equal((await post(port, '/api/settings', { notify: false }, {})).status, 403);
+    assert.equal((await post(port, '/api/disk-map/remove', { path: '/tmp/x', action: 'trash' }, {})).status, 403);
   });
 
   await t.test('settings round-trip', async () => {

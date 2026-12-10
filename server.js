@@ -8,7 +8,8 @@ const path = require('path');
 const { execFile, spawn } = require('child_process');
 const IS_LINUX = process.platform === 'linux';
 const LINUX = require('./lib/linux.js');
-const { cacheInfo } = require('./lib/cache-info.js'); // Linux counterparts of the macOS readings below
+const { cacheInfo } = require('./lib/cache-info.js');
+const DM = require('./lib/disk-map.js'); // Linux counterparts of the macOS readings below
 const OS_NAME = IS_LINUX ? 'Linux' : 'macOS';
 const OTHER_GROUP = `${OS_NAME} + other apps`;
 
@@ -640,6 +641,116 @@ async function clearCache(p) {
   return { ok: true, msg: `Cleared ${hit.kind} (${hit.project}).` };
 }
 
+// ---------- disk map ----------
+// A map of the home folder by size, and removal matched to how safe each item is (rules in lib/disk-map.js).
+// Tests point DEVMON_DISK_HOME and DEVMON_TRASH at temp folders.
+const DISK_HOME = process.env.DEVMON_DISK_HOME || HOME;
+const TRASH = process.env.DEVMON_TRASH || (IS_LINUX ? path.join(HOME, '.local/share/Trash') : path.join(HOME, '.Trash'));
+// The freedesktop Trash (Linux) keeps files in files/ with a matching info/<name>.trashinfo
+const TRASH_FILES = IS_LINUX ? path.join(TRASH, 'files') : TRASH;
+let DISK_MIN = null; // null: fold anything under 0.5% of the folder or 20 MB, whichever is bigger (tests set an exact cut-off)
+const setDiskMinBytes = (b) => { DISK_MIN = b; };
+let DISK_SCAN = { view: null, running: null, startedAt: 0 };
+function runningDirs() {
+  return [...(snap?.services || []), ...(snap?.detected || [])].filter((s) => s.running || s.starting).map((s) => s.project || svcDir(s)).filter(Boolean);
+}
+function diskCtx() {
+  const shared = IS_LINUX ? [...HOME_CACHES.filter(([r]) => !r.startsWith('Library/')), ...LINUX.HOME_CACHES] : HOME_CACHES;
+  return {
+    home: DISK_HOME, trash: TRASH,
+    safe: [...shared.map(([rel]) => path.join(DISK_HOME, rel)), ...userCaches().shared.map(([p]) => p)],
+    // only caches that need no marker file: "target" or "build" alone could be anyone's folder
+    projectCaches: PROJECT_CACHES.filter((c) => !c[3]).map(([rel]) => rel),
+    running: runningDirs(), own: [STATE_DIR, __dirname],
+  };
+}
+function decorate(n, ctx) {
+  n.kind = DM.kindOf(n.path, ctx); n.action = DM.actionFor(n, ctx);
+  for (const c of n.children) decorate(c, ctx);
+  return n;
+}
+async function duTree(dir, depth) {
+  const r = await run('du', ['-k', '-d', String(depth), '-x', dir], 120000); // exits non-zero on unreadable folders: keep what it printed
+  const tree = DM.parseDu(r.out, dir);
+  return decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx());
+}
+// The home folder's map is cached and shared by concurrent callers; a folder inside it is scanned on demand (drilling down).
+function scanDisk(dir = DISK_HOME, depth = 3) {
+  if (dir !== DISK_HOME) {
+    if (typeof dir !== 'string' || path.normalize(dir) !== dir || !dir.startsWith(DISK_HOME + path.sep)) return Promise.reject(new Error('Only folders inside your home folder can be scanned.'));
+    return duTree(dir, depth).then((tree) => ({ tree, home: DISK_HOME }));
+  }
+  if (DISK_SCAN.running) return DISK_SCAN.running;
+  DISK_SCAN.startedAt = Date.now();
+  DISK_SCAN.running = (async () => {
+    try {
+      const [tree, dk] = await Promise.all([duTree(dir, depth), disk()]);
+      DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME };
+      return DISK_SCAN.view;
+    } finally { DISK_SCAN.running = null; }
+  })();
+  return DISK_SCAN.running;
+}
+const diskView = () => DISK_SCAN.view;
+// Take delta bytes off every block containing p in the cached map; drop the block for p itself, or just empty it.
+function shrinkMap(p, delta, { keep = false } = {}) {
+  const walk = (n) => {
+    if (n.files || n.small) return null; // these share their parent's path: never the target, never on the way to it
+    if (n.path === p) {
+      const d = delta ?? n.size;
+      if (keep) { n.children = []; n.size = Math.max(0, n.size - d); }
+      return { drop: !keep, d };
+    }
+    if (!p.startsWith(n.path + path.sep)) return null;
+    let hit = null;
+    n.children = n.children.filter((c) => { const r = walk(c); if (r) hit = r; return !(r && r.drop); });
+    const d = hit ? hit.d : delta || 0;
+    n.size = Math.max(0, n.size - d);
+    return { drop: false, d };
+  };
+  if (DISK_SCAN.view) { const r = walk(DISK_SCAN.view.tree); if (r) DISK_SCAN.view.disk.avail += r.d; }
+}
+const duBytes = async (p) => +((await run('du', ['-sk', p], 60000)).out.split(/\s/)[0] || 0) * 1024;
+const shortHome = (p) => (p.startsWith(HOME) ? '~' + p.slice(HOME.length) : p);
+async function removeDiskItem(p, action) {
+  const problem = DM.removeProblem(p, action, diskCtx());
+  if (problem) return { ok: false, msg: problem };
+  if (action === 'simctl') {
+    const r = await run('xcrun', ['simctl', 'delete', 'unavailable'], 120000);
+    if (r.ok) DISK_SCAN.view = null;
+    return r.ok ? { ok: true, msg: 'Removed simulators for iOS versions that are no longer installed. Rescanning…' } : { ok: false, msg: r.err.split('\n')[0] };
+  }
+  if (action === 'empty-trash') {
+    const freed = await duBytes(TRASH);
+    for (const dir of IS_LINUX ? [TRASH_FILES, path.join(TRASH, 'info')] : [TRASH])
+      for (const e of fs.existsSync(dir) ? fs.readdirSync(dir) : []) fs.rmSync(path.join(dir, e), { recursive: true, force: true });
+    shrinkMap(TRASH, null, { keep: true });
+    return { ok: true, msg: `Emptied the Trash (${mbOrGb(freed)}).`, freed };
+  }
+  try { fs.lstatSync(p); } catch { shrinkMap(p, null); return { ok: true, msg: 'Already gone.' }; }
+  const freed = await duBytes(p);
+  if (action === 'delete') fs.rmSync(p, { recursive: true, force: true });
+  else { // trash: never overwrite something already there
+    fs.mkdirSync(TRASH_FILES, { recursive: true });
+    const base = path.basename(p); let name = base;
+    for (let n = 2; fs.existsSync(path.join(TRASH_FILES, name)) || (IS_LINUX && fs.existsSync(path.join(TRASH, 'info', name + '.trashinfo'))); n++) name = `${base} ${n}`;
+    try { fs.renameSync(p, path.join(TRASH_FILES, name)); } catch (e) {
+      return { ok: false, msg: e.code === 'EXDEV' ? `${shortHome(p)} is on another disk; move it to the Trash in Finder.` : e.message };
+    }
+    if (IS_LINUX) {
+      fs.mkdirSync(path.join(TRASH, 'info'), { recursive: true });
+      fs.writeFileSync(path.join(TRASH, 'info', name + '.trashinfo'), `[Trash Info]\nPath=${encodeURI(p)}\nDeletionDate=${new Date().toISOString().slice(0, 19)}\n`);
+    }
+  }
+  shrinkMap(p, null);
+  return { ok: true, msg: `${action === 'delete' ? 'Deleted' : 'Moved to the Trash:'} ${shortHome(p)} (${mbOrGb(freed)}).`, freed };
+}
+async function revealDiskItem(p) {
+  if (typeof p !== 'string' || path.normalize(p) !== p || !p.startsWith(DISK_HOME + path.sep) || !fs.existsSync(p)) return { ok: false, msg: 'Nothing to show there.' };
+  const r = IS_LINUX ? await run('xdg-open', [path.dirname(p)]) : await run('open', ['-R', p]);
+  return r.ok ? { ok: true, msg: 'Opened.' } : { ok: false, msg: r.err.split('\n')[0] };
+}
+
 // ---------- Claude sessions ----------
 function readChunk(file, start, len) {
   const fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(len);
@@ -1228,6 +1339,13 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, snap);
       }
       if (url.pathname === '/api/caches') return send(res, 200, await caches(url.searchParams.has('refresh')));
+      if (url.pathname === '/api/disk-map') {
+        const sub = url.searchParams.get('path');
+        if (sub) { try { return send(res, 200, { tree: (await scanDisk(sub, 2)).tree }); } catch (e) { return send(res, 400, { ok: false, msg: e.message }); } }
+        if (DISK_SCAN.view) return send(res, 200, DISK_SCAN.view);
+        scanDisk().catch((e) => console.error('disk scan:', e.message));
+        return send(res, 200, { scanning: true, startedAt: DISK_SCAN.startedAt });
+      }
       if (url.pathname === '/api/sessions') return send(res, 200, sessions());
       if (url.pathname === '/api/databases') return send(res, 200, await databases());
       if (url.pathname === '/api/history') {
@@ -1271,6 +1389,9 @@ const server = http.createServer(async (req, res) => {
           s.capMb = v; saveConfig(); return { ok: true, msg: `${s.name}: limit set to ${v} MB (applies on next start)` };
         },
         '/api/profile': () => applyProfile(b.id),
+        '/api/disk-map/scan': async () => { DISK_SCAN.view = null; scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
+        '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
+        '/api/disk-map/reveal': () => revealDiskItem(b.path),
         '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/chrome/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/events/clear': async () => { EVENTS = []; fs.writeFileSync(EVENTS_FILE, ''); return { ok: true, msg: 'Cleared' }; },
@@ -1305,6 +1426,6 @@ if (require.main === module) start();
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, promptContext, statusLineText, level, newer,
-  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions,
+  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };
