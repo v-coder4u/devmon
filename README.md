@@ -10,7 +10,7 @@ Run a frontend dev server, a backend, a browser full of tabs and two AI coding s
 npx devmon-mac            # try it: opens http://localhost:7777
 ```
 
-![DevMon's overview: a sidebar of pages with counts, the memory gauge at 21% free with a "Do this now" list, memory, swap, CPU and disk, and one tile per page (servers, coding agents, disk, security, apps)](docs/screenshot.png?v=0.4.0)
+![DevMon's overview: a sidebar of pages with counts, the memory gauge at 21% free with a "Do this now" list, memory, swap, CPU and disk, and one tile per page (servers, coding agents, disk, security, apps)](docs/screenshot.png?v=0.4.1)
 
 <sub>Screenshot from the demo, with made-up data. Run <code>node docs/demo/demo-server.js</code> to click around it yourself.</sub>
 
@@ -112,7 +112,7 @@ You can also connect and disconnect them from the dashboard.
 - The hooks never get in the way when DevMon is off: if it isn't running, every command goes ahead.
 - To run a held-back command anyway, tell the agent to run it anyway. It prefixes the command with `DEVMON_FORCE=1`.
 
-![The Coding agents page: running sessions with their memory, the guard for coding agents with a download it asked about and a credentials read it refused, and what crashed](docs/claude-guard.png?v=0.4.0)
+![The Coding agents page: running sessions with their memory, the guard for coding agents with a download it asked about and a credentials read it refused, and what crashed](docs/claude-guard.png?v=0.4.1)
 
 ### Any other tool
 
