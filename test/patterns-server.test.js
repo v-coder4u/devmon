@@ -58,3 +58,25 @@ test('the stats carry a short summary for the page', () => {
   const s = m.patternsSummary(snapAt(3500, 900), T0 + 4 * DAY);
   assert.equal(s.days, 4); assert.equal(s.unusual.length, 1); assert.ok(s.suggestions >= 1);
 });
+
+// ---------- final review ----------
+test('review: a damaged baselines file never breaks the 5-second sample', () => {
+  fs.mkdirSync(path.join(process.env.DEVMON_HOME, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(process.env.DEVMON_HOME, 'data', 'baselines.json'), JSON.stringify({ days: { '2026-12-10': {}, x: { keys: { 'svc:web': { rss: 5 } } } } }));
+  m.reloadPatterns();
+  assert.doesNotThrow(() => m.safePatterns(snapAt(1000, 900), T0));
+  assert.equal(m.patternsView(snapAt(1000, 900), T0).days, 1, 'the damaged days are dropped; the new point counts');
+  const kept = JSON.parse(fs.readFileSync(path.join(process.env.DEVMON_HOME, 'data', 'baselines.json'), 'utf8'));
+  assert.ok(!kept.days.x, 'nothing malformed written back');
+  assert.ok(Object.values(kept.days).every((d) => d.keys && Object.values(d.keys).every((k) => Array.isArray(k.rss))));
+});
+
+test('review: a restart does not add an extra point (the last time is kept in the file)', () => {
+  m.resetPatterns();
+  m.recordPatterns(snapAt(1000, 900), T0);
+  m.reloadPatterns(); // as after a restart
+  m.recordPatterns(snapAt(1000, 900), T0 + 60e3);
+  const store = JSON.parse(fs.readFileSync(path.join(process.env.DEVMON_HOME, 'data', 'baselines.json'), 'utf8'));
+  const day = Object.values(store.days)[0];
+  assert.equal(day.keys['svc:web'].rss.length, 1);
+});
