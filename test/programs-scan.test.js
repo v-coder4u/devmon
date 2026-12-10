@@ -163,3 +163,17 @@ test('review: Linux without firewalld installed is "couldn\'t check", not "off"'
   assert.equal(r2, 'inactive');
   S.platform = 'darwin';
 });
+
+test('leftover: a re-check that fails keeps the last result and says so', async () => {
+  setup();
+  const S = server._sysHooks, read = S.read;
+  S.platform = 'darwin';
+  S.read = async () => ({ firewall: 'Firewall is enabled. (State = 1)', filevault: 'FileVault is On.', gatekeeper: 'assessments enabled', sip: 'System Integrity Protection status: enabled.', updates: {}, netstat: '' });
+  await server.systemProtection();
+  S.read = async () => { throw new Error('fdesetup hung'); };
+  await server.systemProtection().catch(() => {});
+  const v = server.securityView().system;
+  assert.equal(v.items.find((c) => c.id === 'firewall').state, 'on', 'the last result stays');
+  assert.match(v.error, /fdesetup hung/);
+  S.read = read;
+});

@@ -390,3 +390,23 @@ test('review: the access advice depends on how DevMon was started', () => {
     assert.ok('granted' in s);
   } finally { H.launchedBy = by; }
 });
+
+// ---------- leftovers ----------
+test('leftover: folders the system refused are listed, not silently counted as empty', { skip: process.getuid?.() === 0 && 'root can read everything' }, async (t) => {
+  setup();
+  const locked = path.join(home, 'Private'); fs.mkdirSync(path.join(locked, 'inner'), { recursive: true }); fs.chmodSync(locked, 0o000);
+  t.after(() => fs.chmodSync(locked, 0o755));
+  server.clearDiskView(); const v = await server.scanDisk();
+  assert.ok((v.refused || []).includes('Private'), JSON.stringify(v.refused));
+});
+
+test('leftover: the Full Disk Access check can tell granted, refused and unknown apart', { skip: process.getuid?.() === 0 && 'root can read everything' }, (t) => {
+  const tcc = H.tccPaths, dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'tcc-'));
+  const ok = path.join(dir, 'ok.db'), no = path.join(dir, 'no.db'); fs.writeFileSync(ok, 'x'); fs.writeFileSync(no, 'x'); fs.chmodSync(no, 0o000);
+  t.after(() => { H.tccPaths = tcc; fs.chmodSync(no, 0o644); });
+  const fda = () => server.diskAccess().granted;
+  if (process.platform === 'linux') return; // always granted there
+  H.tccPaths = () => [ok]; assert.equal(fda(), true);
+  H.tccPaths = () => [no]; assert.equal(fda(), false);
+  H.tccPaths = () => [path.join(dir, 'missing.db')]; assert.equal(fda(), null);
+});

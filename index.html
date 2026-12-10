@@ -53,6 +53,7 @@
   @media (max-width:960px){#statusTop{display:inline-block}}
   header h1{font-size:17px;font-weight:600;letter-spacing:-.01em}
   .page{display:contents}.page[hidden]{display:none}
+  .page-empty{display:flex;align-items:center;gap:12px;color:var(--mut)}
   .page.enter>*{animation:pagein .18s ease-out}
   @keyframes pagein{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
   /* the overview's tiles: one per page, with what needs you there */
@@ -774,10 +775,10 @@ async function loadSecurity() {
       <span>${sysTag[c.state] || ''}</span>
       <div><b>${esc(c.name)}</b> <span class="sub">${esc(c.why)}</span>
         ${c.state !== 'on' ? `<div class="sub sys-how">${esc(c.how)}</div>` : ''}</div>
-      <div>${c.url && c.state !== 'on' && c.state !== 'unknown' ? `<button ${c.state === 'off' ? 'class="primary"' : ''} onclick="post('/api/security/open-settings',{id:'${esc(c.id)}'})">Open Settings</button>` : ''}</div>
+      <div>${c.url && c.state !== 'on' && c.state !== 'unknown' ? `<button ${c.state === 'off' ? 'class="primary"' : ''} data-sys="${esc(c.id)}">Open Settings</button>` : ''}</div>
     </div>`;
   const sysMain = Y.items.filter((c) => c.state !== 'info'), sysInfo = Y.items.filter((c) => c.state === 'info');
-  const sysHtml = Y.idle ? '' : `<h3 class="sec-h">System protection</h3><div class="sys-list">${sysMain.map(sysRow).join('')}</div>
+  const sysHtml = Y.idle ? '' : `<h3 class="sec-h">System protection</h3>${Y.error ? `<div class="dm-note" style="margin:0 0 6px">${esc(Y.error)}</div>` : ''}<div class="sys-list">${sysMain.map(sysRow).join('')}</div>
     ${sysInfo.length ? `<div class="sub" style="margin:8px 0 2px">Worth knowing</div><div class="sys-list">${sysInfo.map(sysRow).join('')}</div>` : ''}`;
   $('secSum').textContent = v.idle ? '' : total ? `${total} to look at` : 'nothing suspicious';
   SEC_TOTAL = v.idle ? null : total; if (last) { renderSide(last); renderTiles(last); }
@@ -852,6 +853,7 @@ async function loadSecurity() {
     ${v.idle ? '' : `<div class="sub" style="margin-top:10px">Checked ${ago(v.scannedAt)}. Login items in System Settings → General → Login Items aren't checked yet. This is not an antivirus: macOS's own protection (XProtect) still does that.</div>`}`;
 }
 // the "all" buttons: one confirmation, then the server checks each file again before changing it
+document.addEventListener('click', (e) => { const b = e.target.closest('button[data-sys]'); if (b) post('/api/security/open-settings', { id: b.dataset.sys }); });
 async function secBulk(what, ids) {
   const n = ids.split(',').length;
   if (!confirm(what === 'fix-all' ? `Make ${n} files private?\n\nEach gets permissions 600 (only you can read it). Nothing else changes.` : `Add ${n} .env files to their projects' .gitignore?\n\nDevMon adds one block of lines to the .gitignore at the top of each project.`)) return;
@@ -1072,6 +1074,12 @@ function applyLayout(l = layout()) {
       l.swapped.includes(b) ? el.append(c, a) : el.append(a, c); }
   }
   if (last) { renderSide(last); renderTiles(last); }
+  for (const pg of document.querySelectorAll('.page')) { // every card here hidden: say so instead of a blank page
+    const blks = [...pg.querySelectorAll(':scope>.blk')], empty = blks.length && blks.every((b) => b.hidden);
+    let note = pg.querySelector(':scope>.page-empty');
+    if (empty && !note) pg.insertAdjacentHTML('beforeend', `<div class="page-empty card c12">Everything on this page is hidden. <button onclick="openArrange()">Arrange…</button></div>`);
+    if (!empty && note) note.remove();
+  }
 }
 function saveLayout(l) { localStorage['devmon-layout2'] = JSON.stringify(l); applyLayout(l); drawArrange(); }
 function openArrange() { modalPid = null; $('mTitle').textContent = 'Arrange the pages'; $('modal').classList.remove('wide'); $('modal').classList.add('on'); drawArrange(); }
@@ -1093,7 +1101,7 @@ function drawArrange() {
   for (const li of $('mBody').querySelectorAll('li[draggable]')) {
     li.addEventListener('dragstart', (e) => { from = li.dataset.b; li.classList.add('drag'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', from); });
     li.addEventListener('dragend', () => li.classList.remove('drag'));
-    li.addEventListener('dragover', (e) => { e.preventDefault(); li.classList.add('over'); });
+    li.addEventListener('dragover', (e) => { if (!from || BLOCKS[from][2] !== BLOCKS[li.dataset.b][2]) return; e.preventDefault(); li.classList.add('over'); }); // only on the same page
     li.addEventListener('dragleave', () => li.classList.remove('over'));
     li.addEventListener('drop', (e) => { e.preventDefault(); li.classList.remove('over'); if (!from || from === li.dataset.b || BLOCKS[from][2] !== BLOCKS[li.dataset.b][2]) return;
       const l2 = layout(), o = l2.order.filter((x) => x !== from); o.splice(o.indexOf(li.dataset.b) + (l2.order.indexOf(from) < l2.order.indexOf(li.dataset.b) ? 1 : 0), 0, from); saveLayout({ ...l2, order: o }); });
@@ -1413,6 +1421,7 @@ function drawDiskMap() {
     : `<p>Each block is a folder, sized by the space it takes. Click one to see what it is and what you can do with it; double-click (or "Open") to go inside.</p>
       <p>Caches and installed packages can be deleted safely. Your own files can only be moved to the Trash, so nothing is lost by accident.</p>`;
   // the last map while a fresh one is measured, and what macOS kept out of it
+  const refused = !DMROOT && DMV.refused?.length ? `<div class="dm-stale">Couldn't read ${esc(DMV.refused.slice(0, 4).join(', '))}${DMV.refused.length > 4 ? ` and ${DMV.refused.length - 4} more` : ''}: the system or their permissions didn't allow it, so ${DMV.refused.length > 1 ? 'they count' : 'it counts'} as empty here.</div>` : '';
   const stale = !DMROOT && DMV.cached ? `<div class="dm-note dm-stale">Showing the map from ${ago(DMV.scannedAt)}${DMV.refreshing ? ' · measuring again…' : ''}</div>` : '';
   const nm = !DMROOT && DMV.notMeasured?.length && DMACCESS?.needed ? `<div class="dm-access">
       <b>${DMV.notMeasured.length} folders macOS protects weren't measured</b> <span class="sub">(${esc(DMV.notMeasured.slice(0, 5).map((p) => p.replace(/^Library\//, '')).join(', '))}${DMV.notMeasured.length > 5 ? '…' : ''})</span>
@@ -1422,7 +1431,7 @@ function drawDiskMap() {
       : `<ol><li><button onclick="post('/api/disk-map/open-access')">Open Full Disk Access</button></li>
         <li>Click <b>+</b> and add Node: <button onclick="post('/api/disk-map/show-node')">Show Node in Finder</button> and drag it into the list, or press ⌘⇧G and paste <code>${esc(DMACCESS.node)}</code> <button onclick="copy(DMACCESS.node)">Copy</button>${DMACCESS.brew ? '<br><span class="sub">This Node is from Homebrew: after <code>brew upgrade node</code>, add it again.</span>' : ''}</li>
         <li><button class="primary" onclick="dmRestart()">Restart DevMon</button> so it takes effect</li></ol>`}</div>` : '';
-  $('dBody').innerHTML = `${dmPicker()}${nm}${stale}<div class="dm">
+  $('dBody').innerHTML = `${dmPicker()}${nm}${stale}${refused}<div class="dm">
     <div>
       <nav class="dm-crumbs" aria-label="Folder">${crumbs.map(([name, i], j) => j === crumbs.length - 1 ? `<b>${esc(name)}</b>` : `<button onclick="dmUp(${i})">${esc(name)}</button>›`).join('')}${DMV.viewOnly ? '<span class="dm-vo">View only</span>' : ''}</nav>
       <div class="dm-map" id="dmMap"></div>
@@ -1563,7 +1572,7 @@ if ('Notification' in window && Notification.permission === 'default') Notificat
 applyTheme(localStorage.getItem('devmon-theme') || 'auto');
 renderSide(null); route();
 tick(); setInterval(tick, 5000);
-loadSecurity().catch(() => {}); // an earlier scan or anything in quarantine
+if (PAGE !== 'security') loadSecurity().catch(() => {}); // an earlier scan or anything in quarantine (the Security page loads it itself)
 if (location.hash === '#settings') openSettings();
 loadCaches(); setInterval(loadCaches, 120000);
 loadSessions(); setInterval(loadSessions, 30000);

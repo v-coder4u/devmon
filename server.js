@@ -732,7 +732,7 @@ const FDA_SETTINGS = 'x-apple.systempreferences:com.apple.preference.security?Pr
 // Full Disk Access? macOS's own permission database can only be opened with it (trying never shows a prompt)
 function fdaGranted() {
   if (IS_LINUX) return true;
-  for (const f of [path.join(HOME, 'Library/Application Support/com.apple.TCC/TCC.db'), '/Library/Application Support/com.apple.TCC/TCC.db']) {
+  for (const f of _diskHooks.tccPaths()) {
     try { fs.closeSync(fs.openSync(f, 'r')); return true; } catch (e) { if (e.code === 'EPERM' || e.code === 'EACCES') return false; }
   }
   return null; // couldn't tell: behave as before
@@ -758,6 +758,7 @@ function diskAccess() {
     addTo: by.launchd || !by.app ? 'node' : 'app', brew: /\/Cellar\//.test(node) };
 }
 _diskHooks.fda = fdaGranted;
+_diskHooks.tccPaths = () => [path.join(HOME, 'Library/Application Support/com.apple.TCC/TCC.db'), '/Library/Application Support/com.apple.TCC/TCC.db'];
 _diskHooks.launchedBy = launchedBy;
 _diskHooks.devOf = (p) => { try { return fs.lstatSync(p).dev; } catch { return null; } };
 _diskHooks.mustAsk = () => diskAccess().needed;
@@ -783,7 +784,11 @@ async function scanHome(depth) {
     }
   }
   const results = new Array(jobs.length); let next = 0;
-  const worker = async () => { while (next < jobs.length) { const i = next++; const [p, d] = jobs[i]; const r = await _diskHooks.du(p, d); results[i] = DM.parseDu(r.out, p); } };
+  const refused = [];
+  const worker = async () => { while (next < jobs.length) { const i = next++; const [p, d] = jobs[i]; const r = await _diskHooks.du(p, d); results[i] = DM.parseDu(r.out, p);
+    // du couldn't read the folder itself (macOS refused it, or its permissions): say so instead of counting it as empty
+    // (macOS du: "du: /p: Permission denied"; GNU du: "du: cannot read directory '/p': Permission denied")
+    if (r.err && new RegExp(`^du: (?:cannot (?:read|open|access) directory )?'?${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'?: (Operation not permitted|Permission denied)$`, 'm').test(r.err)) refused.push(path.relative(DISK_HOME, p)); } };
   await Promise.all(Array.from({ length: Math.min(6, jobs.length) }, worker));
   const top = [], libKids = [];
   results.forEach((t, i) => (jobs[i][2] === 'lib' ? libKids : top).push(t));
@@ -794,7 +799,7 @@ async function scanHome(depth) {
   if (hasLib) top.push(finish({ name: 'Library', path: lib, size: libFiles + blocks(lib) + libKids.reduce((s, c) => s + c.size, 0), children: libKids }));
   // (folders sharing hard-linked files, like a pnpm store and its projects, each count them: they're measured apart)
   const tree = finish({ name: path.basename(DISK_HOME) || DISK_HOME, path: DISK_HOME, size: homeFiles + blocks(DISK_HOME) + top.reduce((s, c) => s + c.size, 0), children: top });
-  return { tree: decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx(), null), notMeasured: notMeasured.sort() };
+  return { tree: decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx(), null), notMeasured: notMeasured.sort(), refused: refused.sort() };
 }
 // ---- the last home map, kept on disk so the next visit (or a restart) shows it at once while a fresh one runs ----
 const DISK_CACHE_FILE = path.join(STATE_DIR, 'disk-home.json');
@@ -896,8 +901,8 @@ function scanDisk(dir = DISK_HOME, depth = 3, root) {
   DISK_SCAN.running = (async () => {
     try {
       DISK_SCAN.removed = new Set();
-      const [{ tree, notMeasured }, dk] = await Promise.all([scanHome(depth), disk()]);
-      DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME, root: DISK_HOME, viewOnly: false, notMeasured };
+      const [{ tree, notMeasured, refused }, dk] = await Promise.all([scanHome(depth), disk()]);
+      DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME, root: DISK_HOME, viewOnly: false, notMeasured, refused };
       for (const p of DISK_SCAN.removed) shrinkMap(p, null); // removed while it was being measured: don't bring it back
       DISK_SCAN.removed = null;
       saveDiskCache(DISK_SCAN.view);
@@ -1460,13 +1465,15 @@ const _sysHooks = {
         dnf: unit(dnf) === 'enabled' || unit(dnf5) === 'enabled' ? 'enabled' : unit(dnf) || unit(dnf5), ss: (await run('ss', ['-Htln'])).out };
     }
     // not set (macOS's default applies) is different from couldn't read
-    const d = async (k) => { const r = await run('defaults', ['read', '/Library/Preferences/com.apple.SoftwareUpdate', k]); return r.ok ? r.out.trim() : /does not exist/.test(r.err) ? null : SYSTEM.READ_FAILED; };
-    const [firewall, filevault, gatekeeper, sip, netstat] = await Promise.all([run('/usr/libexec/ApplicationFirewall/socketfilterfw', ['--getglobalstate']), run('fdesetup', ['status']),
-      run('spctl', ['--status']), run('csrutil', ['status']), run('netstat', ['-an', '-p', 'tcp'])]);
-    const keys = ['AutomaticCheckEnabled', 'AutomaticDownload', 'CriticalUpdateInstall', 'ConfigDataInstall'];
-    const vals = await Promise.all(keys.map(d));
-    return { firewall: outOf(firewall), filevault: outOf(filevault), gatekeeper: outOf(gatekeeper), sip: outOf(sip), netstat: netstat.out,
-      updates: fs.existsSync('/Library/Preferences/com.apple.SoftwareUpdate.plist') ? Object.fromEntries(keys.map((k, i) => [k, vals[i]])) : null };
+    const LOCAL = '/Library/Preferences/com.apple.SoftwareUpdate', MANAGED = '/Library/Managed Preferences/com.apple.SoftwareUpdate';
+    const d = async (domain, k) => { const r = await run('defaults', ['read', domain, k]); return r.ok ? r.out.trim() : /does not exist/.test(r.err) ? null : SYSTEM.READ_FAILED; };
+    const keys = ['AutomaticCheckEnabled', 'AutomaticDownload', 'CriticalUpdateInstall', 'ConfigDataInstall'], hasManaged = fs.existsSync(MANAGED + '.plist');
+    // everything at once: the status commands, the Mac's own update settings, and any an organisation manages
+    const [firewall, filevault, gatekeeper, sip, netstat, ...vals] = await Promise.all([run('/usr/libexec/ApplicationFirewall/socketfilterfw', ['--getglobalstate']), run('fdesetup', ['status']),
+      run('spctl', ['--status']), run('csrutil', ['status']), run('netstat', ['-an', '-p', 'tcp']), ...keys.map((k) => d(LOCAL, k)), ...(hasManaged ? keys.map((k) => d(MANAGED, k)) : [])]);
+    const local = fs.existsSync(LOCAL + '.plist') ? Object.fromEntries(keys.map((k, i) => [k, vals[i]])) : null;
+    const managed = hasManaged ? Object.fromEntries(keys.map((k, i) => [k, vals[keys.length + i]])) : null;
+    return { firewall: outOf(firewall), filevault: outOf(filevault), gatekeeper: outOf(gatekeeper), sip: outOf(sip), netstat: netstat.out, ...SYSTEM.mergeUpdates(managed, local) };
   },
   // `systemctl is-active` says "inactive" for a unit that doesn't exist too: only a loaded firewalld can be "off"
   readLinuxFirewalld: async (r = run) => {
@@ -1485,6 +1492,9 @@ function systemProtection() { // not async: a check already running is returned 
       const items = _sysHooks.platform === 'linux' ? SYSTEM.judgeLinux(r) : SYSTEM.judgeMac(r);
       SYSV.view = { scannedAt: Date.now(), items, toLookAt: SYSTEM.toLookAt(items) };
       return SYSV.view;
+    } catch (e) { // keep what was last seen, and say the check didn't finish
+      SYSV.view = { ...(SYSV.view || { items: [], toLookAt: 0, scannedAt: Date.now() }), error: `The last check didn't finish (${e.message || e}); showing the one before.` };
+      throw e;
     } finally { SYSV.running = null; }
   })();
   return SYSV.running;
@@ -2087,7 +2097,7 @@ function restartSelf() {
   // under launchd (KeepAlive) exiting is enough; otherwise start a fresh copy first
   if (!/devmon/.test(process.env.XPC_SERVICE_NAME || '') && !process.env.DEVMON_SUPERVISED) {
     const out = fs.openSync(path.join(LOG_DIR, 'server.log'), 'a');
-    spawn(process.execPath, [__filename], { detached: true, stdio: ['ignore', out, out], env: process.env }).unref();
+    spawn(process.execPath, [__filename], { detached: true, stdio: ['ignore', out, out], env: { ...process.env, DEVMON_RESTARTED: '1' } }).unref();
   }
   server.close(); setTimeout(() => process.exit(0), 200);
 }
@@ -2231,8 +2241,11 @@ function start() {
   let sampling = false;
   setInterval(async () => { if (sampling) return; sampling = true; try { await sample(); } catch (e) { console.error(e); } sampling = false; }, 5000);
   setTimeout(checkForUpdate, 15000).unref(); setInterval(checkForUpdate, 24 * 3600 * 1000).unref();
+  let tries = 0;
   server.on('error', (e) => {
     if (e.code !== 'EADDRINUSE') throw e;
+    // a copy started by restartSelf: the old one is still closing, so try again for a few seconds
+    if (process.env.DEVMON_RESTARTED && tries++ < 40) { setTimeout(() => server.listen(PORT, '127.0.0.1'), 250); return; }
     console.error(`DevMon: port ${PORT} is already in use${/devmon/.test(process.env.XPC_SERVICE_NAME || '') || process.env.DEVMON_SUPERVISED ? '' : ' (is DevMon already running? Open http://localhost:' + PORT + ')'}. Set another with PORT=… or "port" in ${CONFIG_FILE}.`);
     process.exit(1);
   });

@@ -174,3 +174,16 @@ test('demo serves running programs in the security view', { skip: !mac && 'macOS
   const v = await (await get(port, '/api/security')).json();
   assert.ok(v.programs.fine > 0 && v.programs.items.some((i) => i.level === 'high') && v.programs.items.some((i) => !i.mine));
 });
+
+test('leftover: a restarted copy waits for the old one to let go of the port', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort(), home = tempDir('restart');
+  const blocker = require('net').createServer().listen(port, '127.0.0.1');
+  await new Promise((r) => blocker.on('listening', r));
+  setTimeout(() => blocker.close(), 1200); // the old copy takes a moment to close
+  const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], { env: { ...process.env, PORT: String(port), DEVMON_HOME: home, DEVMON_RESTARTED: '1',
+    CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') }, stdio: 'ignore' });
+  children.push(child);
+  let up = false;
+  for (let i = 0; i < 60 && !up; i++) { await sleep(100); try { up = (await fetch(`http://127.0.0.1:${port}/api/stats`, { signal: AbortSignal.timeout(500) })).ok; } catch {} }
+  assert.equal(child.exitCode, null, 'still running'); assert.ok(up, 'answers once the port is free');
+});

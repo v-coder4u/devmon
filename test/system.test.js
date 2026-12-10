@@ -82,3 +82,15 @@ test('review: Linux rows never carry a macOS settings link', () => {
   const l = Y.judgeLinux({ ufw: 'ENABLED=no\n', ss: 'LISTEN 0 128 0.0.0.0:22 0.0.0.0:*\n' });
   assert.ok(l.every((c) => !c.url), JSON.stringify(l.map((c) => c.url)));
 });
+
+// ---------- leftovers ----------
+test('update settings your organisation manages win, and say who to ask', () => {
+  const local = { AutomaticCheckEnabled: '1', AutomaticDownload: '1', CriticalUpdateInstall: '1', ConfigDataInstall: '1' };
+  const r = Y.mergeUpdates({ ConfigDataInstall: '0' }, local);
+  assert.equal(r.updates.ConfigDataInstall, '0'); assert.deepEqual(r.updatesManaged, ['ConfigDataInstall']);
+  const l = Y.judgeMac({ ...MAC_OK, ...r });
+  assert.equal(state(l, 'security-updates'), 'off');
+  assert.match(l.find((c) => c.id === 'security-updates').how, /organisation|IT/);
+  assert.doesNotMatch(l.find((c) => c.id === 'software-updates').how || '', /organisation/);
+  assert.deepEqual(Y.mergeUpdates(null, local), { updates: local, updatesManaged: [] });
+});
