@@ -1,0 +1,83 @@
+// Disk map: turning `du` output into a tree, what kind each folder is, and what may be done to it.
+const test = require('node:test');
+const assert = require('node:assert');
+const { parseDu, prune, kindOf, actionFor, removeProblem } = require('../lib/disk-map.js');
+
+const ctx = {
+  home: '/Users/me', trash: '/Users/me/.Trash',
+  safe: ['/Users/me/.npm/_cacache'], projectCaches: ['.next/cache'],
+  running: ['/Users/me/code/shop/web'], own: ['/Users/me/.devmon'],
+};
+const H = (p) => '/Users/me/' + p;
+
+test('parseDu builds a sorted tree with a files-here remainder', () => {
+  const t = parseDu('100\t/Users/me/a/x\n300\t/Users/me/a/y\n500\t/Users/me/a\n600\t/Users/me\n', '/Users/me');
+  assert.equal(t.path, '/Users/me'); assert.equal(t.size, 600 * 1024);
+  const a = t.children.find((c) => c.name === 'a');
+  assert.equal(a.size, 500 * 1024);
+  assert.deepEqual(a.children.map((c) => c.name), ['y', 'x', 'Files here']);
+  const files = a.children[2];
+  assert.equal(files.size, 100 * 1024); assert.equal(files.files, true); assert.equal(files.path, '/Users/me/a');
+});
+
+test('parseDu handles paths with spaces and du error lines', () => {
+  const t = parseDu('du: /Users/me/Private: Operation not permitted\n40\t/Users/me/My Files\n50\t/Users/me\n', '/Users/me');
+  assert.deepEqual(t.children.map((c) => c.name), ['My Files', 'Files here']);
+});
+
+test('prune folds small children', () => {
+  const n = { name: 'r', path: '/r', size: 92, children: [50, 40, 1, 1].map((s, i) => ({ name: 'c' + i, path: '/r/c' + i, size: s, children: [] })) };
+  const p = prune(n, 5);
+  assert.equal(p.children.length, 3);
+  assert.deepEqual(p.children[2], { name: '2 smaller items', path: '/r', size: 2, small: true, children: [] });
+});
+
+test('kindOf classifies', () => {
+  const cases = {
+    [H('.Trash/x')]: 'trash', [H('Library/Developer/Xcode/DerivedData')]: 'xcode', [H('code/a/node_modules')]: 'deps',
+    [H('.npm/_cacache')]: 'cache', [H('Library/Caches/Foo')]: 'cache', [H('code/a/.next/cache')]: 'cache',
+    [H('code/a/target')]: 'build', [H('Movies/x')]: 'media', [H('Downloads/x.zip')]: 'docs',
+    '/Applications/X.app': 'apps', '/usr/local/lib': 'system', [H('Library/Mail')]: 'library', [H('code')]: 'other',
+    [H('Library/Containers/com.docker.docker')]: 'docker', [H('Applications/Y.app')]: 'apps',
+  };
+  for (const [p, kind] of Object.entries(cases)) assert.equal(kindOf(p, ctx), kind, p);
+});
+
+test('actionFor matches the spec table', () => {
+  const node = (p, extra) => ({ path: p, name: p.split('/').pop(), size: 1, children: [], ...extra });
+  const cases = [
+    [H('.npm/_cacache'), 'delete'], [H('code/a/node_modules'), 'delete'], [H('Library/Developer/Xcode/DerivedData'), 'delete'],
+    [H('Downloads/x.zip'), 'trash'], [H('Downloads'), null], [H('.Trash'), 'empty-trash'], [H('.Trash/x'), null],
+    [H('Library/Developer/CoreSimulator/Devices'), 'simctl'], ['/Applications/X.app', null], ['/Users/me', null],
+    [H('Library/Containers/com.docker.docker'), null],
+  ];
+  for (const [p, want] of cases) assert.equal(actionFor(node(p), ctx), want, p);
+  assert.equal(actionFor(node(H('code'), { small: true }), ctx), null, 'small');
+  assert.equal(actionFor(node(H('code'), { files: true }), ctx), null, 'files here');
+});
+
+test('removeProblem refuses unsafe paths', () => {
+  const refused = [
+    ['', 'trash'], ['relative/x', 'trash'], ['/Users/me/a/../b', 'trash'], ['/Users/me/a/', 'trash'], ['/Users/me', 'trash'],
+    ['/Users/me/Documents', 'trash'], ['/Users/other/x', 'trash'], ['/etc/hosts', 'trash'], ['/Users/me/.devmon/config.json', 'trash'],
+    ['/Users/me/Downloads/x.zip', 'delete'], ['/Users/me/code/shop/web/node_modules', 'delete'], ['/Users/me/x/y', 'rm-rf'],
+    ['/Users/me/Downloads', 'empty-trash'],
+  ];
+  for (const [p, a] of refused) assert.ok(removeProblem(p, a, ctx), `${a} ${p} should be refused`);
+  assert.match(removeProblem('/Users/me/code/shop/web/node_modules', 'delete', ctx), /Stop/);
+  for (const [p, a] of [['/Users/me/Downloads/x.zip', 'trash'], ['/Users/me/code/other/node_modules', 'delete'], ['/Users/me/.Trash', 'empty-trash']])
+    assert.equal(removeProblem(p, a, ctx), null, `${a} ${p} should be allowed`);
+});
+
+test('removeProblem refuses a symlink that leads out of home', (t) => {
+  const fs = require('fs'), os = require('os'), path = require('path');
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dm-home-')));
+  const outside = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dm-out-')));
+  t.after(() => { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); });
+  fs.mkdirSync(path.join(home, 'Downloads'));
+  fs.symlinkSync(outside, path.join(home, 'Downloads', 'link'));
+  const c = { ...ctx, home, trash: path.join(home, '.Trash'), own: [] };
+  assert.equal(removeProblem(path.join(home, 'Downloads', 'link'), 'trash', c), null, 'moving the link itself is fine');
+  fs.symlinkSync(outside, path.join(home, 'away'));
+  assert.ok(removeProblem(path.join(home, 'away', 'file'), 'trash', c), 'a path through a link out of home is refused');
+});
