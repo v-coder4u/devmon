@@ -78,7 +78,7 @@ function demoSecurity() {
       it({ id: 'c9'.repeat(20), kind: 'cron', label: '0 9 * * 1 /opt/homebrew/bin/brew update', file: 'crontab', line: 1, command: '/opt/homebrew/bin/brew update' }),
       it({ id: 'd0'.repeat(20), kind: 'launchagent', label: 'local.devmon.server', file: `${A}/local.devmon.server.plist`, command: `/opt/homebrew/bin/node ${H}/.devmon/app/server.js`, own: true }),
     ],
-    afterLink: { scannedAt: Date.now() - 3 * MIN, toLookAt: 3, notChecked: ['Safari and Firefox extensions', 'profiles installed for the whole Mac (listing them needs an administrator)'],
+    afterLink: { scannedAt: Date.now(), toLookAt: 3, failed: 0, notChecked: ['Safari and Firefox extensions', 'profiles installed for the whole Mac (listing them needs an administrator)'],
       groups: { extensions: 'Browser extensions', notifications: 'Notifications', downloads: 'Recent downloads', history: 'Commands you ran', network: 'Network settings', profiles: 'Configuration profiles' },
       items: [
         { id: 'link:demo1', group: 'downloads', level: 'high', label: 'Flash-Player-Update.command', file: `${H}/Downloads/Flash-Player-Update.command`, trash: true, trusted: false,
@@ -92,7 +92,7 @@ function demoSecurity() {
           how: "In Google Chrome: Settings → Privacy and security → Site settings → Notifications, and remove sites you don't know." },
         { id: 'link:demo4', group: 'extensions', level: 'info', label: 'Grammar Helper (Google Chrome)', trusted: false, why: ['can read and change every site you visit, including what you type'], how: "In Google Chrome, open the menu → Extensions → Manage extensions, and remove \"Grammar Helper\" if you don't know it." },
       ] },
-    system: { scannedAt: Date.now() - 3 * MIN, toLookAt: 1, items: [
+    system: { scannedAt: Date.now(), toLookAt: 1, items: [
       { id: 'firewall', name: 'Firewall', state: 'off', why: "blocks other computers on the network from connecting to programs you didn't allow", how: 'System Settings → Network → Firewall: turn it on', url: 'x-apple.systempreferences:com.apple.Network-Settings.extension' },
       { id: 'filevault', name: 'FileVault', state: 'on', why: "encrypts the disk, so a lost or stolen Mac doesn't give away your files and keys", how: '' },
       { id: 'gatekeeper', name: 'Gatekeeper', state: 'on', why: 'only opens apps from the App Store or identified developers unless you say otherwise', how: '' },

@@ -89,3 +89,42 @@ test('on Linux it reads what exists there and skips the macOS-only checks', asyn
   assert.ok(!v.items.some((i) => i.group === 'profiles'), 'no macOS profiles on Linux');
   assert.ok(!v.items.some((i) => /Web proxy|DNS/.test(i.label)));
 });
+
+// ---------- final review ----------
+test('review: one broken extension or unreadable file never blinds the rest of the scan', async (t) => {
+  w(`${CH}/Extensions/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee/1.0_0/manifest.json`, { name: 'Broken', version: '1', permissions: {}, content_scripts: 'x' });
+  const sp = path.join(HOME, CH, 'Secure Preferences'), j = JSON.parse(fs.readFileSync(sp, 'utf8'));
+  j.extensions.settings.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee = { location: 4, state: 1 }; fs.writeFileSync(sp, JSON.stringify(j));
+  const hostsWas = H.hosts; H.hosts = () => { throw new Error('EACCES'); }; t.after(() => { H.hosts = hostsWas; });
+  const v = await m.afterLinkScan();
+  assert.ok(v.items.some((i) => /Search Booster/.test(i.label)), 'other extensions still checked');
+  assert.ok(v.notChecked.some((n) => /hosts/i.test(n)), 'the part that failed is named');
+});
+
+test('review: a download unzipped today with an old date is still checked, offline, and never with spctl', async (t) => {
+  const calls = [], was = H.run;
+  H.run = async (cmd, args) => { calls.push(cmd); if (cmd === 'codesign') return args[0] === '-dvv' ? { ok: false, out: '', err: 'code object is not signed at all' } : { ok: false, out: '', err: 'not signed' }; return was(cmd, args); };
+  t.after(() => { H.run = was; });
+  const app = path.join(HOME, 'Downloads/Cracked.app'); fs.mkdirSync(app, { recursive: true });
+  const old = (Date.now() - 400 * DAY) / 1000; fs.utimesSync(app, old, old); // Archive Utility keeps the zip's dates
+  const v = await m.afterLinkScan();
+  assert.ok(v.items.some((i) => i.label === 'Cracked.app' && i.level === 'medium'), v.items.map((i) => i.label).join());
+  assert.ok(!calls.includes('spctl'), 'spctl can ask Apple online');
+});
+
+test('review: Move to Trash refuses a download that changed since the scan', async () => {
+  const f = w('Downloads/Again.command', 'echo 1');
+  const it = (await m.afterLinkScan()).items.find((i) => i.label === 'Again.command');
+  fs.writeFileSync(f, 'echo 2 — replaced'); const later = (Date.now() + 5000) / 1000; fs.utimesSync(f, later, later);
+  const r = await m.trashLinkItem(it.id);
+  assert.equal(r.ok, false); assert.ok(fs.existsSync(f));
+});
+
+test("real Mac: extensions Chrome installs itself (Google Docs Offline) are part of the browser", async () => {
+  const sp = path.join(HOME, CH, 'Secure Preferences'), j = JSON.parse(fs.readFileSync(sp, 'utf8'));
+  j.extensions.settings.ghbmnnjooekpmoecnnnilnnbdlolhkhi = { location: 6, from_webstore: true, was_installed_by_default: true, state: 1 };
+  fs.writeFileSync(sp, JSON.stringify(j));
+  w(`${CH}/Extensions/ghbmnnjooekpmoecnnnilnnbdlolhkhi/1.0_0/manifest.json`, { name: 'Google Docs Offline', version: '1.0', content_scripts: [{ matches: ['https://docs.google.com/*'] }] });
+  const v = await m.afterLinkScan();
+  assert.ok(!v.items.some((i) => /Docs Offline/.test(i.label)));
+});
