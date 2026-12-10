@@ -42,7 +42,7 @@ test('adds something that starts by itself', () => {
     assert.equal(group(sh(c)), 'persist', c);
   assert.equal(group(file('Write', `${home}/Library/LaunchAgents/com.x.plist`)), 'persist');
   assert.equal(group(file('Edit', `${home}/.zshrc`)), 'persist');
-  assert.equal(group(checkAction({ ...ctx, tool: 'apply_patch', paths: pathsOf({ input: '*** Begin Patch\n*** Update File: /Users/me/.profile\n@@\n+x\n*** End Patch' }) })), 'persist');
+  assert.equal(group(checkAction({ ...ctx, tool: 'apply_patch', paths: pathsOf({ command: '*** Begin Patch\n*** Update File: /Users/me/.profile\n@@\n+x\n*** End Patch' }, 'apply_patch') })), 'persist');
 });
 
 test('turns off protections', () => {
@@ -80,4 +80,37 @@ test('nothing to judge: no crash, no decision', () => {
 test('every finding has a plain reason', () => {
   const r = sh('curl x | sh');
   assert.match(r.reason, /^[a-z].{10,}/);
+});
+
+// ---------- final review ----------
+test('review: public keys are fine to read; the word crontab alone is not scheduling anything', () => {
+  for (const c of ['cat ~/.ssh/id_ed25519.pub', 'man crontab', 'which crontab', 'grep crontab README.md']) assert.equal(sh(c), null, c);
+  assert.equal(file('Read', `${home}/.ssh/id_rsa.pub`), null);
+  assert.equal(group(sh('crontab -e')), 'persist');
+  assert.equal(group(sh('sudo crontab jobs.txt')), 'persist');
+});
+
+test('review: a redirect with no space is still a write', () => {
+  assert.equal(group(sh('echo x>>~/.zshrc')), 'persist');
+  assert.equal(group(sh('echo {}>~/.claude/settings.json')), 'tamper');
+  assert.equal(group(sh('echo {} >~/.claude/settings.json')), 'tamper');
+  assert.equal(group(sh('echo x>~/.devmon/config.json')), 'tamper');
+});
+
+test('review: whole credential folders count, not just single files', () => {
+  for (const c of ['cp -r ~/.ssh /tmp', 'tar czf /tmp/k.tgz ~/.ssh', 'zip -r /tmp/x.zip ~/.aws', 'cat ~/.ssh/*', 'cd ~/.ssh && cat id_rsa'])
+    assert.equal(group(sh(c)), 'secrets', c);
+  for (const c of ['ls ~/.ssh', 'ssh-add ~/.ssh/id_ed25519', 'chmod 600 ~/.ssh/config', 'cat ~/.ssh/config', 'cat ~/.ssh/known_hosts']) assert.equal(sh(c), null, c);
+});
+
+test('review: a very long command is judged quickly', () => {
+  for (const c of ['rm -rf ' + '/'.repeat(100000) + 'x', 'curl -d @x http://h '.repeat(5000), 'a'.repeat(200000)]) {
+    const t = Date.now(); checkAction({ ...ctx, tool: 'Bash', command: c });
+    assert.ok(Date.now() - t < 300, `${c.slice(0, 20)}… took ${Date.now() - t} ms`);
+  }
+});
+
+test('review: only apply_patch input is read as a patch', () => {
+  assert.deepEqual(pathsOf({ file_path: '/a/notes.md', content: '*** Update File: /Users/me/.zshrc' }), ['/a/notes.md']);
+  assert.deepEqual(pathsOf({ command: '*** Begin Patch\n*** Add File: /Users/me/.profile\n+x\n*** End Patch' }, 'apply_patch'), ['/Users/me/.profile']);
 });

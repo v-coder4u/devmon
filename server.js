@@ -1470,8 +1470,9 @@ function customHeavy() {
 // agent would add it itself. Only the command or the path is kept, never a file's contents.
 function securityDecision(body, agent) {
   if (config.guardSecurity === false || !body || typeof body.tool_input !== 'object' || !body.tool_input) return null;
-  const ti = body.tool_input, paths = AGENT_SEC.pathsOf(ti);
-  const command = typeof ti.command === 'string' ? ti.command : typeof ti.cmd === 'string' ? ti.cmd : '';
+  const ti = body.tool_input, tool = body.tool_name, paths = AGENT_SEC.pathsOf(ti, tool);
+  // only a shell tool's command is a command line; Codex puts apply_patch's whole patch in `command` too
+  const command = isShellTool(tool) ? (typeof ti.command === 'string' ? ti.command : typeof ti.cmd === 'string' ? ti.cmd : '') : '';
   const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, home: SEC_HOME, port: PORT, stateDir: STATE_DIR });
   if (!r) return null;
   const ask = agent === 'claude';
@@ -1485,6 +1486,8 @@ function securityDecision(body, agent) {
     ...(agent === 'codex' ? {} : { systemMessage: `DevMon: ${ask ? 'asking about' : 'held back'} something that ${r.reason}` }) };
 }
 const READ_TOOLS = /^(Read|read_file|read_many_files|NotebookRead)$/;
+// Bash (Claude, Codex), run_shell_command (Gemini); no tool name = `devmon guard` or an older hook that only sent commands
+const isShellTool = (tool) => !tool || /^(Bash|run_shell_command|shell|exec_command|local_shell)$/.test(tool);
 const blockedList = () => BLOCKED.slice(-10).reverse();
 // the page's on/off switches (POST /api/settings); the full Settings form goes through saveSettings
 function applyQuickSettings(b) {
@@ -1493,7 +1496,7 @@ function applyQuickSettings(b) {
 }
 function preToolDecision(body, pid, agent = 'claude') {
   const sec = securityDecision(body, agent); if (sec) return sec;
-  const s = snap; if (!s || !config.guardClaude) return null;
+  const s = snap; if (!s || !config.guardClaude || !isShellTool(body && body.tool_name)) return null; // file reads/edits never start builds
   const cmd = commandOf(body);
   if (/DEVMON_FORCE=1/.test(cmd)) return null;
   const hit = [...customHeavy(), ...HEAVY].find(([re]) => re.test(cmd));
