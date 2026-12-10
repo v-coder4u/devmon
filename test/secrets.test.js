@@ -74,3 +74,11 @@ test('a private key counts only with its body, not the header on its own', () =>
   assert.equal(S.findSecrets(`  "private_key": "${H}\\n${body}\\n-----END",`).length, 1, 'a key inside JSON with \\n');
   assert.equal(S.findSecrets(`${H}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,AB12\n\n${body}\n`).length, 1, 'an encrypted PEM');
 });
+
+// ---------- final review ----------
+test('review: many private-key headers on long lines are judged quickly', () => {
+  const H = j('-----BEGIN ', 'PRIVATE KEY-----');
+  for (const t of [H.repeat(36000), Array.from({ length: 5 }, () => H.repeat(7000)).join('\n')]) {
+    const s = Date.now(); S.findSecrets(t); assert.ok(Date.now() - s < 300, `took ${Date.now() - s} ms`);
+  }
+});

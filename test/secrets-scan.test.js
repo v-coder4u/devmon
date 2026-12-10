@@ -135,3 +135,61 @@ test('real-world: projects you never committed to, node_modules and Firebase con
     assert.equal(v.secrets.repos, 1); assert.equal(v.secrets.skipped, 1);
   } finally { server._secretHooks.myEmail = async () => ''; }
 });
+
+// ---------- final review ----------
+test('review: a .gitignore that is a symlink is never written through', async () => {
+  setup();
+  const target = path.join(outside, 'zshrc'); fs.writeFileSync(target, 'export A=1\n');
+  fs.rmSync(path.join(repo, '.gitignore')); fs.symlinkSync(target, path.join(repo, '.gitignore'));
+  const v = await server.secretsScan();
+  const r = await server.ignoreSecret(find(v, 'env-unignored', '/.env').id);
+  assert.equal(r.ok, false); assert.match(r.msg, /link/);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'export A=1\n');
+});
+
+test('review: odd folder names get a .gitignore line that really matches, or none', async () => {
+  setup();
+  put('code/app/a[1]/.env', 'X=1\n', 0o600);
+  let v = await server.secretsScan();
+  assert.equal((await server.ignoreSecret(find(v, 'env-unignored', 'a[1]/.env').id)).ok, true);
+  server.clearSecrets(); v = await server.secretsScan();
+  assert.ok(!find(v, 'env-unignored', 'a[1]/.env'), 'git now ignores it');
+});
+
+test('review: a pipe in ~/.ssh does not hang the scan', async () => {
+  setup();
+  execFileSync('mkfifo', [path.join(home, '.ssh', 'agent.fifo')]);
+  // a blocked read would freeze this very process, so the scan runs in a child with a time limit
+  const script = `require(${JSON.stringify(require.resolve('./helpers'))}).loadServer('fifo').secretsScan().then((v) => { console.log('done ' + v.secrets.items.length); process.exit(0); });`;
+  const out = execFileSync(process.execPath, ['-e', script], { env: { ...process.env, DEVMON_SEC_HOME: home }, timeout: 8000, killSignal: 'SIGKILL', encoding: 'utf8' });
+  assert.match(out, /^done \d+/m);
+});
+
+test('review: projects inside a home folder that is itself a git repo are still checked', async () => {
+  setup();
+  execFileSync('git', ['-C', home, 'init', '-q']);
+  const v = await server.secretsScan();
+  assert.ok(find(v, 'committed', 'code/app/config.js'));
+  assert.equal(v.secrets.repos, 2);
+});
+
+test("review: a project you commit to with that project's own email counts as yours", async () => {
+  setup();
+  const work = path.join(home, 'code', 'work');
+  const g = (...a) => execFileSync('git', ['-C', work, ...a], { stdio: 'pipe' });
+  fs.mkdirSync(work, { recursive: true }); g('init', '-q'); g('config', 'user.email', 'me@work.example'); g('config', 'user.name', 'Me');
+  put('code/work/k.js', `const k = '${AWS}';\n`); g('add', '-A'); g('commit', '-qm', 'x');
+  server._secretHooks.myEmail = async () => 'me@home.example';
+  try { const v = await server.secretsScan(); assert.ok(find(v, 'committed', 'code/work/k.js')); }
+  finally { server._secretHooks.myEmail = async () => ''; }
+});
+
+test('review: without git, the card says projects were not checked', async () => {
+  setup();
+  server._secretHooks.hasGit = async () => false;
+  try {
+    const v = await server.secretsScan();
+    assert.equal(v.secrets.repos, 0); assert.match(v.secrets.note, /git isn't installed/);
+    assert.ok(find(v, 'readable', '/.ssh/id_ed25519'), 'key files are still checked');
+  } finally { delete server._secretHooks.hasGit; }
+});

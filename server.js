@@ -1164,13 +1164,19 @@ let SECRETS_V = { view: null, running: null };
 // "your projects": no commits yet, or at least one commit by you (git's user.email). Clones of other people's code
 // (an SDK, a course repo) hold their own test keys and would bury what matters.
 const _secretHooks = { myEmail: async () => (await run('git', ['config', '--global', 'user.email'])).out.trim() };
-async function ownedRepo(repo, email) {
-  if (!email) return true;
+// git present? (on macOS without the Command Line Tools, /usr/bin/git is a stub that opens an install dialog)
+const defaultHasGit = async () => (process.platform !== 'darwin' || (await run('xcode-select', ['-p'])).ok) && (await run('git', ['--version'])).ok;
+async function ownedRepo(repo, globalEmail) {
+  // the project's own email counts too (set in the repo, or through includeIf for work folders)
+  const emails = [...new Set([globalEmail, (await run('git', ['-C', repo, 'config', 'user.email'])).out.trim()].filter(Boolean))];
+  if (!emails.length) return true;
   const any = await run('git', ['-C', repo, 'log', '-1', '--format=%H'], 30000);
   if (!any.ok || !any.out.trim()) return true;
-  const mine = await run('git', ['-C', repo, 'log', '-1', '--format=%H', '--fixed-strings', `--author=${email}`], 30000);
-  return !!mine.out.trim();
+  for (const e of emails) if ((await run('git', ['-C', repo, 'log', '-1', '--format=%H', '--fixed-strings', `--author=${e}`], 30000)).out.trim()) return true;
+  return false;
 }
+// read a small regular file (never a pipe, socket or device, which could block forever)
+const readSmall = (f, enc, max = 1024 * 1024) => { try { const st = fs.lstatSync(f); return st.isFile() && st.size <= max ? fs.readFileSync(f, enc) : null; } catch { return null; } };
 const PUBLIC_KEY_FILES = new Set(['google-services.json', 'GoogleService-Info.plist', 'firebase.json', 'firebaseConfig.js']); // Firebase client keys are public by design
 const clearSecrets = () => { SECRETS_V.view = null; };
 const secretsRoot = () => config.secretsRoot || SEC_HOME;
@@ -1181,7 +1187,7 @@ function findRepos(root) {
   const out = [];
   const walk = (d, depth) => {
     let ents; try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
-    if (ents.some((e) => e.name === '.git')) { out.push(d); return; }
+    if (ents.some((e) => e.name === '.git')) out.push(d); // and keep looking inside: home may itself be a (dotfiles) repo
     if (depth >= 4) return;
     for (const e of ents) if (e.isDirectory() && !e.name.startsWith('.') && !SKIP_DIRS.has(e.name)) walk(path.join(d, e.name), depth + 1);
   };
@@ -1199,11 +1205,13 @@ function secretsScan() { // not async: a scan already running is returned as is
   SECRETS_V.running = (async () => {
     try {
       const items = [], trusted = trustedIds(); let files = 0, capped = false;
-      const found_ = findRepos(secretsRoot()), email = await _secretHooks.myEmail().catch(() => '');
+      const gitOk = await (_secretHooks.hasGit || defaultHasGit)().catch(() => false);
+      const found_ = gitOk ? findRepos(secretsRoot()) : [], email = gitOk ? await _secretHooks.myEmail().catch(() => '') : '';
       const repos = []; for (const r of found_) if (await ownedRepo(r, email)) repos.push(r);
       const envPerm = new Set();
       for (const repo of repos) {
-        const tracked = await gitList(repo), untracked = await gitList(repo, ['--others', '--exclude-standard']);
+        // untracked: only .env files are of interest, so git is asked for just those (a home-folder repo has a lot)
+        const tracked = await gitList(repo), untracked = await gitList(repo, ['--others', '--exclude-standard', '--', ':(glob)**/.env', ':(glob)**/.env.*']);
         for (const rel of tracked) {
           if (++files > MAX_FILES) { capped = true; break; }
           if (files % 200 === 0) await breathe();
@@ -1241,14 +1249,14 @@ function secretsScan() { // not async: a scan already running is returned as is
       readable(ssh, 'your SSH folder holds your private keys', true);
       for (const n of (() => { try { return fs.readdirSync(ssh); } catch { return []; } })()) {
         const f = path.join(ssh, n); if (n.endsWith('.pub')) continue;
-        let head = ''; try { head = fs.readFileSync(f, 'latin1').slice(0, 200); } catch { continue; }
+        const head = (readSmall(f, 'latin1') || '').slice(0, 200);
         if (/PRIVATE KEY-----/.test(head)) readable(f, 'this is a private SSH key');
       }
       const creds = [['.aws/credentials', null, 'this file holds your AWS keys'], ['.netrc', null, 'this file holds logins'], ['.git-credentials', null, 'this file holds git passwords or tokens'],
         ['.pgpass', null, 'this file holds database passwords'], ['.npmrc', /_authToken|_auth\s*=/, 'this file holds an npm token'], ['.docker/config.json', /"auth"\s*:/, 'this file holds registry logins']];
-      for (const [rel, needs, why] of creds) { const f = path.join(SEC_HOME, rel); if (needs) { try { if (!needs.test(fs.readFileSync(f, 'utf8'))) continue; } catch { continue; } } readable(f, why); }
+      for (const [rel, needs, why] of creds) { const f = path.join(SEC_HOME, rel); if (needs && !needs.test(readSmall(f, 'utf8') || '')) continue; readable(f, why); }
       for (const rel of ['.zsh_history', '.bash_history', '.local/share/fish/fish_history']) {
-        const f = path.join(SEC_HOME, rel); let t; try { t = fs.readFileSync(f, 'latin1'); } catch { continue; }
+        const f = path.join(SEC_HOME, rel), t = readSmall(f, 'latin1', 50 * 1024 * 1024); if (t == null) continue;
         const found = SECRETS.findSecrets(t);
         if (found.length) items.push(secretItem('history', f, { keys: keysOf(found), level: 'medium',
           reasons: [`your shell history has ${found.length > 1 ? `${found.length} keys` : 'a key'} in it: delete ${found.length > 1 ? 'those lines' : 'that line'} (with the shell closed), then replace the key`] }));
@@ -1257,7 +1265,7 @@ function secretsScan() { // not async: a scan already running is returned as is
       const order = { high: 0, medium: 1 };
       items.sort((a, b) => order[a.level] - order[b.level] || a.shortFile.localeCompare(b.shortFile));
       const skipped = found_.length - repos.length;
-      SECRETS_V.view = { scannedAt: Date.now(), items, repos: repos.length, skipped, files, root: secShort(secretsRoot()), note: capped ? `Stopped after ${MAX_FILES} files; set a smaller projects folder in Settings to check the rest.` : '' };
+      SECRETS_V.view = { scannedAt: Date.now(), items, repos: repos.length, skipped, files, root: secShort(secretsRoot()), note: !gitOk ? "git isn't installed, so your projects weren't checked (key files and shell history were)." : capped ? `Stopped after ${MAX_FILES} files; set a smaller projects folder in Settings to check the rest.` : '' };
       return securityView();
     } finally { SECRETS_V.running = null; }
   })();
@@ -1276,9 +1284,18 @@ async function fixSecret(id) {
 async function ignoreSecret(id) {
   const it = secretIn(id);
   if (!it || !/^env-/.test(it.type)) return { ok: false, msg: 'That is not in the latest scan. Scan again.' };
-  const gi = path.join(it.repo, '.gitignore'), line = '/' + it.rel.split(path.sep).join('/');
-  let cur = ''; try { cur = fs.readFileSync(gi, 'utf8'); } catch {}
-  if (!cur.split(/\r?\n/).includes(line)) fs.writeFileSync(gi, cur + (cur && !cur.endsWith('\n') ? '\n' : '') + `# added by DevMon\n${line}\n`);
+  if (/[\r\n]/.test(it.rel)) return { ok: false, msg: 'That path has a line break in it, which a .gitignore line cannot hold.' };
+  // a gitignore pattern: [ ] * ? \ and a trailing space are special, so they are escaped to match only this file
+  const line = '/' + it.rel.split(path.sep).join('/').replace(/[[\]*?\\]/g, '\\$&').replace(/ $/, '\\ ');
+  const gi = path.join(it.repo, '.gitignore');
+  let st = null; try { st = fs.lstatSync(gi); } catch {}
+  try { if (!fs.lstatSync(it.repo).isDirectory()) throw 0; } catch { return { ok: false, msg: `${secShort(it.repo)} is gone or changed. Scan again.` }; }
+  if (st && !st.isFile()) return { ok: false, msg: `${secShort(gi)} is a link to another file, so DevMon won't write through it. Add this line yourself: ${line}` };
+  const cur = st ? fs.readFileSync(gi, 'utf8') : '';
+  if (!cur.split(/\r?\n/).includes(line)) {
+    const fd = fs.openSync(gi, fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW, 0o644);
+    try { fs.writeSync(fd, (cur && !cur.endsWith('\n') ? '\n' : '') + `# added by DevMon\n${line}\n`); } finally { fs.closeSync(fd); }
+  }
   if (it.type === 'env-unignored') SECRETS_V.view.items = SECRETS_V.view.items.filter((i) => i.id !== id);
   return { ok: true, msg: it.type === 'env-tracked' ? `Added ${line} to .gitignore. git still tracks it until you run: ${it.command}` : `Added ${line} to ${secShort(gi)}.` };
 }
