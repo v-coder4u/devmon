@@ -6,7 +6,7 @@ const os = require('os');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execFile, spawn } = require('child_process');
+const { execFile, execFileSync, spawn } = require('child_process');
 const IS_LINUX = process.platform === 'linux';
 // Linux counterparts of the macOS readings below
 const LINUX = require('./lib/linux.js');
@@ -723,7 +723,9 @@ async function duTree(dir, depth, root) {
 // macOS asks separately for each of these (and, for Containers, once per app: hundreds of prompts) unless the program
 // reading them has Full Disk Access. Without it, the home map skips them and says so, and the page explains how to
 // grant access once. Only the real home folder is protected this way (tests use a temporary one).
-const TCC_FOLDERS = new Set(['Desktop', 'Documents', 'Downloads', 'Pictures', 'Music', 'Library/Mobile Documents', 'Library/CloudStorage', 'Library/Containers',
+// (Pictures and Music themselves don't ask: only the Photos and Music libraries inside them are protected, and those
+// refuse quietly, so the rest of those folders is still measured.)
+const TCC_FOLDERS = new Set(['Desktop', 'Documents', 'Downloads', 'Library/Mobile Documents', 'Library/CloudStorage', 'Library/Containers',
   'Library/Group Containers', 'Library/Mail', 'Library/Messages', 'Library/Safari', 'Library/Calendars', 'Library/Reminders', 'Library/Cookies', 'Library/HomeKit',
   'Library/Suggestions', 'Library/Biome', 'Library/Photos', 'Library/Accounts', 'Library/IdentityServices']);
 const FDA_SETTINGS = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles';
@@ -735,25 +737,49 @@ function fdaGranted() {
   }
   return null; // couldn't tell: behave as before
 }
-const diskAccess = () => ({ needed: !IS_LINUX && DISK_HOME === HOME && fdaGranted() === false, node: (() => { try { return fs.realpathSync(process.execPath); } catch { return process.execPath; } })(), settingsUrl: FDA_SETTINGS });
+// Who macOS asks about: the app that started DevMon. At login (the LaunchAgent) that's Node itself; started from a
+// terminal it's the terminal app (Terminal, iTerm, VS Code…), and giving Node access would change nothing.
+let LAUNCHED_BY = null;
+function launchedBy() {
+  if (LAUNCHED_BY) return LAUNCHED_BY;
+  if (/^local\.devmon\./.test(process.env.XPC_SERVICE_NAME || '')) return (LAUNCHED_BY = { launchd: true, app: null });
+  let pid = process.ppid, app = null;
+  for (let i = 0; i < 20 && pid > 1 && !app; i++) {
+    let line = ''; try { line = execFileSync('ps', ['-o', 'ppid=,comm=', '-p', String(pid)], { encoding: 'utf8' }).trim(); } catch { break; }
+    const m = line.match(/^(\d+)\s+(.*)$/); if (!m) break;
+    app = (m[2].match(/\/([^/]+)\.app\/Contents\//) || [])[1] || null; pid = +m[1];
+  }
+  return (LAUNCHED_BY = { launchd: false, app });
+}
+function diskAccess() {
+  const granted = IS_LINUX ? true : _diskHooks.fda(), by = _diskHooks.launchedBy();
+  const node = (() => { try { return fs.realpathSync(process.execPath); } catch { return process.execPath; } })();
+  return { granted, needed: !IS_LINUX && DISK_HOME === HOME && granted === false, node, settingsUrl: FDA_SETTINGS, launchd: by.launchd, app: by.app,
+    addTo: by.launchd || !by.app ? 'node' : 'app', brew: /\/Cellar\//.test(node) };
+}
+_diskHooks.fda = fdaGranted;
+_diskHooks.launchedBy = launchedBy;
+_diskHooks.devOf = (p) => { try { return fs.lstatSync(p).dev; } catch { return null; } };
 _diskHooks.mustAsk = () => diskAccess().needed;
 // The home folder, measured a top-level folder at a time (and Library a folder at a time), a few at once: about twice
 // as fast as one du over everything, and it can leave out what macOS protects.
 async function scanHome(depth) {
   const skip = _diskHooks.mustAsk() ? TCC_FOLDERS : new Set(), notMeasured = [];
   const jobs = []; let homeFiles = 0, libFiles = 0; const lib = path.join(DISK_HOME, 'Library'); let hasLib = false;
+  const homeDev = _diskHooks.devOf(DISK_HOME), sameDisk = (p) => _diskHooks.devOf(p) === homeDev; // like du -x: another disk mounted in home isn't home
   const ents = (d) => { try { return fs.readdirSync(d, { withFileTypes: true }); } catch { return []; } };
   const blocks = (p) => { try { return fs.lstatSync(p).blocks * 512; } catch { return 0; } };
   for (const e of ents(DISK_HOME)) {
     const p = path.join(DISK_HOME, e.name);
     if (skip.has(e.name)) { notMeasured.push(e.name); continue; }
     if (!e.isDirectory()) { homeFiles += blocks(p); continue; }
+    if (!sameDisk(p)) continue;
     if (e.name !== 'Library' || IS_LINUX) { jobs.push([p, Math.max(0, depth - 1), 'home']); continue; }
     hasLib = true;
     for (const l of ents(lib)) {
       const lp = path.join(lib, l.name), rel = 'Library/' + l.name;
       if (skip.has(rel)) { notMeasured.push(rel); continue; }
-      if (l.isDirectory()) jobs.push([lp, Math.max(0, depth - 2), 'lib']); else libFiles += blocks(lp);
+      if (l.isDirectory()) { if (sameDisk(lp)) jobs.push([lp, Math.max(0, depth - 2), 'lib']); } else libFiles += blocks(lp);
     }
   }
   const results = new Array(jobs.length); let next = 0;
@@ -761,21 +787,36 @@ async function scanHome(depth) {
   await Promise.all(Array.from({ length: Math.min(6, jobs.length) }, worker));
   const top = [], libKids = [];
   results.forEach((t, i) => (jobs[i][2] === 'lib' ? libKids : top).push(t));
-  if (hasLib) top.push({ name: 'Library', path: lib, size: libFiles + blocks(lib) + libKids.reduce((s, c) => s + c.size, 0), children: libKids });
-  const tree = { name: path.basename(DISK_HOME) || DISK_HOME, path: DISK_HOME, size: homeFiles + blocks(DISK_HOME) + top.reduce((s, c) => s + c.size, 0), children: top };
+  // as parseDu does for a single du: what's left over is files sitting right there, and blocks go largest first
+  const finish = (n) => { const rest = n.size - n.children.reduce((s, c) => s + c.size, 0);
+    if (n.children.length && rest > 0 && rest >= n.size / 100) n.children.push({ name: 'Files here', path: n.path, size: rest, children: [], files: true });
+    n.children.sort((a, b) => b.size - a.size); return n; };
+  if (hasLib) top.push(finish({ name: 'Library', path: lib, size: libFiles + blocks(lib) + libKids.reduce((s, c) => s + c.size, 0), children: libKids }));
+  // (folders sharing hard-linked files, like a pnpm store and its projects, each count them: they're measured apart)
+  const tree = finish({ name: path.basename(DISK_HOME) || DISK_HOME, path: DISK_HOME, size: homeFiles + blocks(DISK_HOME) + top.reduce((s, c) => s + c.size, 0), children: top });
   return { tree: decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx(), null), notMeasured: notMeasured.sort() };
 }
 // ---- the last home map, kept on disk so the next visit (or a restart) shows it at once while a fresh one runs ----
 const DISK_CACHE_FILE = path.join(STATE_DIR, 'disk-home.json');
-function saveDiskCache(view) { try { fs.writeFileSync(DISK_CACHE_FILE, JSON.stringify(view)); } catch {} }
+function saveDiskCache(view) {
+  if (!view || view.root !== DISK_HOME) return;
+  const { cached, refreshing, ...keep } = view; // eslint-disable-line no-unused-vars
+  try { const tmp = DISK_CACHE_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(keep), { mode: 0o600 }); fs.renameSync(tmp, DISK_CACHE_FILE); } catch {}
+}
 function loadDiskCache() {
-  try { const v = JSON.parse(fs.readFileSync(DISK_CACHE_FILE, 'utf8')); if (v && v.home === DISK_HOME && v.tree) { DISK_SCAN.view = { ...v, cached: true }; return true; } } catch {}
+  try {
+    const v = JSON.parse(fs.readFileSync(DISK_CACHE_FILE, 'utf8'));
+    if (v && v.home === DISK_HOME && v.tree && Array.isArray(v.tree.children) && Number.isFinite(v.tree.size)) {
+      DISK_SCAN.view = { ...v, tree: decorate(v.tree, diskCtx(), null), cached: true }; // buttons follow what runs now, not then
+      return true;
+    }
+  } catch {}
   return false;
 }
 // what GET /api/disk-map answers for the home folder
 function diskHomeState() {
   const v = DISK_SCAN.view;
-  if (v && v.cached && !DISK_SCAN.running) scanDisk().catch((e) => console.error('disk scan:', e.message));
+  if (v && v.cached && !DISK_SCAN.running && !DISK_SCAN.error) scanDisk().catch((e) => console.error('disk scan:', e.message));
   if (v) return v.cached ? { ...v, refreshing: !!DISK_SCAN.running } : v;
   if (DISK_SCAN.error && !DISK_SCAN.running) return { error: DISK_SCAN.error }; // shown with a Try again button
   scanDisk().catch((e) => console.error('disk scan:', e.message));
@@ -854,8 +895,11 @@ function scanDisk(dir = DISK_HOME, depth = 3, root) {
   DISK_SCAN.startedAt = Date.now(); DISK_SCAN.error = null;
   DISK_SCAN.running = (async () => {
     try {
+      DISK_SCAN.removed = new Set();
       const [{ tree, notMeasured }, dk] = await Promise.all([scanHome(depth), disk()]);
       DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME, root: DISK_HOME, viewOnly: false, notMeasured };
+      for (const p of DISK_SCAN.removed) shrinkMap(p, null); // removed while it was being measured: don't bring it back
+      DISK_SCAN.removed = null;
       saveDiskCache(DISK_SCAN.view);
       return DISK_SCAN.view;
     } catch (e) { DISK_SCAN.error = e.message || String(e); throw e; } finally { DISK_SCAN.running = null; }
@@ -882,6 +926,8 @@ function shrinkMap(p, delta, { keep = false } = {}) {
     return { drop: false, d };
   };
   if (DISK_SCAN.view) { const r = walk(DISK_SCAN.view.tree); if (r) DISK_SCAN.view.disk.avail += r.d; }
+  if (!keep && DISK_SCAN.running) (DISK_SCAN.removed ||= new Set()).add(p); // a scan running now may have measured it already
+  saveDiskCache(DISK_SCAN.view);
 }
 const duBytes = async (p) => +((await run('du', ['-sk', p], 60000)).out.split(/\s/)[0] || 0) * 1024;
 const shortHome = (p) => (p.startsWith(HOME) ? '~' + p.slice(HOME.length) : p);
@@ -2126,8 +2172,8 @@ const server = http.createServer(async (req, res) => {
           // keep showing the last map, marked as updating, instead of an empty wait
           if (DISK_SCAN.view) DISK_SCAN.view = { ...DISK_SCAN.view, cached: true }; else clearDiskView();
           scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
-        '/api/disk-map/open-access': async () => { const r = await run('open', [FDA_SETTINGS]); return r.ok ? { ok: true, msg: 'Opened Full Disk Access in System Settings.' } : { ok: false, msg: r.err.split('\n')[0] }; },
-        '/api/disk-map/show-node': async () => { const r = await run('open', ['-R', diskAccess().node]); return r.ok ? { ok: true, msg: 'Showing Node in Finder: drag it into the Full Disk Access list.' } : { ok: false, msg: r.err.split('\n')[0] }; },
+        '/api/disk-map/open-access': async () => { if (IS_LINUX) return { ok: false, msg: 'Only on macOS.' }; const r = await run('open', [FDA_SETTINGS]); return r.ok ? { ok: true, msg: 'Opened Full Disk Access in System Settings.' } : { ok: false, msg: r.err.split('\n')[0] }; },
+        '/api/disk-map/show-node': async () => { if (IS_LINUX) return { ok: false, msg: 'Only on macOS.' }; const r = await run('open', ['-R', diskAccess().node]); return r.ok ? { ok: true, msg: 'Showing Node in Finder: drag it into the Full Disk Access list.' } : { ok: false, msg: r.err.split('\n')[0] }; },
         '/api/disk-map/restart': async () => { setTimeout(restartSelf, 300); return { ok: true, msg: 'Restarting DevMon…' }; },
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
         '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length + (v.system.toLookAt || 0); return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
