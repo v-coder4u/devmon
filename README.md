@@ -41,6 +41,11 @@ Click the Disk card to see your home folder as coloured blocks, sized by the spa
 
 <img src="docs/disk-map.png?v=0.3.0b" alt="The disk map inside iPhone backups, with one backup selected" width="720">
 
+**Checks what starts by itself.**
+The Security card lists everything set to run on its own (launch agents and daemons, systemd services and autostart entries on Linux, crontab, and suspicious lines in shell startup files like `~/.zshrc`) and explains anything that looks like something an attacker left behind: code downloaded and run on the spot, remote-control shells, hidden or temporary folders, unsigned programs, fake `com.apple` names. "Disable" stops it and moves it to a quarantine folder (a shell or crontab line is commented out instead); Restore puts it back, and "Trust" stops it being flagged until it changes. Nothing is ever deleted, nothing leaves your machine, and it only runs when you click Scan. It isn't an antivirus: macOS's own XProtect still does that.
+
+<img src="docs/security.png?v=0.3.0" alt="The Security card with two high findings, a quarantined item and the list of items that look fine" width="720">
+
 **Works the way you do.**
 Light and dark themes, a layout you can reorder and hide ("Arrange" in the header), keyboard shortcuts (`?` lists them), and a menu-bar icon on macOS that shows memory in colour.
 
