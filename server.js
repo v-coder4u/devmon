@@ -471,6 +471,8 @@ async function sample() {
     events: EVENTS.slice(-30).reverse(),
     claudeHooks: claudeHooksInstalled(), agentHooks: agentHooks(), hookCalls: HOOK_CALLS, blocked: blockedList(),
   };
+  recordPatterns(snap, now);
+  snap.patterns = patternsSummary(snap, now); // unusual for you, and how many suggestions are waiting
   const prev = prevSnap; prevSnap = snap;
   persistHistory(snap);
   if (prev) detectExits(prev, snap);
@@ -1657,6 +1659,54 @@ function rangeHistory(r) {
   return { from: now - ms, to: now, points: pts, events: EVENTS.filter((e) => now - e.t <= ms).map((e) => ({ t: e.t, title: e.title, likely: e.likely })) };
 }
 
+// ---------- smarter, step 1: what's normal for you ----------
+// Every 5 minutes, one point per running dev server goes into data/baselines.json (14 days, lib/patterns.js).
+// From it: memory that's unusual for you, suggested limits that fit this Mac, and suggested profiles.
+// Suggestions only: applyLimit / saveProfile change the config when the person confirms one.
+const PAT = require('./lib/patterns.js');
+const PATTERNS_FILE = path.join(DATA_DIR, 'baselines.json');
+let PSTORE = null, lastPatternAt = 0;
+const loadPatterns = () => { if (PSTORE) return PSTORE; try { PSTORE = JSON.parse(fs.readFileSync(PATTERNS_FILE, 'utf8')); if (!PSTORE?.days) throw 0; } catch { PSTORE = PAT.empty(); } return PSTORE; };
+const resetPatterns = () => { PSTORE = PAT.empty(); lastPatternAt = 0; try { fs.rmSync(PATTERNS_FILE, { force: true }); } catch {} };
+const patKey = (x) => (x.detected ? `det:${x.project || x.cwd || x.label}` : `svc:${x.id}`);
+function recordPatterns(s, t = Date.now()) {
+  if (t - lastPatternAt < 5 * 60000) return; // one point every 5 minutes
+  lastPatternAt = t;
+  const running = [...(s.services || []), ...(s.detected || [])].filter((x) => x.running && x.rss > 0);
+  PAT.record(loadPatterns(), running.map((x) => ({ key: patKey(x), rss: x.rss })), t);
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); const tmp = PATTERNS_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(PSTORE)); fs.renameSync(tmp, PATTERNS_FILE); } catch {}
+}
+function patternsView(s, now = Date.now()) {
+  const store = loadPatterns(), totalRam = s?.mem?.total || os.totalmem();
+  const saved = config.services.map((c) => ({ key: `svc:${c.id}`, id: c.id, name: c.name || c.id, capMb: c.capMb, kind: c.kind }));
+  const running = [...(s?.services || []), ...(s?.detected || [])].filter((x) => x.running && x.rss > 0);
+  const unusual = running.map((x) => { const b = PAT.baseline(store, patKey(x), now), u = PAT.unusual(b, x.rss); return u && { id: x.id, label: x.label || x.name || x.id, rss: x.rss, normal: u.normal, days: b.days }; }).filter(Boolean);
+  const limits = PAT.suggestLimits(store, saved, { totalRam, now }).map((l) => ({ ...l, name: saved.find((x) => x.id === l.id)?.name }));
+  const profiles = PAT.suggestProfiles(store, saved, config.profiles || [], now).map((p) => ({ ...p, names: p.services.map((id) => saved.find((x) => x.id === id)?.name || id) }));
+  return { days: PAT.learnedDays(store, now), minDays: PAT.MIN_DAYS, keepDays: PAT.KEEP_DAYS, totalRam, unusual, limits, profiles };
+}
+function patternsSummary(s, now = Date.now()) {
+  const v = patternsView(s, now);
+  return { days: v.days, minDays: v.minDays, unusual: v.unusual, suggestions: v.limits.length + v.profiles.length };
+}
+function applyLimit(id, mb) {
+  const svc = config.services.find((x) => x.id === String(id));
+  if (!svc) return { ok: false, msg: 'That server is not saved any more.' };
+  if (typeof mb !== 'number' || !Number.isInteger(mb) || mb < 256 || mb > 32768) return { ok: false, msg: 'A limit must be a whole number from 256 to 32768 MB.' };
+  const was = svc.capMb; svc.capMb = mb; saveConfig();
+  return { ok: true, msg: `${svc.name || svc.id}: limit ${was} → ${mb} MB. It applies on the next start.` };
+}
+function saveProfile(services, name) {
+  const ids = [...new Set((Array.isArray(services) ? services : []).map(String))];
+  if (ids.length < 2 || ids.some((id) => !config.services.some((x) => x.id === id))) return { ok: false, msg: 'Those servers are not all saved.' };
+  const key = [...ids].sort().join('|');
+  if ((config.profiles || []).some((p) => [...p.services].sort().join('|') === key)) return { ok: false, msg: 'You already have a profile with exactly those servers.' };
+  const nm = String(name || '').trim().slice(0, 60) || ids.map((id) => config.services.find((x) => x.id === id).name || id).join(' + ');
+  config.profiles = [...(config.profiles || []), { id: 'p-' + crypto.randomBytes(3).toString('hex'), name: nm, services: ids }];
+  saveConfig();
+  return { ok: true, msg: `Saved the profile "${nm}".` };
+}
+
 // ---------- crash reports ----------
 let EVENTS = readJsonl(EVENTS_FILE).slice(-100);
 function addEvent(e) {
@@ -2157,6 +2207,7 @@ const server = http.createServer(async (req, res) => {
         }
         return send(res, 200, diskHomeState());
       }
+      if (url.pathname === '/api/patterns') return send(res, 200, patternsView(snap));
       if (url.pathname === '/api/disk-map/access') return send(res, 200, diskAccess());
       if (url.pathname === '/api/sessions') return send(res, 200, sessions());
       if (url.pathname === '/api/databases') return send(res, 200, await databases());
@@ -2213,6 +2264,8 @@ const server = http.createServer(async (req, res) => {
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
         '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length + (v.system.toLookAt || 0); return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
         '/api/security/quit': () => quitProgram(String(b.id || '')),
+        '/api/patterns/apply-limit': () => applyLimit(String(b.id || ''), b.mb),
+        '/api/patterns/save-profile': () => saveProfile(b.services, b.name),
         '/api/security/open-settings': () => openSettings(String(b.id || '')),
         '/api/security/secrets-scan': async () => { clearSecrets(); const v = await secretsScan(); const n = v.secrets.items.filter((i) => !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} to fix.` : `Nothing exposed in ${v.secrets.repos} project${v.secrets.repos === 1 ? '' : 's'}.` }; },
         '/api/security/fix': () => fixSecret(String(b.id || '')),
@@ -2255,6 +2308,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
+  recordPatterns, patternsView, patternsSummary, resetPatterns, applyLimit, saveProfile,
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
