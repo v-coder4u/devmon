@@ -127,7 +127,7 @@ A trend only counts once free memory is already getting low, so a short spike wh
 ## Questions
 
 **Does DevMon itself use much memory?**
-The server uses about 180 MB and around 2% of one CPU core; it takes a reading every 5 seconds. The macOS menu-bar icon uses about 25 MB.
+40–60 MB for the server (the number Activity Monitor shows), with a dashboard open, measured after hours of running. It takes a reading every 5 seconds and uses around 2% of one CPU core. The macOS menu-bar icon adds about 12 MB.
 
 **Does it send anything anywhere?**
 No. It only listens on `127.0.0.1`. Its one internet request is a once-a-day check for a newer release on GitHub, which sends nothing about you or your machine. Turn it off in Settings.

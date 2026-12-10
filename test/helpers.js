@@ -16,6 +16,7 @@ function loadServer(name, config) {
   process.env.CLAUDE_SETTINGS = path.join(dir, 'claude-settings.json');
   process.env.CODEX_HOOKS = path.join(dir, 'codex', 'hooks.json');
   process.env.GEMINI_SETTINGS = path.join(dir, 'gemini', 'settings.json');
+  process.env.CLAUDE_PROJECTS = process.env.CLAUDE_PROJECTS || path.join(dir, 'claude-projects');
   return require('../server.js');
 }
 
