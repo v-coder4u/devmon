@@ -167,3 +167,10 @@ test('demo serves a security scan', { skip: !mac && 'macOS and Linux only' }, as
   assert.ok(v.items.every((i) => i.id && i.kind && i.label && Array.isArray(i.reasons)));
   assert.ok(v.quarantine.length >= 1 && v.quarantine[0].qid);
 });
+
+test('demo serves running programs in the security view', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });
+  const v = await (await get(port, '/api/security')).json();
+  assert.ok(v.programs.fine > 0 && v.programs.items.some((i) => i.level === 'high') && v.programs.items.some((i) => !i.mine));
+});

@@ -125,3 +125,8 @@ test('minor: more ways malware runs downloaded code', () => {
   ]) assert.equal(S.judge(item({ command: cmd, program: S.programOf(cmd) })).level, 'high', cmd);
   assert.equal(S.judge(item({ command: '/usr/bin/python3 -m http.server', program: '/usr/bin/python3' })).level, null);
 });
+
+test('review: a codesign that failed means "unknown", never "not signed"', () => {
+  for (const t of ['/x: No such file or directory', 'codesign: timed out', '', '/x: Operation not permitted']) assert.equal(S.parseCodesign(t), null, t);
+  assert.deepEqual(S.parseCodesign(CS_NONE), { signed: false, adhoc: false, apple: false, team: null, name: null });
+});
