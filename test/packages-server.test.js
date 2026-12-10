@@ -70,3 +70,56 @@ test('a stray package.json in ~/Downloads is judged by its own files, not by new
   const p = (await m.packagesView(true)).projects.find((x) => x.dir === dir);
   assert.ok(p.idleDays >= 1700, String(p.idleDays));
 });
+
+// ---------- final review ----------
+test('review: a project edited deep inside src (or with recent git activity) is not idle', async () => {
+  const a = project('code/deep-edit', { daysAgo: 400 });
+  fs.mkdirSync(path.join(a, 'src/components'), { recursive: true });
+  const t = (Date.now() - 400 * DAY) / 1000; fs.utimesSync(path.join(a, 'src'), t, t);
+  fs.writeFileSync(path.join(a, 'src/components/x.tsx'), 'x'); // edited today; src's own mtime is old
+  fs.utimesSync(path.join(a, 'src/components'), t, t); fs.utimesSync(path.join(a, 'src'), t, t);
+  const b = project('code/git-only', { daysAgo: 400 });
+  fs.mkdirSync(path.join(b, '.git'), { recursive: true }); fs.writeFileSync(path.join(b, '.git/index'), 'x'); fs.utimesSync(path.join(b, '.git'), t, t);
+  const c = project('myapp', { daysAgo: 400 }); // directly in home: not a Downloads-style folder
+  fs.mkdirSync(path.join(c, 'src'), { recursive: true }); fs.writeFileSync(path.join(c, 'src/app.ts'), 'x'); fs.utimesSync(path.join(c, 'src'), t, t);
+  const v = await m.packagesView(true), idle = new Set(v.idle.map((p) => p.dir));
+  for (const d of [a, b, c]) assert.ok(!idle.has(d), `${path.relative(HOME, d)} is in use`);
+});
+
+test('review: without Full Disk Access, Desktop/Documents/Downloads are skipped and said so; other disks are not walked', async (t) => {
+  const { _diskHooks } = m, ask = _diskHooks.mustAsk, dev = _diskHooks.devOf;
+  t.after(() => { _diskHooks.mustAsk = ask; _diskHooks.devOf = dev; });
+  project('Documents/proj-a', { daysAgo: 300 });
+  project('mnt/share/proj-b', { daysAgo: 300 });
+  _diskHooks.mustAsk = () => true;
+  _diskHooks.devOf = (p) => (p.includes(`${path.sep}mnt`) ? 99 : dev(p));
+  const v = await m.packagesView(true), rel = v.projects.map((p) => path.relative(HOME, p.dir));
+  assert.ok(!rel.some((r) => r.startsWith('Documents') || r.startsWith('Desktop') || r.startsWith('Downloads')), rel.join());
+  assert.ok(!rel.some((r) => r.startsWith('mnt')), 'another disk mounted in home');
+  assert.deepEqual(v.notMeasured.sort(), ['Desktop', 'Documents', 'Downloads']);
+});
+
+test('review: a workspace member is listed with the root restore command', async () => {
+  const root = project('code/mono', { files: ['pnpm-lock.yaml', 'pnpm-workspace.yaml'], daysAgo: 300 });
+  const mem = project('code/mono/packages/a', { files: [], daysAgo: 300 });
+  const p = (await m.packagesView(true)).projects.find((x) => x.dir === mem);
+  assert.equal(p.restore, 'pnpm install'); assert.equal(p.restoreIn, root);
+});
+
+test('review: nested node_modules and a busy repeat are refused or shared', async () => {
+  const d = project('code/nest', { daysAgo: 300 });
+  fs.mkdirSync(path.join(d, 'node_modules/left-pad/node_modules'), { recursive: true });
+  const r = await m.removePackages(path.join(d, 'node_modules/left-pad/node_modules'));
+  assert.equal(r.ok, false);
+  const [x, y] = await Promise.all([m.packagesView(true), m.packagesView(true)]);
+  assert.strictEqual(x, y, 'two scans at once share one walk');
+});
+
+test("review: Finder's .DS_Store files don't make a project look used", async () => {
+  const d = project('code/browsed', { daysAgo: 500 });
+  const t = (Date.now() - 500 * DAY) / 1000;
+  fs.mkdirSync(path.join(d, 'src')); fs.writeFileSync(path.join(d, 'src/index.js'), 'x'); fs.utimesSync(path.join(d, 'src/index.js'), t, t);
+  fs.writeFileSync(path.join(d, 'src/.DS_Store'), 'x'); fs.utimesSync(path.join(d, 'src'), t, t); // browsed in Finder today
+  const p = (await m.packagesView(true)).projects.find((x) => x.dir === d);
+  assert.ok(p.idleDays >= 490, String(p.idleDays));
+});
