@@ -55,7 +55,7 @@ test('scan keeps partial du output', { skip: process.getuid?.() === 0 && 'root c
 
 test('the drill-down scan stays inside home', async () => {
   setup();
-  await assert.rejects(server.scanDisk('/etc', 2), /home/);
+  await assert.rejects(server.scanDisk('/etc', 2, home), /inside the place/); // drilling in never leaves the place being viewed
   const sub = await server.scanDisk(path.join(home, 'code'), 2);
   assert.ok(find(sub.tree, path.join(home, 'code/app/node_modules')));
 });
@@ -182,4 +182,48 @@ test('a Trash DevMon cannot read is refused, never written blind', async (t) => 
   assert.equal(r.ok, false);
   assert.match(r.msg, /^DevMon can't reach the Trash/);
   assert.ok(fs.existsSync(z));
+});
+
+const outside = fs.realpathSync(tempDir('disk-outside'));
+test('places and custom folders', async () => {
+  setup();
+  const places = await server.diskPlaces();
+  assert.deepEqual(places[0], { ...places[0], id: 'home', path: home, kind: 'home' });
+  assert.ok(places.some((p) => p.kind === 'disk'), 'the whole disk');
+  for (const bad of ['relative/x', path.join(home, 'a/../b'), path.join(outside, 'missing'), path.join(home, 'Downloads/big.zip')])
+    await assert.rejects(server.scanDisk(bad), /folder/i, bad);
+});
+
+test('a folder outside home is view-only', async () => {
+  fs.mkdirSync(path.join(outside, 'proj/node_modules/x'), { recursive: true });
+  fs.writeFileSync(path.join(outside, 'proj/package.json'), '{}');
+  fs.writeFileSync(path.join(outside, 'proj/node_modules/x/big'), Buffer.alloc(MB, 1));
+  const v = await server.scanDisk(outside);
+  assert.equal(v.root, outside); assert.equal(v.viewOnly, true);
+  const all = []; const walk = (n) => { all.push(n); n.children.forEach(walk); }; walk(v.tree);
+  assert.ok(all.length > 2);
+  assert.ok(all.every((n) => n.action === null), 'no buttons outside home');
+  // and drilling in stays inside that place
+  assert.ok((await server.scanDisk(path.join(outside, 'proj'), 2, outside)).tree);
+  await assert.rejects(server.scanDisk(home + '/code', 2, outside), /folder/i);
+});
+
+test('nothing outside home can be removed', async () => {
+  const r = await server.removeDiskItem(path.join(outside, 'proj/node_modules'), 'delete');
+  assert.equal(r.ok, false);
+  assert.ok(fs.existsSync(path.join(outside, 'proj/node_modules')));
+});
+
+test('user rules change kinds, actions and descriptions in a scan', async (t) => {
+  setup();
+  file('work/datasets/a.bin', 2 * MB); file('Downloads/keep-me/a.bin', 1 * MB);
+  assert.equal(server.saveSettings({ diskRules: [{ path: '~/work/datasets', as: 'cache', label: 'Datasets' }, { path: '~/Downloads/keep-me', as: 'keep' }] }).ok, true);
+  t.after(() => server.saveSettings({ diskRules: [] }));
+  server.clearDiskView();
+  const v = await server.scanDisk();
+  const ds = find(v.tree, path.join(home, 'work/datasets'));
+  assert.deepEqual([ds.kind, ds.action], ['cache', 'delete']);
+  assert.match(ds.what, /Datasets/);
+  assert.equal(find(v.tree, path.join(home, 'Downloads/keep-me')).action, null);
+  assert.equal((await server.removeDiskItem(path.join(home, 'Downloads/keep-me'), 'trash')).ok, false);
 });

@@ -46,6 +46,7 @@ const DEFAULT_CONFIG = {
   guardCommands: [],
   appGroups: [], // [{ pattern, name }]: your own "By app" groups, checked before the built-in ones
   extraCaches: [], // [{ path, label }]: ~/… or /… = a shared cache; anything else = a folder inside each project
+  diskRules: [], // [{ path, as, label }]: disk map rules; as = cache (Delete) | files (Move to Trash) | keep (never a button)
   // Postgres panel: psql is found automatically; set user/db/password only if the defaults don't connect. false = hide.
   postgres: {},
 };
@@ -98,8 +99,8 @@ function cpu() {
   lastCpu = now;
   return { cores, avg: Math.round(cores.reduce((a, b) => a + b, 0) / cores.length), load: os.loadavg() };
 }
-async function disk() {
-  const r = await run('df', IS_LINUX ? ['-kP', '/'] : ['-k', '/System/Volumes/Data']);
+async function disk(at) {
+  const r = await run('df', at ? ['-kP', at] : IS_LINUX ? ['-kP', '/'] : ['-k', '/System/Volumes/Data']);
   const f = (r.out.trim().split('\n')[1] || '').split(/\s+/);
   return { total: +f[1] * 1024, used: +f[2] * 1024, avail: +f[3] * 1024 };
 }
@@ -583,14 +584,14 @@ function userCaches() {
 }
 // A cache path the user may add, or why not. Clearing deletes the folder, so refuse anything that could be a home or system folder.
 const KEEP = ['Desktop', 'Documents', 'Downloads', 'Library', 'Pictures', 'Music', 'Movies', 'Public', 'Applications', '.ssh', '.config', '.gnupg', '.local', 'snap'];
-function cachePathProblem(raw) {
+function cachePathProblem(raw, home = HOME) {
   const p = String(raw || '').trim();
   if (!p) return 'is empty';
   if (p.split('/').includes('..')) return 'may not contain ".."';
   if (/^[~/]/.test(p)) {
-    const abs = path.resolve(p.replace(/^~(?=\/|$)/, HOME));
-    if (!abs.startsWith(HOME + path.sep)) return 'must be inside your home folder';
-    const parts = path.relative(HOME, abs).split(path.sep);
+    const abs = path.resolve(p.replace(/^~(?=\/|$)/, home));
+    if (!abs.startsWith(home + path.sep)) return 'must be inside your home folder';
+    const parts = path.relative(home, abs).split(path.sep);
     if (parts.length < 2) return 'must be at least two folders below your home folder, e.g. ~/.cache/my-tool';
     if (KEEP.includes(parts[0]) && parts.length < 3) return `is too close to ~/${parts[0]}; name the cache folder inside it, e.g. ~/${parts[0]}/${parts[1]}/cache`;
     return null;
@@ -598,6 +599,25 @@ function cachePathProblem(raw) {
   const parts = p.replace(/\/+$/, '').split('/');
   if (['.', '.git'].includes(parts[0])) return 'may not be the project itself or inside .git';
   if (parts.length === 1 && ['src', 'app', 'lib', 'pages', 'public', 'test', 'tests', 'docs', 'node_modules'].includes(parts[0])) return 'looks like part of the project, not a cache';
+  return null;
+}
+// A disk map rule, or why not. "cache" deletes, so it gets the cache-folder checks; "files" may not hand over a whole
+// top-level folder like ~/Documents; "keep" only hides buttons, so any folder inside home will do.
+const DISK_RULE_AS = ['cache', 'files', 'keep'];
+function diskRuleProblem(r, home = HOME) {
+  if (!DISK_RULE_AS.includes(r.as)) return 'must be marked as cache, files or keep';
+  const p = String(r.path || '').trim().replace(/\/+$/, '');
+  if (p.split('/').includes('..')) return 'may not contain ".."';
+  if (r.as === 'cache') return cachePathProblem(p, home);
+  if (/^[~/]/.test(p)) {
+    const abs = path.resolve(p.replace(/^~(?=\/|$)/, home));
+    if (!abs.startsWith(home + path.sep)) return 'must be inside your home folder';
+    const parts = path.relative(home, abs).split(path.sep);
+    if (r.as === 'files' && KEEP.includes(parts[0]) && parts.length < 2) return `would hand over all of ~/${parts[0]}; name a folder inside it`;
+    return null;
+  }
+  if (p.includes('/') || ['.', '.git'].includes(p)) return 'must be ~/… or a single folder name';
+  if (r.as === 'files' && ['src', 'app', 'lib', 'node_modules', 'Documents', 'Desktop', 'Downloads'].includes(p)) return 'is too common a name to hand over everywhere';
   return null;
 }
 // a project's name for the table: "shop/android" rather than just "android" for generic folder names
@@ -664,29 +684,92 @@ function diskCtx() {
     safe: [...shared.map(([rel]) => path.join(DISK_HOME, rel)), ...userCaches().shared.map(([p]) => p)],
     // only caches that need no marker file: "target" or "build" alone could be anyone's folder
     projectCaches: PROJECT_CACHES.filter((c) => !c[3]).map(([rel]) => rel),
-    running: runningDirs(), own: [STATE_DIR, __dirname],
+    running: runningDirs(), own: [STATE_DIR, __dirname], platform: process.platform,
+    userRules: (config.diskRules || []).filter((r) => !diskRuleProblem(r, DISK_HOME)).map((r) => {
+      const p = String(r.path).replace(/\/+$/, '');
+      return /^[~/]/.test(p) ? { path: path.resolve(p.replace(/^~(?=\/|$)/, DISK_HOME)), as: r.as, label: r.label } : { name: p, as: r.as, label: r.label };
+    }),
   };
 }
-function decorate(n, ctx) {
-  n.kind = DM.kindOf(n.path, ctx); n.action = DM.actionFor(n, ctx);
+// Outside the home folder (another drive, the whole disk) a block's colour comes from the same rules applied as if
+// that place were a home folder, and it never gets an action: actions always use the real home.
+function decorate(n, ctx, root) {
+  const outside = !(n.path === ctx.home || n.path.startsWith(ctx.home + path.sep));
+  n.kind = outside && root ? DM.kindOf(n.path, { ...ctx, home: root, userRules: [] }) : DM.kindOf(n.path, ctx);
+  if (outside && n.kind === 'other' && !root) n.kind = 'system';
+  n.action = DM.actionFor(n, ctx);
   n.blocked = n.action ? DM.removeProblem(n.path, n.action, ctx) : null; // e.g. a running server's node_modules: say why up front
-  for (const c of n.children) decorate(c, ctx);
+  n.what = n.files || n.small ? null : DM.whatOf(n.path, ctx);
+  for (const c of n.children) decorate(c, ctx, root);
   return n;
 }
-async function duTree(dir, depth) {
+async function duTree(dir, depth, root) {
   const r = await _diskHooks.du(dir, depth); // exits non-zero on unreadable folders: keep what it printed
   const tree = DM.parseDu(r.out, dir);
-  return decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx());
+  return decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx(), root && root !== DISK_HOME ? root : null);
 }
+// Where the map can look: the home folder, the whole disk, and each external drive.
+async function diskPlaces() {
+  const list = [{ id: 'home', name: 'Home folder', path: DISK_HOME, kind: 'home' },
+    { id: 'disk', name: IS_LINUX ? 'Whole disk' : "This Mac's disk", path: IS_LINUX ? '/' : '/System/Volumes/Data', kind: 'disk' }];
+  const user = os.userInfo().username;
+  const mounts = IS_LINUX ? [`/media/${user}`, `/run/media/${user}`, '/mnt'] : ['/Volumes'];
+  for (const m of mounts) {
+    let names = []; try { names = fs.readdirSync(m); } catch { continue; }
+    for (const n of names) {
+      const p = path.join(m, n);
+      try { if (!fs.statSync(p).isDirectory() || fs.realpathSync(p) === '/') continue; } catch { continue; } // macOS links the startup disk here too
+      list.push({ id: 'drive:' + p, name: n, path: p, kind: 'drive' });
+    }
+  }
+  for (const pl of list) { const d = await disk(pl.path).catch(() => null); if (d && d.total) Object.assign(pl, { total: d.total, avail: d.avail }); }
+  return list;
+}
+// A folder the user typed, or why it can't be mapped.
+function folderProblem(dir) {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir) || path.normalize(dir) !== dir.replace(/(.)\/+$/, '$1') || dir.split('/').includes('..')) return 'Type a full folder path, like /Volumes/Backup.';
+  let st; try { st = fs.statSync(dir); } catch { return "That folder doesn't exist (or DevMon isn't allowed to look in it)."; }
+  return st.isDirectory() ? null : "That's a file, not a folder.";
+}
+// Maps of places other than home: kept for the last few, each shared by concurrent callers.
+const PLACE_SCANS = new Map();
+function scanPlace(dir) {
+  dir = dir.length > 1 ? dir.replace(/\/+$/, '') : dir;
+  const bad = folderProblem(dir);
+  if (bad) return Promise.reject(new Error(bad));
+  if (dir === DISK_HOME) return scanDisk();
+  let st = PLACE_SCANS.get(dir);
+  if (st && (st.view || st.running)) return st.running || Promise.resolve(st.view);
+  st = { view: null, running: null, startedAt: Date.now(), error: null };
+  PLACE_SCANS.delete(dir); PLACE_SCANS.set(dir, st);
+  while (PLACE_SCANS.size > 3) PLACE_SCANS.delete(PLACE_SCANS.keys().next().value);
+  st.running = (async () => {
+    try {
+      const [tree, dk] = await Promise.all([duTree(dir, 3, dir), disk(dir)]);
+      const whole = dk.used && tree.size <= dk.used && (dir === '/' || dir === '/System/Volumes/Data' || /^\/(Volumes|media|run\/media|mnt)\//.test(dir)) && dir.split('/').length <= 4;
+      st.view = { tree, disk: dk, outside: whole ? Math.max(0, dk.used - tree.size) : 0, scannedAt: Date.now(), home: DISK_HOME, root: dir,
+        viewOnly: !dir.startsWith(DISK_HOME + path.sep) };
+      return st.view;
+    } catch (e) { st.error = e.message || String(e); throw e; } finally { st.running = null; }
+  })();
+  return st.running;
+}
+const placeStatus = (dir) => { const st = PLACE_SCANS.get(dir); return st ? { view: st.view, scanning: !!st.running, startedAt: st.startedAt, error: st.error } : null; };
 // The home folder's map is cached and shared by concurrent callers; a folder inside it is scanned on demand (drilling down).
 // Folder scans (drilling in) run one at a time, and asking for a folder already being measured joins that scan.
 const FOLDER_SCANS = new Map(); let folderQueue = Promise.resolve();
-function scanDisk(dir = DISK_HOME, depth = 3) {
-  if (dir !== DISK_HOME) {
-    if (typeof dir !== 'string' || path.normalize(dir) !== dir || !dir.startsWith(DISK_HOME + path.sep)) return Promise.reject(new Error('Only folders inside your home folder can be scanned.'));
+function scanDisk(dir = DISK_HOME, depth = 3, root) {
+  if (dir !== DISK_HOME || root) {
+    // without a root: a folder inside home (drilling in), or another place (a drive, a typed folder)
+    if (!root && typeof dir === 'string' && path.isAbsolute(dir) && !dir.startsWith(DISK_HOME + path.sep) && path.normalize(dir) === dir) return scanPlace(dir);
+    root = root || DISK_HOME;
+    const known = root === DISK_HOME || PLACE_SCANS.has(root);
+    if (!known || typeof dir !== 'string' || path.normalize(dir) !== dir || (dir !== root && !dir.startsWith(root === '/' ? '/' : root + path.sep))) return Promise.reject(new Error('Only folders inside the place you are looking at can be opened.'));
+    const bad = folderProblem(dir);
+    if (bad) return Promise.reject(new Error(bad));
     const key = dir + '\0' + depth;
     if (FOLDER_SCANS.has(key)) return FOLDER_SCANS.get(key);
-    const job = folderQueue.then(() => duTree(dir, depth)).then((tree) => ({ tree, home: DISK_HOME }));
+    const job = folderQueue.then(() => duTree(dir, depth, root)).then((tree) => ({ tree, home: DISK_HOME }));
     folderQueue = job.catch(() => {});
     FOLDER_SCANS.set(key, job); job.finally(() => FOLDER_SCANS.delete(key)).catch(() => {});
     return job;
@@ -696,7 +779,7 @@ function scanDisk(dir = DISK_HOME, depth = 3) {
   DISK_SCAN.running = (async () => {
     try {
       const [tree, dk] = await Promise.all([duTree(dir, depth), disk()]);
-      DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME };
+      DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME, root: DISK_HOME, viewOnly: false };
       return DISK_SCAN.view;
     } catch (e) { DISK_SCAN.error = e.message || String(e); throw e; } finally { DISK_SCAN.running = null; }
   })();
@@ -774,7 +857,8 @@ async function removeDiskItem(p, action) {
   return { ok: true, msg: `${action === 'delete' ? 'Deleted' : 'Moved to the Trash:'} ${shortHome(p)} (${mbOrGb(freed)}).`, freed };
 }
 async function revealDiskItem(p) {
-  if (typeof p !== 'string' || path.normalize(p) !== p || !p.startsWith(DISK_HOME + path.sep) || !fs.existsSync(p)) return { ok: false, msg: 'Nothing to show there.' };
+  const roots = [DISK_HOME, ...PLACE_SCANS.keys()];
+  if (typeof p !== 'string' || path.normalize(p) !== p || !roots.some((r) => p.startsWith(r === '/' ? '/' : r + path.sep)) || !fs.existsSync(p)) return { ok: false, msg: 'Nothing to show there.' };
   const r = IS_LINUX ? await run('xdg-open', [path.dirname(p)]) : await run('open', ['-R', p]);
   return r.ok ? { ok: true, msg: 'Opened.' } : { ok: false, msg: r.err.split('\n')[0] };
 }
@@ -1221,7 +1305,7 @@ function settingsView() {
     port: PORT, savedPort: config.port || 7777, file: CONFIG_FILE, version: VERSION,
     notify: config.notify, autoCleanup: config.autoCleanup, autoRestart: config.autoRestart, guardClaude: config.guardClaude, checkUpdates: config.checkUpdates !== false,
     thresholds: config.thresholds, guardCommands: config.guardCommands || [], root: config.root || '',
-    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [],
+    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [], diskRules: config.diskRules || [],
     services: config.services.map((s) => ({ ...s, env: s.env || {} })), profiles: config.profiles,
     postgres: config.postgres === false ? { off: true } : { user: pg.user || '', db: pg.db || '', port: pg.port || '', psql: pg.psql || '', hasPassword: !!pg.password },
   };
@@ -1266,6 +1350,15 @@ function saveSettings(b) {
       const bad = cachePathProblem(c.path);
       if (bad) return err(`Cache folder "${c.path}" ${bad}`);
       next.extraCaches.push({ path: String(c.path).trim().replace(/\/+$/, '').slice(0, 300), label: String(c.label || '').trim().slice(0, 60) });
+    }
+  }
+  if (Array.isArray(b.diskRules)) {
+    next.diskRules = [];
+    for (const r of b.diskRules) {
+      if (!r || !String(r.path || '').trim()) continue;
+      const bad = diskRuleProblem(r, DISK_HOME);
+      if (bad) return err(`Disk map rule "${r.path}" ${bad}`);
+      next.diskRules.push({ path: String(r.path).trim().replace(/\/+$/, '').slice(0, 300), as: r.as, label: String(r.label || '').trim().slice(0, 60) });
     }
   }
   if (Array.isArray(b.services)) {
@@ -1367,9 +1460,19 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, snap);
       }
       if (url.pathname === '/api/caches') return send(res, 200, await caches(url.searchParams.has('refresh')));
+      if (url.pathname === '/api/disk-map/places') return send(res, 200, await diskPlaces());
       if (url.pathname === '/api/disk-map') {
-        const sub = url.searchParams.get('path');
-        if (sub) { try { return send(res, 200, { tree: (await scanDisk(sub, 2)).tree }); } catch (e) { return send(res, 400, { ok: false, msg: e.message }); } }
+        const sub = url.searchParams.get('path'), root = url.searchParams.get('root');
+        if (sub) { try { return send(res, 200, { tree: (await scanDisk(sub, 2, root || DISK_HOME)).tree }); } catch (e) { return send(res, 400, { ok: false, msg: e.message }); } }
+        if (root && root !== DISK_HOME) { // another place: a drive, the whole disk, or a typed folder
+          const bad = folderProblem(root.length > 1 ? root.replace(/\/+$/, '') : root);
+          if (bad) return send(res, 400, { ok: false, msg: bad });
+          const dir = root.length > 1 ? root.replace(/\/+$/, '') : root, st = placeStatus(dir);
+          if (st?.view) return send(res, 200, st.view);
+          if (st?.error && !st.scanning) return send(res, 200, { error: st.error, root: dir });
+          if (!st?.scanning) scanPlace(dir).catch((e) => console.error('disk scan:', e.message));
+          return send(res, 200, { scanning: true, startedAt: placeStatus(dir)?.startedAt || Date.now(), root: dir });
+        }
         if (DISK_SCAN.view) return send(res, 200, DISK_SCAN.view);
         if (DISK_SCAN.error && !DISK_SCAN.running) return send(res, 200, { error: DISK_SCAN.error }); // shown with a Try again button
         scanDisk().catch((e) => console.error('disk scan:', e.message));
@@ -1418,7 +1521,9 @@ const server = http.createServer(async (req, res) => {
           s.capMb = v; saveConfig(); return { ok: true, msg: `${s.name}: limit set to ${v} MB (applies on next start)` };
         },
         '/api/profile': () => applyProfile(b.id),
-        '/api/disk-map/scan': async () => { clearDiskView(); scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
+        '/api/disk-map/scan': async () => {
+          if (b.root && b.root !== DISK_HOME) { PLACE_SCANS.delete(b.root); scanPlace(String(b.root)).catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring…' }; }
+          clearDiskView(); scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
         '/api/disk-map/reveal': () => revealDiskItem(b.path),
         '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
@@ -1455,6 +1560,6 @@ if (require.main === module) start();
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, promptContext, statusLineText, level, newer,
-  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks,
+  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };
