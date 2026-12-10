@@ -32,3 +32,8 @@ test('every card the code looks up by id still exists once', () => {
     assert.equal(html.split(`id="${id}"`).length - 1, 1, id);
   assert.ok(!/id="jump"/.test(html), 'the old section bar is gone');
 });
+
+test('leftover: Open Settings buttons carry the check id as data, not as code', () => {
+  assert.ok(!/open-settings',\{id:'\$\{/.test(html));
+  assert.match(html, /data-sys="\$\{esc\(c\.id\)\}"/);
+});
