@@ -57,7 +57,7 @@
   .page.enter>*{animation:pagein .18s ease-out}
   @keyframes pagein{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
   /* the overview's tiles: one per page, with what needs you there */
-  .tiles{grid-column:span 12;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:16px}
+  .tiles{grid-column:span 12;display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px}
   .tile{display:flex;flex-direction:column;gap:4px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--tx);text-decoration:none;transition:border-color .15s,transform .15s}
   .tile:hover{border-color:color-mix(in srgb,var(--acc) 55%,var(--line))}
   .tile .t{display:flex;align-items:center;gap:8px;color:var(--mut);font-size:12.5px}.tile .t svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
@@ -412,6 +412,8 @@
     <div id="dBody"><div class="dm-wait">Opening the disk map…</div></div>
   </section>
   </div>
+</div>
+<div class="page" data-page="caches" hidden>
   <div class="blk" data-blk="caches">
   <section class="card c12" id="sec-caches">
     <h2>Caches you can clear <span class="sp"></span><button onclick="loadCaches(true)">Rescan</button></h2>
@@ -958,10 +960,11 @@ const ICON = {
   servers: '<rect x="3" y="3.5" width="14" height="5" rx="1.5"/><rect x="3" y="11.5" width="14" height="5" rx="1.5"/><path d="M6 6h.01M6 14h.01"/>',
   agents: '<rect x="3" y="4" width="14" height="10" rx="2"/><path d="m6.5 8 2 1.5-2 1.5M10.5 11h3M7 17h6"/>',
   disk: '<ellipse cx="10" cy="5.5" rx="6.5" ry="2.5"/><path d="M3.5 5.5v9c0 1.4 2.9 2.5 6.5 2.5s6.5-1.1 6.5-2.5v-9M3.5 10c0 1.4 2.9 2.5 6.5 2.5s6.5-1.1 6.5-2.5"/>',
+  caches: '<path d="M3.5 6h13M8 6V4h4v2M5.5 6l.9 10.2c.1.5.5.8 1 .8h5.2c.5 0 .9-.3 1-.8L14.5 6M8.5 9v5M11.5 9v5"/>',
   security: '<path d="M10 2.8 4 5v4.6c0 3.7 2.6 6.5 6 7.6 3.4-1.1 6-3.9 6-7.6V5z"/><path d="m7.4 10 1.8 1.8 3.5-3.6"/>',
   processes: '<path d="M3 16h14M5 16V9m4 7V4m4 12v-5m4 5V7"/>',
 };
-const PAGES = { overview: 'Overview', servers: 'Servers', agents: 'Coding agents', disk: 'Disk', security: 'Security', processes: 'Apps & processes' };
+const PAGES = { overview: 'Overview', servers: 'Servers', agents: 'Coding agents', disk: 'Disk', caches: 'Caches', security: 'Security', processes: 'Apps & processes' };
 const svg = (k) => `<svg viewBox="0 0 20 20" aria-hidden="true">${ICON[k]}</svg>`;
 let PAGE = 'overview';
 const pageFromHash = () => {
@@ -987,6 +990,7 @@ function route() { showPage(pageFromHash()); const id = location.hash.slice(1); 
 addEventListener('hashchange', route);
 addEventListener('popstate', route);
 // what each page needs from you right now: [count or text, level]
+const cacheTotal = () => (window._caches || []).reduce((a, c) => a + c.size, 0);
 function pageNeeds(d) {
   const servers = [...d.services, ...(d.detected || [])].filter((s) => s.running);
   const crashes = d.events.filter((e) => d.t - e.t < 24 * 3600e3 && e.likely).length;
@@ -996,6 +1000,7 @@ function pageNeeds(d) {
     servers: [servers.length || '', growing ? 'warn' : ''],
     agents: [d.claude.length + (d.agents || []).length || (crashes ? '!' : ''), crashes ? 'bad' : '', crashes ? `${crashes} crash${crashes > 1 ? 'es' : ''} today` : ''],
     disk: [d.disk.avail < 25 * GB ? fmt(d.disk.avail) : '', d.disk.avail < 10 * GB ? 'bad' : d.disk.avail < 25 * GB ? 'warn' : ''],
+    caches: [cacheTotal() > 0 ? fmt(cacheTotal()) : '', d.disk.avail < 10 * GB && cacheTotal() > 1 * GB ? 'warn' : ''],
     security: [SEC_TOTAL || '', SEC_TOTAL ? 'warn' : ''],
   };
 }
@@ -1020,6 +1025,7 @@ function renderTiles(d) {
     tile('servers', servers.length ? `${servers.length} running` : 'none running', servers.length ? `${fmt(sum(servers))}${need.servers[1] ? ' · one keeps growing' : ''}` : 'start one from Servers', need.servers[1]),
     tile('agents', agents.length ? `${agents.length} session${agents.length > 1 ? 's' : ''}` : 'no sessions', crashes ? `${crashes} crash${crashes > 1 ? 'es' : ''} today` : `${agents.length ? fmt(sum(agents)) + ' · ' : ''}guard ${guard ? 'on' : 'off'}`, crashes ? 'bad' : ''),
     tile('disk', `${fmt(d.disk.avail)} free`, `of ${fmt(d.disk.total)} · see what uses it`, need.disk[1]),
+    tile('caches', window._caches ? `${fmt(cacheTotal())}` : '…', window._caches ? `${window._caches.length} cache${window._caches.length === 1 ? '' : 's'} you can clear` : 'measuring', need.caches[1]),
     tile('security', SEC_TOTAL == null ? 'not scanned' : SEC_TOTAL ? `${SEC_TOTAL} to look at` : 'all clear', SEC_TOTAL == null ? 'scan what starts by itself, programs, secrets' : SEC_TOTAL ? 'open to see what and why' : 'nothing suspicious found', SEC_TOTAL ? 'warn' : ''),
     tile('processes', top ? esc(top.name.length > 18 ? top.name.slice(0, 17) + '…' : top.name) : '—', top ? `biggest: ${fmt(top.rss)} · ${d.groups.length} apps` : '', ''),
   ].join('');
@@ -1038,7 +1044,7 @@ const BLOCKS = { // [name, what it holds, page]
   crashes: ['What crashed', 'Sessions and servers that ended because memory ran out', 'agents'],
   sessions: ['Recent Claude sessions', 'Resume commands for closed sessions', 'agents'],
   diskmap: ['Disk map', 'What uses your storage', 'disk'],
-  caches: ['Caches you can clear', 'Disk space taken by caches', 'disk'],
+  caches: ['Caches you can clear', 'Disk space taken by caches', 'caches'],
   security: ['Security', 'System protection, what starts by itself, programs, secrets', 'security'],
   procs: ['Top processes', 'Every process by memory', 'processes'],
   apps: ['By app and browser tabs', 'Memory per app, next to browser tabs', 'processes'],
@@ -1520,17 +1526,17 @@ addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); go('processes'); setTimeout(() => { $('filter').focus(); $('filter').scrollIntoView({ block: 'center' }); }, 0); }
-  else if (/^[1-6]$/.test(k) && !$('modal').classList.contains('on')) go(Object.keys(PAGES)[+k - 1]);
+  else if (/^[1-9]$/.test(k) && Object.keys(PAGES)[+k - 1] && !$('modal').classList.contains('on')) go(Object.keys(PAGES)[+k - 1]);
   else if (k === 's' && !$('modal').classList.contains('on')) openSettings();
   else if (k === 't') cycleTheme();
   else if (k === 'p') $('pause').click();
-  else if (k === '?') toast('Shortcuts: 1–6 pages · / filter processes · S settings · T theme · P pause · Esc close');
+  else if (k === '?') toast(`Shortcuts: 1–${Object.keys(PAGES).length} pages · / filter processes · S settings · T theme · P pause · Esc close`);
 });
 
 async function loadCaches(refresh) {
   if (refresh) $('caches').innerHTML = '<tr><td class="sub" colspan="4">Scanning…</td></tr>';
   const list = await (await fetch('/api/caches' + (refresh ? '?refresh=1' : ''))).json();
-  window._caches = list;
+  window._caches = list; if (last) { renderSide(last); renderTiles(last); }
   $('caches').innerHTML = list.length ? list.map((c, i) => { const [cls, label] = COST[c.cost] || COST.custom; return `<tr><td style="padding-top:8px;padding-bottom:8px">
       <div>${esc(c.kind)} <span class="tag ${cls}">${label}</span></div>
       ${c.what ? `<div class="sub" style="margin-top:2px">${esc(c.what)}</div>` : ''}
