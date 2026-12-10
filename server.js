@@ -352,36 +352,43 @@ function expectedFor(id) {
   let baseline = null; try { baseline = PAT.baseline(loadPatterns(), `svc:${id}`, Date.now()); } catch {}
   return { id, name: c.name || id, ...FORECAST.expectedMb({ baseline, lastSeenMb: LAST_SEEN[id], capMb: c.capMb, kind: c.kind }) };
 }
-// ids to start; freedIds: what a profile stops first · null when there's no memory reading yet
-function startPlan(ids, freedIds = []) {
+// ids to start; freedIds: what a profile (or Restart) stops first; keepIds: servers that stay (a profile's own
+// members): never offered for stopping · null when there's no memory reading yet
+function startPlan(ids, freedIds = [], keepIds = []) {
   const s = snap, avail = availMbOf(s);
   if (avail == null) return null;
   const live = [...(s.services || []), ...(s.detected || [])].filter((x) => (x.running || x.starting) && x.rss > 0);
   const freed = live.filter((x) => freedIds.includes(x.id)).map((x) => ({ id: x.id, name: x.name || x.label || x.id, mb: x.rss / MB }));
-  const running = live.filter((x) => !freedIds.includes(x.id) && !ids.includes(x.id)).map((x) => ({ id: x.id, name: x.name || x.label || x.id, mb: x.rss / MB }));
+  const running = live.filter((x) => !freedIds.includes(x.id) && !ids.includes(x.id) && !keepIds.includes(x.id)).map((x) => ({ id: x.id, name: x.name || x.label || x.id, mb: x.rss / MB }));
   return FORECAST.projectStart({ totalMb: s.mem.total / MB, availMb: avail, warnFreePct: config.thresholds.warnFreePct, criticalFreePct: config.thresholds.criticalFreePct,
     starting: ids.map(expectedFor), running, freed });
 }
-const askFirst = (plan) => ({ ok: false, confirm: { text: plan.text, level: plan.level, fits: plan.fits, stop: plan.stopToFit.map((x) => ({ id: x.id, name: x.name, mb: Math.round(x.mb) })) } });
-// stop only what the person agreed to (and only if it is still running), then wait for its memory to come back
-async function stopFirst(ids) {
-  const live = new Set([...(snap?.services || []), ...(snap?.detected || [])].filter((x) => x.running || x.starting).map((x) => x.id));
-  const todo = (Array.isArray(ids) ? ids : []).map(String).filter((id) => live.has(id));
-  for (const id of todo) await stopService(id);
-  for (let i = 0; i < 20 && todo.length; i++) {
-    await new Promise((r) => setTimeout(r, 500));
-    const s2 = await sample().catch(() => null); if (!s2) break;
-    if (!todo.some((id) => [...(snap.services || []), ...(snap.detected || [])].find((x) => x.id === id && x.running))) break;
-  }
-  return todo;
+const askFirst = (plan, ids) => ({ ok: false, confirm: { text: plan.text, level: plan.level, fits: plan.fits, learned: ids.every((id) => expectedFor(id).source === 'learned'),
+  stop: plan.stopToFit.map((x) => ({ id: x.id, name: x.name, mb: Math.round(x.mb) })) } });
+const _startHooks = { ports: () => ports(true) };
+// stop only what the person agreed to (and only if it is still running, and never one of keepIds), then wait for
+// those processes to exit (the 5-second sampler sees the memory come back; this never re-runs it). Returns the ids
+// that were stopped and are gone.
+async function stopFirst(ids, keepIds = []) {
+  const live = [...(snap?.services || []), ...(snap?.detected || [])].filter((x) => x.running || x.starting);
+  const todo = live.filter((x) => (Array.isArray(ids) ? ids : []).map(String).includes(x.id) && !keepIds.includes(x.id));
+  const stopped = [];
+  for (const x of todo) { const r = await stopService(x.id); if (r.ok) stopped.push(x); }
+  const pids = stopped.flatMap((x) => x.pids || []);
+  for (let i = 0; i < 20 && pids.some(alive); i++) await new Promise((r) => setTimeout(r, 500));
+  portCache.t = 0;
+  return stopped.filter((x) => !(x.pids || []).some(alive)).map((x) => x.id);
 }
 async function startService(id, opts = {}) {
   const s = config.services.find((x) => x.id === id);
   if (!s) return { ok: false, msg: 'Unknown service' };
-  if (opts.stopFirst?.length) await stopFirst(opts.stopFirst);
-  else if (!opts.force) { const plan = startPlan([id]); if (plan && plan.level !== 'ok') return askFirst(plan); }
-  const pm = await ports(true);
+  const pm = await _startHooks.ports();
   if (Object.values(pm).some((p) => p.includes(String(s.port)))) return { ok: false, msg: `${s.name} is already running on :${s.port}` };
+  if (opts.stopFirst?.length) {
+    const gone = await stopFirst(opts.stopFirst);
+    // nothing could be stopped (already gone, or it refused): look again rather than start blind
+    if (!gone.length && !opts.force) { const plan = startPlan([id]); if (plan && plan.level !== 'ok') return askFirst(plan, [id]); }
+  } else if (!opts.force) { const plan = startPlan([id]); if (plan && plan.level !== 'ok') return askFirst(plan, [id]); }
   const cwd = svcDir(s);
   if (!fs.existsSync(cwd)) return { ok: false, msg: 'Folder not found: ' + cwd };
   const fd = fs.openSync(path.join(LOG_DIR, s.id + '.log'), 'w');
@@ -426,12 +433,12 @@ async function stopService(id) {
 }
 async function restartService(id) {
   const r = await stopService(id);
-  if (!r.ok) return startService(id);
+  if (!r.ok) return startService(id, { force: true });
   const s = config.services.find((x) => x.id === id);
   for (let i = 0; i < 20; i++) {
     await new Promise((res) => setTimeout(res, 1000));
     const pm = await ports(true);
-    if (!Object.values(pm).some((p) => p.includes(String(s.port)))) return startService(id);
+    if (!Object.values(pm).some((p) => p.includes(String(s.port)))) return startService(id, { force: true }); // its own memory came back: never ask
   }
   return { ok: false, msg: `Port ${s.port} is still busy; try again` };
 }
@@ -2025,12 +2032,14 @@ async function applyProfile(id, opts = {}) {
   const prof = config.profiles.find((p) => p.id === id);
   if (!prof) return { ok: false, msg: 'Unknown profile' };
   if (profileJob && profileJob.running) return { ok: false, msg: 'Already switching, wait a moment' };
-  if (opts.stopFirst?.length) await stopFirst(opts.stopFirst);
-  else if (!opts.force) {
+  if (opts.stopFirst?.length) {
+    profileJob = { id, name: prof.name, running: true, step: 'Stopping servers first', started: Date.now() }; // a second click waits
+    try { await stopFirst(opts.stopFirst, prof.services); } finally { profileJob.running = false; }
+  } else if (!opts.force) {
     const live = (snap?.services || []).filter((x) => x.running || x.starting);
     const toStart = prof.services.filter((sid) => !live.some((x) => x.id === sid)), freed = live.filter((x) => !prof.services.includes(x.id)).map((x) => x.id);
-    const plan = toStart.length ? startPlan(toStart, freed) : null;
-    if (plan && plan.level !== 'ok') return askFirst(plan);
+    const plan = toStart.length ? startPlan(toStart, freed, prof.services) : null;
+    if (plan && plan.level !== 'ok') return askFirst(plan, toStart);
   }
   profileJob = { id, name: prof.name, running: true, step: 'Stopping servers not in this profile', started: Date.now() };
   (async () => {
@@ -2220,29 +2229,40 @@ function preToolDecision(body, pid, agent = 'claude') {
   const tooLow = (freePct >= 0 && freePct < T.criticalFreePct) || (mins != null && mins < T.alertMinutes) || (needGb * GB > availB * 0.9 && freePct < T.warnFreePct + 5);
   if (!tooLow) return beforeTrouble(s, body, cmd, what, needGb, availB, agent, pid);
   const sug = suggestions(s, pid);
-  const reason = `DevMon blocked this: memory is low (${freePct}% free, about ${gb(availB)} available${mins != null ? `, running out in ~${Math.round(mins)} min` : ''}) and ${what} usually needs about ${needGb} GB. Running it now could crash the ${IS_LINUX ? 'computer' : 'Mac'}${agent === 'cli' ? '' : ` and this ${AGENT_NAMES[agent] || 'Claude'} session`}. ` +
+  const reason = `DevMon blocked this: memory is low (${freePct >= 0 ? `${freePct}% free, ` : ''}about ${gb(availB)} available${mins != null ? `, running out in ~${Math.round(mins)} min` : ''}) and ${what} usually needs about ${needGb} GB. Running it now could crash the ${IS_LINUX ? 'computer' : 'Mac'}${agent === 'cli' ? '' : ` and this ${AGENT_NAMES[agent] || 'Claude'} session`}. ` +
     (sug.length ? `Free memory first, e.g.:\n- ${sug.join('\n- ')}\n` : '') +
     (agent === 'cli' ? 'Then try again, or run it anyway with: devmon guard --force -- <command>' : `Then try again. If the user says to run it anyway, prefix the command with DEVMON_FORCE=1.`);
   BLOCKED.push({ t: Date.now(), kind: 'memory', cmd: cmd.slice(0, 200), what, freePct, agent: AGENT_NAMES[agent] || 'Claude' });
   if (BLOCKED.length > 50) BLOCKED.shift();
-  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason }, systemMessage: `DevMon: held back ${what}, memory is low (${freePct}% free)` };
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason }, systemMessage: `DevMon: held back ${what}, memory is low (${freePct >= 0 ? `${freePct}% free` : `about ${gb(availB)} available`})` };
 }
 // memory is fine now, but this command would tip it under "tight": Claude asks the person (its hook can); agents
 // whose hooks can't ask aren't blocked while memory is still fine
+const ASKED = new Map(); // `${folder}|${what}` → when Claude last asked: not again for 15 minutes
+const resetAsked = () => ASKED.clear();
 function beforeTrouble(s, body, cmd, what, needGb, availB, agent, pid) {
   if (agent !== 'claude') return null;
   const cwd = typeof body?.cwd === 'string' ? body.cwd : null, inside = (a, b) => a === b || a.startsWith(b + path.sep);
   // the learned size of the server whose folder this runs in, when DevMon knows one
   let learned = 0;
   try {
-    const store = loadPatterns(), svc = cwd && config.services.find((c) => inside(cwd, svcDir(c)));
-    const key = svc ? `svc:${svc.id}` : cwd && projectRoot(cwd) ? `det:${projectRoot(cwd)}` : null;
-    const b = key && PAT.baseline(store, key, Date.now()); if (b && b.days >= 1) learned = b.p95;
+    // a server's learned size only for a command that starts a server, and only if that server isn't running already
+    // (then its memory is already counted)
+    if (/server|\bapp\b/.test(what)) {
+      const store = loadPatterns(), svc = cwd && config.services.filter((c) => inside(cwd, svcDir(c))).sort((a, b) => svcDir(b).length - svcDir(a).length)[0];
+      const key = svc ? `svc:${svc.id}` : cwd && projectRoot(cwd) ? `det:${projectRoot(cwd)}` : null;
+      const up = [...(s.services || []), ...(s.detected || [])].some((x) => (x.running || x.starting) && (svc ? x.id === svc.id : x.project && x.project === projectRoot(cwd)));
+      const b = key && !up && PAT.baseline(store, key, Date.now()); if (b && b.days >= 1) learned = b.p95;
+    }
   } catch {}
   const need = Math.max(needGb * GB, learned), afterPct = (100 * (availB - need)) / s.mem.total;
-  if (afterPct >= config.thresholds.warnFreePct) return null;
+  // ask only when it would make memory critical (tight alone is common on an 8 GB Mac), and once per folder and kind
+  if (afterPct >= config.thresholds.criticalFreePct) return null;
+  const key = `${cwd || ''}|${what}`;
+  if (Date.now() - (ASKED.get(key) || 0) < 15 * 60000) return null;
+  ASKED.set(key, Date.now());
   const sug = suggestions(s, pid);
-  const reason = `DevMon: memory is fine now (${s.mem.freePct}% free), but ${what} ${learned > needGb * GB ? `in this project usually uses about ${gb(learned)}` : `usually needs about ${needGb} GB`}, which would leave about ${Math.max(0, Math.round(afterPct))}% free (tight is below ${config.thresholds.warnFreePct}%).` +
+  const reason = `DevMon: memory is fine now (${s.mem.freePct >= 0 ? `${s.mem.freePct}% free` : `about ${gb(availB)} available`}), but ${what} ${learned > needGb * GB ? `in this project usually uses about ${gb(learned)}` : `usually needs about ${needGb} GB`}, which would leave about ${Math.max(0, Math.round(afterPct))}% free (critical is below ${config.thresholds.criticalFreePct}%; macOS would start swapping hard or closing apps).` +
     (sug.length ? ` To make room first: ${sug.join('; ')}.` : '') + ' Ask the user whether to go ahead or free memory first.';
   BLOCKED.push({ t: Date.now(), kind: 'memory', cmd: cmd.slice(0, 200), what, freePct: s.mem.freePct, agent: 'Claude', asked: true });
   if (BLOCKED.length > 50) BLOCKED.shift();
@@ -2563,6 +2583,6 @@ module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
-  startService, applyProfile, startPlan,
+  startService, applyProfile, startPlan, restartService, _startHooks, resetAsked,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

@@ -52,3 +52,54 @@ test("Claude is asked before a heavy command that would tip memory over; other a
   m.setSnapshot(snapWith(70, 0));
   assert.equal(m.preToolDecision(body, 0, 'claude'), null, 'plenty free: nothing to ask');
 });
+
+// ---------- final review ----------
+test('review: Restart never asks (its own memory comes back); it stops and starts again', async () => {
+  const s = snapWith(30, 1500); s.services.find((x) => x.id === 'web').running = true;
+  m.setSnapshot(s);
+  const plan = m.startPlan(['web'], ['web']);
+  assert.ok(!plan || plan.level === 'ok' || plan.afterPct > 20, 'a restart frees what it starts');
+  const r = await m.restartService('web');
+  assert.ok(!r.confirm, JSON.stringify(r));
+});
+
+test("review: a profile never offers to stop its own servers", async () => {
+  m.getConfig().profiles = [{ id: 'p2', name: 'Both', services: ['api', 'web'] }];
+  const s = snapWith(T().warnFreePct + 3, 1500); m.setSnapshot(s);
+  const r = await m.applyProfile('p2');
+  if (r.confirm) assert.ok(!r.confirm.stop.some((x) => x.id === 'web'), JSON.stringify(r.confirm.stop));
+});
+
+test('review: Start on a server already running answers "already running", without asking', async () => {
+  m.setSnapshot(snapWith(T().warnFreePct + 1));
+  const was = m._startHooks.ports; m._startHooks.ports = async () => ({ 1: ['45991'] });
+  const r = await m.startService('api', {}); m._startHooks.ports = was;
+  assert.ok(!r.confirm); assert.match(r.msg, /already running/);
+});
+
+test('review: waiting for a stop never re-runs the whole sample', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'server.js'), 'utf8');
+  const fn = src.slice(src.indexOf('async function stopFirst'), src.indexOf('async function startService'));
+  assert.doesNotMatch(fn, /\bsample\(/);
+});
+
+test('review: Claude is asked only when a build would make memory critical, and not again for a while', () => {
+  const crit = T().criticalFreePct, body = (c) => ({ tool_name: 'Bash', tool_input: { command: c }, cwd: proj });
+  m.resetAsked(); // the earlier test asked about the same build here
+  // 8 GB, enough free that a 2.5 GB build leaves more than critical: no question
+  m.setSnapshot(snapWith(crit + 40, 0));
+  assert.equal(m.preToolDecision(body('npm run build'), 0, 'claude'), null);
+  // a 2.5 GB build that would leave less than critical: asked once, then quiet for the same thing in the same folder
+  m.setSnapshot(snapWith(T().warnFreePct + 8, 0));
+  assert.equal(m.preToolDecision(body('npm run build'), 0, 'claude')?.hookSpecificOutput?.permissionDecision, 'ask');
+  assert.equal(m.preToolDecision(body('npm run build'), 0, 'claude'), null, 'asked a moment ago');
+  const r = m.preToolDecision(body('npm run build'), 0, 'claude');
+  assert.equal(r, null);
+});
+
+test('review: unknown free memory never says "-1% free"', () => {
+  m.resetAsked && m.resetAsked();
+  const s = snapWith(30, 0); s.mem.freePct = -1; s.mem.used = 8 * GB * 0.75; m.setSnapshot(s);
+  const r = m.preToolDecision({ tool_name: 'Bash', tool_input: { command: 'npm run build' }, cwd: proj + '/x' }, 0, 'claude');
+  if (r) assert.doesNotMatch(JSON.stringify(r), /-1% free/);
+});
