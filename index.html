@@ -93,7 +93,7 @@
   td.empty{padding:18px 8px;border-bottom:0}tbody tr:hover td.empty{background:none}
   .gdesc{font-size:11px;color:var(--mut);margin-top:3px;line-height:1.3}
   .tag{font-size:11px;padding:1px 7px;border-radius:5px;background:var(--chip);color:var(--chip-tx);white-space:nowrap}
-  .tag.up{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad-tx)}.tag.ok{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}.tag.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
+  .tag.up{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad-tx)}.tag.ok{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}.tag.bad{background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--bad-tx)}.tag.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
   button{background:var(--btn);color:var(--tx);border:1px solid var(--btn-line);border-radius:8px;padding:0 11px;height:28px;font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;transition:border-color .12s,background .12s,box-shadow .12s}
   button:hover{border-color:var(--acc);background:color-mix(in srgb,var(--acc) 8%,var(--btn))}
   button.danger{color:var(--danger-tx);border-color:var(--danger-line)}button.danger:hover{background:var(--danger-bg)}
@@ -114,6 +114,11 @@
   /* security card */
   .sec-list{display:grid;gap:8px;margin-top:10px}
   .sec-cmd a{color:var(--acc)}
+  .sys-list{display:grid;gap:2px}
+  .sys-row{display:grid;grid-template-columns:96px minmax(0,1fr) auto;gap:4px 12px;align-items:center;padding:7px 10px;border-radius:8px}
+  .sys-row.off{background:color-mix(in srgb,var(--bad) 8%,transparent)}
+  .sys-row .sub{font-size:13px}.sys-how{margin-top:2px;color:var(--soft-tx)}
+  @media (max-width:700px){.sys-row{grid-template-columns:1fr}}
   .sec-h{font-size:14px;font-weight:600;color:var(--tx);margin:16px 0 4px}.sec-h:first-child{margin-top:4px}
   .sec-item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;align-items:start;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--row)}
   .sec-lv{font:600 11px ui-monospace,"SF Mono",Menlo,monospace;padding:2px 8px;border-radius:999px;margin-top:2px;border:1px solid currentColor}
@@ -690,7 +695,18 @@ async function loadSecurity() {
   const open = v.items.filter((i) => i.level && !i.trusted), fine = v.items.filter((i) => !i.level || i.trusted);
   const P = v.programs || { idle: true, items: [], fine: 0 };
   const progOpen = P.items.filter((i) => !i.trusted), progFine = P.fine + P.items.filter((i) => i.trusted).length;
-  const total = open.length + progOpen.length;
+  const Y = v.system || { idle: true, items: [], toLookAt: 0 };
+  const total = open.length + progOpen.length + (Y.toLookAt || 0);
+  const sysTag = { on: '<span class="tag ok">on</span>', off: '<span class="tag bad">off</span>', unknown: '<span class="tag">couldn\'t check</span>', info: '<span class="tag warn">on</span>' };
+  const sysRow = (c) => `<div class="sys-row ${c.state}">
+      <span>${sysTag[c.state] || ''}</span>
+      <div><b>${esc(c.name)}</b> <span class="sub">${esc(c.why)}</span>
+        ${c.state !== 'on' ? `<div class="sub sys-how">${esc(c.how)}</div>` : ''}</div>
+      <div>${c.url && c.state !== 'on' && c.state !== 'unknown' ? `<button ${c.state === 'off' ? 'class="primary"' : ''} onclick="post('/api/security/open-settings',{id:'${esc(c.id)}'})">Open Settings</button>` : ''}</div>
+    </div>`;
+  const sysMain = Y.items.filter((c) => c.state !== 'info'), sysInfo = Y.items.filter((c) => c.state === 'info');
+  const sysHtml = Y.idle ? '' : `<h3 class="sec-h">System protection</h3><div class="sys-list">${sysMain.map(sysRow).join('')}</div>
+    ${sysInfo.length ? `<div class="sub" style="margin:8px 0 2px">Worth knowing</div><div class="sys-list">${sysInfo.map(sysRow).join('')}</div>` : ''}`;
   $('secSum').textContent = v.idle ? '' : total ? `${total} to look at` : 'nothing suspicious';
   const progRow = (i) => `<div class="sec-item">
       <span class="sec-lv ${i.level}">${i.level}</span>
@@ -741,7 +757,7 @@ async function loadSecurity() {
       ${i.fix ? `<div class="sec-fix">Needs admin rights, so DevMon won't touch it. To disable it yourself, in Terminal: ${esc(i.fix)}</div>` : ''}
     </div>`;
   const who = (i) => i.own ? 'DevMon itself' : i.trusted ? 'you trusted it' : i.signature?.name ? `signed by ${esc(i.signature.name)}` : i.signature?.adhoc ? 'Homebrew' : '';
-  $('security').innerHTML = `${v.idle ? '' : `<h3 class="sec-h">What starts by itself</h3>` + (open.length ? `<div class="sec-list">${open.map(row).join('')}</div>`
+  $('security').innerHTML = `${sysHtml}${v.idle ? '' : `<h3 class="sec-h">What starts by itself</h3>` + (open.length ? `<div class="sec-list">${open.map(row).join('')}</div>`
       : '<div>Nothing that starts by itself looks suspicious.</div>')}
     ${v.quarantine.length ? `<details open><summary>In quarantine (${v.quarantine.length})</summary><div class="sec-fine">${v.quarantine.map((q) => `<div><b>${esc(q.label)}</b> <span class="sub">· from ${esc(q.from)} · ${ago(q.at)}</span></div>
       <div><button onclick="secAct('restore','${esc(q.qid)}')">Restore</button></div>`).join('')}</div></details>` : ''}
