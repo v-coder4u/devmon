@@ -75,7 +75,8 @@ test('Trust hides one until it changes; Move to Trash moves a download through t
   const s = (await m.afterLinkScan()).items.find((i) => i.label === 'Update-Player.command');
   const r = await m.trashLinkItem(s.id);
   assert.equal(r.ok, true, r.msg);
-  assert.ok(!fs.existsSync(script)); assert.ok(fs.existsSync(path.join(HOME, '.Trash', 'Update-Player.command')));
+  // the freedesktop Trash (Linux) keeps files in files/
+  assert.ok(!fs.existsSync(script)); assert.ok(fs.existsSync(path.join(HOME, '.Trash', ...(process.platform === 'linux' ? ['files'] : []), 'Update-Player.command')));
   const no = await m.trashLinkItem((await m.afterLinkScan()).items.find((i) => i.group === 'network').id);
   assert.equal(no.ok, false, 'only downloads can be moved to the Trash');
 });
