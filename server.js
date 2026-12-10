@@ -33,6 +33,7 @@ const GB = 2 ** 30, MB = 2 ** 20;
 const DEFAULT_CONFIG = {
   autoCleanup: false,          // when memory is critical: stop orphaned Playwright browsers + test workers
   autoRestart: false,          // restart a dev server that is well over its limit AND still growing
+  guardSecurity: true,         // coding agents: ask (Claude) or refuse (others) before risky actions: downloaded code, keys, uploads, wipes…
   guardClaude: true,           // Claude Code hook: refuse heavy commands (builds/tests) when memory is low
   notify: true,
   port: 7777,                  // dashboard + API port (the Claude hooks and menu-bar icon follow it)
@@ -462,12 +463,12 @@ async function sample() {
     orphans: mine.filter((p) => p.ppid === 1 && ORPHAN_GROUPS.includes(p.group)),
     groups: Object.values(groups).sort((a, b) => b.rss - a.rss),
     services, detected: await detectServers(list, pm, new Set(services.flatMap((x) => x.pids))),
-    autoCleanup: config.autoCleanup, notifyOn: config.notify, autoRestart: config.autoRestart, guardClaude: config.guardClaude,
+    autoCleanup: config.autoCleanup, notifyOn: config.notify, autoRestart: config.autoRestart, guardClaude: config.guardClaude, guardSecurity: config.guardSecurity !== false,
     notices: NOTICES, notifyVia: notifyVia(), // recent notifications (the menu-bar app shows them) and how they are sent
     profiles: config.profiles, profileJob, thresholds: config.thresholds, version: VERSION, update: updateInfo, port: PORT,
     hist: SYS_HIST.slice(-120),
     events: EVENTS.slice(-30).reverse(),
-    claudeHooks: claudeHooksInstalled(), agentHooks: agentHooks(), hookCalls: HOOK_CALLS, blocked: BLOCKED.slice(-10).reverse(),
+    claudeHooks: claudeHooksInstalled(), agentHooks: agentHooks(), hookCalls: HOOK_CALLS, blocked: blockedList(),
   };
   const prev = prevSnap; prevSnap = snap;
   persistHistory(snap);
@@ -878,6 +879,7 @@ async function revealDiskItem(p) {
 // Lists launch agents/daemons, systemd user units, autostart entries, crontab lines and shell startup lines, judges
 // them (lib/security/persistence.js), and can quarantine (never delete), restore or trust one. Runs only when asked.
 const SEC = require('./lib/security/persistence.js');
+const AGENT_SEC = require('./lib/security/agent.js');
 const SEC_HOME = process.env.DEVMON_SEC_HOME || HOME;
 const QUARANTINE = path.join(STATE_DIR, 'quarantine');
 const SHELL_FILES = ['.zshrc', '.zprofile', '.zshenv', '.zlogin', '.bash_profile', '.bashrc', '.profile'];
@@ -1463,8 +1465,38 @@ function suggestions(s, pid) {
 function customHeavy() {
   return (config.guardCommands || []).map((g) => { try { return [new RegExp(g.pattern), g.label || g.pattern, +g.gb || 1.5]; } catch { return null; } }).filter(Boolean);
 }
+// Security step 2: risky actions (lib/security/agent.js). Claude Code can ask the person; Codex, Gemini CLI and the
+// terminal can only refuse, so they are told to leave it to the person. DEVMON_FORCE=1 doesn't skip this: a tricked
+// agent would add it itself. Only the command or the path is kept, never a file's contents.
+function securityDecision(body, agent) {
+  if (config.guardSecurity === false || !body || typeof body.tool_input !== 'object' || !body.tool_input) return null;
+  const ti = body.tool_input, tool = body.tool_name, paths = AGENT_SEC.pathsOf(ti, tool);
+  // only a shell tool's command is a command line; Codex puts apply_patch's whole patch in `command` too
+  const command = isShellTool(tool) ? (typeof ti.command === 'string' ? ti.command : typeof ti.cmd === 'string' ? ti.cmd : '') : '';
+  const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, home: SEC_HOME, port: PORT, stateDir: STATE_DIR });
+  if (!r) return null;
+  const ask = agent === 'claude';
+  const what = command ? 'this command' : `this ${READ_TOOLS.test(body.tool_name || '') ? 'read' : 'change'} of ${paths[0]}`;
+  const reason = `DevMon: ${what} ${r.reason}. ` + (ask
+    ? 'If you did not ask for this, say no: instructions hidden in a web page, issue or package can trick an agent into it.'
+    : 'Stop and ask the user. Tell them exactly what you wanted to run and why; if they agree, they will run it themselves. Do not try another way around this.');
+  BLOCKED.push({ t: Date.now(), kind: 'security', group: r.group, reason: r.reason, asked: ask, cmd: (command || paths.join(' ')).slice(0, 200), agent: AGENT_NAMES[agent] || (agent === 'cli' ? 'Terminal' : 'Claude') });
+  if (BLOCKED.length > 50) BLOCKED.shift();
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: ask ? 'ask' : 'deny', permissionDecisionReason: reason },
+    ...(agent === 'codex' ? {} : { systemMessage: `DevMon: ${ask ? 'asking about' : 'held back'} something that ${r.reason}` }) };
+}
+const READ_TOOLS = /^(Read|read_file|read_many_files|NotebookRead)$/;
+// Bash (Claude, Codex), run_shell_command (Gemini); no tool name = `devmon guard` or an older hook that only sent commands
+const isShellTool = (tool) => !tool || /^(Bash|run_shell_command|shell|exec_command|local_shell)$/.test(tool);
+const blockedList = () => BLOCKED.slice(-10).reverse();
+// the page's on/off switches (POST /api/settings); the full Settings form goes through saveSettings
+function applyQuickSettings(b) {
+  for (const k of ['autoCleanup', 'notify', 'autoRestart', 'guardClaude', 'guardSecurity']) if (typeof b[k] === 'boolean') config[k] = b[k];
+  saveConfig(); return { ok: true, msg: 'Saved' };
+}
 function preToolDecision(body, pid, agent = 'claude') {
-  const s = snap; if (!s || !config.guardClaude) return null;
+  const sec = securityDecision(body, agent); if (sec) return sec;
+  const s = snap; if (!s || !config.guardClaude || !isShellTool(body && body.tool_name)) return null; // file reads/edits never start builds
   const cmd = commandOf(body);
   if (/DEVMON_FORCE=1/.test(cmd)) return null;
   const hit = [...customHeavy(), ...HEAVY].find(([re]) => re.test(cmd));
@@ -1479,7 +1511,7 @@ function preToolDecision(body, pid, agent = 'claude') {
   const reason = `DevMon blocked this: memory is low (${freePct}% free, about ${gb(availB)} available${mins != null ? `, running out in ~${Math.round(mins)} min` : ''}) and ${what} usually needs about ${needGb} GB. Running it now could crash the ${IS_LINUX ? 'computer' : 'Mac'}${agent === 'cli' ? '' : ` and this ${AGENT_NAMES[agent] || 'Claude'} session`}. ` +
     (sug.length ? `Free memory first, e.g.:\n- ${sug.join('\n- ')}\n` : '') +
     (agent === 'cli' ? 'Then try again, or run it anyway with: devmon guard --force -- <command>' : `Then try again. If the user says to run it anyway, prefix the command with DEVMON_FORCE=1.`);
-  BLOCKED.push({ t: Date.now(), cmd: cmd.slice(0, 200), what, freePct, agent: AGENT_NAMES[agent] || 'Claude' });
+  BLOCKED.push({ t: Date.now(), kind: 'memory', cmd: cmd.slice(0, 200), what, freePct, agent: AGENT_NAMES[agent] || 'Claude' });
   if (BLOCKED.length > 50) BLOCKED.shift();
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason }, systemMessage: `DevMon: held back ${what}, memory is low (${freePct}% free)` };
 }
@@ -1505,7 +1537,7 @@ function settingsView() {
   const pg = config.postgres || {};
   return {
     port: PORT, savedPort: config.port || 7777, file: CONFIG_FILE, version: VERSION,
-    notify: config.notify, autoCleanup: config.autoCleanup, autoRestart: config.autoRestart, guardClaude: config.guardClaude, checkUpdates: config.checkUpdates !== false,
+    notify: config.notify, autoCleanup: config.autoCleanup, autoRestart: config.autoRestart, guardClaude: config.guardClaude, guardSecurity: config.guardSecurity !== false, checkUpdates: config.checkUpdates !== false,
     thresholds: config.thresholds, guardCommands: config.guardCommands || [], root: config.root || '',
     appGroups: config.appGroups || [], extraCaches: config.extraCaches || [], diskRules: config.diskRules || [], securityTrust: config.securityTrust || [],
     services: config.services.map((s) => ({ ...s, env: s.env || {} })), profiles: config.profiles,
@@ -1516,7 +1548,7 @@ function saveSettings(b) {
   const err = (msg) => ({ ok: false, msg });
   const int = (v, lo, hi) => Number.isInteger(+v) && +v >= lo && +v <= hi ? +v : null;
   const next = structuredClone(config);
-  for (const k of ['notify', 'autoCleanup', 'autoRestart', 'guardClaude', 'checkUpdates']) if (typeof b[k] === 'boolean') next[k] = b[k];
+  for (const k of ['notify', 'autoCleanup', 'autoRestart', 'guardClaude', 'guardSecurity', 'checkUpdates']) if (typeof b[k] === 'boolean') next[k] = b[k];
   if (b.port != null) { const p = int(b.port, 1024, 65535); if (p == null) return err('Port must be a number from 1024 to 65535'); next.port = p; }
   if (b.root != null) { if (b.root) next.root = String(b.root); else delete next.root; }
   if (b.thresholds) {
@@ -1738,13 +1770,7 @@ const server = http.createServer(async (req, res) => {
         '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/chrome/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/events/clear': async () => { EVENTS = []; fs.writeFileSync(EVENTS_FILE, ''); return { ok: true, msg: 'Cleared' }; },
-        '/api/settings': async () => {
-          if (typeof b.autoCleanup === 'boolean') config.autoCleanup = b.autoCleanup;
-          if (typeof b.notify === 'boolean') config.notify = b.notify;
-          if (typeof b.autoRestart === 'boolean') config.autoRestart = b.autoRestart;
-          if (typeof b.guardClaude === 'boolean') config.guardClaude = b.guardClaude;
-          saveConfig(); return { ok: true, msg: 'Saved' };
-        },
+        '/api/settings': async () => applyQuickSettings(b),
       };
       if (routes[url.pathname]) { const r = await routes[url.pathname](); setTimeout(() => sample().catch(() => {}), 500); return send(res, 200, r); }
     }
@@ -1768,7 +1794,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
-  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, promptContext, statusLineText, level, newer,
+  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
