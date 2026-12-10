@@ -165,6 +165,8 @@
   .sys-row.off{background:color-mix(in srgb,var(--bad) 8%,transparent)}
   .sys-row .sub{font-size:13px}.sys-how{margin-top:2px;color:var(--soft-tx)}
   @media (max-width:700px){.sys-row{grid-template-columns:1fr}}
+  .sec-bulk{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0 4px}
+  .sec-untrack{margin-top:14px;display:grid;gap:6px}.sec-untrack .sec-fix{grid-column:auto}.sec-untrack .sec-fix button{margin-left:6px;height:22px;font-size:11px}
   .sec-h{font-size:14px;font-weight:600;color:var(--tx);margin:16px 0 4px}.sec-h:first-child{margin-top:4px}
   .sec-item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;align-items:start;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--row)}
   .sec-lv{font:600 11px ui-monospace,"SF Mono",Menlo,monospace;padding:2px 8px;border-radius:999px;margin-top:2px;border:1px solid currentColor}
@@ -795,22 +797,34 @@ async function loadSecurity() {
   const kOpen = K.items.filter((i) => !i.trusted);
   const SECRET_KIND = { committed: 'in a file git tracks', 'env-tracked': '.env file git tracks', 'env-unignored': '.env file git would commit', readable: 'others can read it', history: 'shell history' };
   const keyList = (i) => i.keys ? `<div class="sec-cmd">${i.keys.slice(0, 4).map((k) => `${esc(k.name)} ${esc(k.masked)} · line ${Number(k.line)}${k.rotate ? ` · <a href="${esc(k.rotate)}" target="_blank" rel="noopener">replace it</a>` : ''}`).join('<br>')}${i.keys.length > 4 ? `<br>and ${i.keys.length - 4} more` : ''}</div>` : '';
-  const secretRow = (i) => `<div class="sec-item">
-      <span class="sec-lv ${i.level}">${i.level}</span>
-      <div><b>${esc(i.label)}</b> <span class="sub">· ${esc(SECRET_KIND[i.type] || i.type)} · ${esc(i.shortFile)}</span>
-        ${keyList(i)}
-        <ul class="sec-why">${i.reasons.map((r) => `<li>${esc(r[0].toUpperCase() + r.slice(1))}</li>`).join('')}</ul></div>
+  // one row per file: a .env file git tracks and others can read is one problem with two parts, not two problems
+  const byFile = new Map(); for (const i of kOpen) (byFile.get(i.file) || byFile.set(i.file, []).get(i.file)).push(i);
+  const groups = [...byFile.values()].map((list) => ({ list, level: list.some((i) => i.level === 'high') ? 'high' : 'medium', first: list[0],
+    readable: list.find((i) => i.type === 'readable'), env: list.find((i) => /^env-/.test(i.type)) }));
+  const secretRow = (g) => { const i = g.first, ids = g.list.map((x) => x.id).join(',');
+    return `<div class="sec-item">
+      <span class="sec-lv ${g.level}">${g.level}</span>
+      <div><b>${esc(i.label)}</b> <span class="sub">· ${esc(g.list.map((x) => SECRET_KIND[x.type] || x.type).join(' · '))} · ${esc(i.shortFile)}</span>
+        ${g.list.map(keyList).join('')}
+        <ul class="sec-why">${g.list.flatMap((x) => x.reasons).map((r) => `<li>${esc(r[0].toUpperCase() + r.slice(1))}</li>`).join('')}</ul></div>
       <div class="sec-acts">
         <button onclick="post('/api/security/reveal',{id:'${i.id}'})">Show in ${IS_MAC() ? 'Finder' : 'Files'}</button>
-        ${i.type === 'readable' ? `<button class="primary" onclick="secAct('fix','${i.id}')">Make private</button>` : ''}
-        ${/^env-/.test(i.type) ? `<button class="primary" onclick="secAct('ignore','${i.id}')">Add to .gitignore</button>` : ''}
-        <button onclick="secAct('trust','${i.id}')">Trust</button>
+        ${g.readable ? `<button class="primary" onclick="secAct('fix','${g.readable.id}')">Make private</button>` : ''}
+        ${g.env ? `<button class="primary" onclick="secAct('ignore','${g.env.id}')">Add to .gitignore</button>` : ''}
+        <button onclick="secTrustAll('${ids}','${nq(i.label)}')">Trust</button>
       </div>
-      ${i.command ? `<div class="sec-fix">To stop git tracking it (your file stays), in Terminal: ${esc(i.command)}</div>` : ''}
-    </div>`;
+    </div>`; };
+  const fixIds = groups.filter((g) => g.readable).map((g) => g.readable.id), ignIds = groups.filter((g) => g.env).map((g) => g.env.id);
+  const bulk = fixIds.length + ignIds.length > 1 ? `<div class="sec-bulk">
+      ${fixIds.length > 1 ? `<button class="primary" onclick="secBulk('fix-all','${fixIds.join(',')}')">Make all private (${fixIds.length})</button>` : ''}
+      ${ignIds.length > 1 ? `<button class="primary" onclick="secBulk('ignore-all','${ignIds.join(',')}')">Add all to .gitignore (${ignIds.length})</button>` : ''}
+      <span class="sub">${groups.length} file${groups.length > 1 ? 's' : ''}</span></div>` : '';
+  const untrack = (K.untrack || []).length ? `<div class="sec-untrack"><div><b>Stop git tracking these .env files</b> <span class="sub">Your files stay where they are; this only removes them from what git commits, not from its history.</span></div>
+      ${K.untrack.map((u) => `<div class="sec-fix">${esc(u.repo)} · ${Number(u.files)} file${u.files > 1 ? 's' : ''}<br>${esc(u.command)} <button onclick="copy(${esc(JSON.stringify(u.command))})">Copy</button></div>`).join('')}
+      <div class="sub">If they hold real keys and the project was ever pushed, replace those keys too: they're still in its history.</div></div>` : '';
   const secretsHtml = `<h3 class="sec-h">Secrets <button style="margin-left:8px" onclick="secretsScan()">${K.idle ? 'Scan for secrets' : 'Scan again'}</button></h3>
     ${K.idle ? '<div>Looks for keys and tokens in files git tracks, .env files git would commit, key files other users can read, and keys in your shell history. Reads more than the other checks, so it has its own button.</div>'
-      : `${kOpen.length ? `<div class="sec-list">${kOpen.map(secretRow).join('')}</div>` : '<div>Nothing exposed.</div>'}
+      : `${kOpen.length ? `${bulk}<div class="sec-list">${groups.map(secretRow).join('')}</div>${untrack}` : '<div>Nothing exposed.</div>'}
     <div class="sub" style="margin-top:6px">Checked ${Number(K.repos)} git project${K.repos === 1 ? '' : 's'} in ${esc(K.root || '~')} (${Number(K.files).toLocaleString()} files) ${ago(K.scannedAt)}${K.skipped ? `; skipped ${Number(K.skipped)} you haven't committed to` : ''}. Keys are shown masked and never leave your ${IS_MAC() ? 'Mac' : 'computer'}. ${esc(K.note || '')}</div>`}`;
   const progHtml = P.idle ? '' : `<h3 class="sec-h">Running programs</h3>${progOpen.length ? `<div class="sec-list">${progOpen.map(progRow).join('')}</div>` : '<div>No running program looks suspicious.</div>'}
     <div class="sub" style="margin-top:6px">${progFine} other program${progFine === 1 ? '' : 's'} look${progFine === 1 ? 's' : ''} fine. ${esc(P.note || '')}</div>`;
@@ -836,6 +850,18 @@ async function loadSecurity() {
     ${progHtml}
     ${secretsHtml}
     ${v.idle ? '' : `<div class="sub" style="margin-top:10px">Checked ${ago(v.scannedAt)}. Login items in System Settings → General → Login Items aren't checked yet. This is not an antivirus: macOS's own protection (XProtect) still does that.</div>`}`;
+}
+// the "all" buttons: one confirmation, then the server checks each file again before changing it
+async function secBulk(what, ids) {
+  const n = ids.split(',').length;
+  if (!confirm(what === 'fix-all' ? `Make ${n} files private?\n\nEach gets permissions 600 (only you can read it). Nothing else changes.` : `Add ${n} .env files to their projects' .gitignore?\n\nDevMon adds one block of lines to the .gitignore at the top of each project.`)) return;
+  const j = await post(`/api/security/${what}`, { ids: ids.split(',') });
+  if (j.ok) await loadSecurity();
+}
+async function secTrustAll(ids, label) {
+  if (!confirm(`Trust ${label}?\n\nDevMon won't flag it again unless it changes.`)) return;
+  for (const id of ids.split(',')) await fetch('/api/security/trust', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify({ id }) });
+  await loadSecurity();
 }
 async function secAct(what, id) {
   const sv = what === 'restore' ? null : await (await fetch('/api/security')).json();
