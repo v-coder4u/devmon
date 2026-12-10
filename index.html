@@ -620,6 +620,7 @@ function level(m, f) {
 }
 
 function render(d) {
+  if (PAGE === 'overview') loadExplain().catch(() => {}); // at most once a minute
   if (d.thresholds) TH = d.thresholds;
   if (d.osName) document.querySelectorAll('.osname').forEach((el) => (el.textContent = d.osName));
   $('tabsCard').style.display = d.platform === 'linux' ? 'none' : '';
@@ -1035,7 +1036,7 @@ async function loadExplain(force) {
   const day = (t) => (new Date(t).toDateString() === new Date().toDateString() ? '' : 'yesterday ');
   $('happened').innerHTML = `<h3>What happened <span class="sub">last 24 hours</span></h3>${v.episodes.length ? v.episodes.map((e) => `<div class="hap">
       <div class="hap-when"><b>${day(e.from)}${hhmm(e.from)}–${hhmm(e.to)}</b><span class="sub">memory got tight, down to ${Number(e.minFree)}% free</span></div>
-      <ul>${e.causes.map((c) => `<li>${esc(c.text)}</li>`).join('')}</ul>
+      ${e.causes.length ? `<ul>${e.causes.map((c) => `<li>${esc(c.text)}</li>`).join('')}</ul>` : `<div class="sub">${esc(e.note || '')}</div>`}
       ${e.advice.length ? `<div class="hap-next"><b>Next time:</b> ${e.advice.map(esc).join(' ')}</div>` : ''}</div>`).join('')
     : `<div class="sub">Memory didn't get tight (below ${Number(v.warnFreePct)}% free) in the last 24 hours.</div>`}`;
 }

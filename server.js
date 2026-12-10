@@ -281,7 +281,7 @@ async function detectServers(list, pm, known) {
       id: 'auto-' + root.pid, name: `${path.basename(project)} (${fw})`, label: path.basename(project), port, ports: [...new Set(ports)].sort((a, b) => a - b),
       cwd: cwdMap[root.pid] || project, project, cmd: root.command, kind: kindOf(listener.group), detected: true,
       exists: true, running: true, starting: false, managed: false, capMb: null,
-      rss: tree.reduce((a, t) => a + t.rss, 0), cpu: tree.reduce((a, t) => a + t.cpu, 0), pids: tree.map((t) => t.pid), growth,
+      rss: tree.reduce((a, t) => a + t.rss, 0), cpu: tree.reduce((a, t) => a + t.cpu, 0), pids: tree.map((t) => t.pid), memGroup: mainGroup(tree), growth,
     };
   });
 }
@@ -337,7 +337,7 @@ function serviceStatus(list, pm) {
       exists: fs.existsSync(svcDir(s)),
       running: listeners.length > 0, starting: !listeners.length && tree.length > 0,
       managed: !!(spawned[s.id] && alive(spawned[s.id])),
-      rss: tree.reduce((a, p) => a + p.rss, 0), cpu: tree.reduce((a, p) => a + p.cpu, 0), pids, growth,
+      rss: tree.reduce((a, p) => a + p.rss, 0), cpu: tree.reduce((a, p) => a + p.cpu, 0), pids, memGroup: mainGroup(tree), growth,
     };
   });
 }
@@ -1654,7 +1654,7 @@ function persistHistory(s) {
 function rangeHistory(r) {
   const ms = { '10m': 10 * 60000, '1h': 3600000, '6h': 6 * 3600000, '24h': DAY }[r] || 600000;
   const now = Date.now();
-  let pts = r === '10m' ? SYS_HIST.map(({ avail, ...x }) => x) : HIST24.filter((x) => now - x.t <= ms).map(({ avail, ...x }) => x);
+  let pts = r === '10m' ? SYS_HIST.map(({ avail, ...x }) => x) : HIST24.filter((x) => now - x.t <= ms).map(({ avail, top, srv, ...x }) => x);
   if (pts.length > 400) { const k = Math.ceil(pts.length / 400); pts = pts.filter((_, i) => i % k === 0); }
   return { from: now - ms, to: now, points: pts, events: EVENTS.filter((e) => now - e.t <= ms).map((e) => ({ t: e.t, title: e.title, likely: e.likely })) };
 }
@@ -1727,23 +1727,26 @@ function saveProfile(services, name) {
 // lib/explain.js finds the tight stretches of the last 24 hours and what started or grew before them; crashes get a
 // "why" the same way. It explains only; any fix is still the person's click.
 const EXPLAIN = require('./lib/explain.js');
+// the app group most of a server's memory is in (its launcher, npm say, is usually a small part)
+function mainGroup(tree) {
+  const by = {}; for (const p of tree) by[p.group] = (by[p.group] || 0) + p.rss;
+  return Object.entries(by).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+}
 function historyExtras(s) {
   const toMB = (b) => Math.round((b || 0) / MB);
-  const groupOf = new Map((s.top || []).map((p) => [p.pid, p.group]));
   const top = (s.groups || []).filter((g) => g.rss > 0).sort((a, b) => b.rss - a.rss).slice(0, 8).map((g) => [g.name, toMB(g.rss)]);
+  // keyed like step 1 (svc:<id>, or the project path), so two servers both called "web" stay apart
   const srv = [...(s.services || []), ...(s.detected || [])].filter((x) => x.running && x.rss > 0)
-    .map((x) => [x.label || x.name || x.id, toMB(x.rss), (x.pids || [x.pid]).map((p) => groupOf.get(p)).find(Boolean) || null]);
+    .map((x) => [patKey(x), x.name || x.label || x.id, toMB(x.rss), x.memGroup || null]);
   return { top, srv };
 }
-// what step 1 learned is normal for each saved server, by the name the history uses
-function normalByName(now) {
-  const out = {};
-  try { const store = loadPatterns(); for (const c of config.services) { const b = PAT.baseline(store, `svc:${c.id}`, now); if (b && b.days >= PAT.MIN_DAYS) out[c.name || c.id] = b.p95; } } catch {}
-  return out;
+// what step 1 learned is normal for a server, by the same key
+function explainOpts(now) {
+  let store = null; try { store = loadPatterns(); } catch {}
+  return { baseline: (k) => (store ? PAT.baseline(store, k, now) : null), warnFreePct: config.thresholds.warnFreePct };
 }
-const explainOpts = (now) => ({ normal: normalByName(now), warnFreePct: config.thresholds.warnFreePct });
-function explainView(points, now = Date.now()) {
-  const pts = points.filter((p) => now - p.t <= DAY), opts = explainOpts(now);
+function explainView(points, now = Date.now(), extra = {}) {
+  const pts = points.filter((p) => now - p.t <= DAY), opts = { ...explainOpts(now), ...extra };
   const eps = EXPLAIN.episodes(pts, opts).reverse().slice(0, 8);
   return { warnFreePct: opts.warnFreePct, episodes: eps.map((e) => ({ from: e.from, to: e.to, minFree: e.minFree, ...EXPLAIN.explain(pts, e, opts) })) };
 }
@@ -2352,7 +2355,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
-  historyExtras, explainView, whyAt,
+  historyExtras, explainView, whyAt, rangeHistory,
   recordPatterns, patternsView, patternsSummary, safePatterns, resetPatterns, reloadPatterns, applyLimit, saveProfile,
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
