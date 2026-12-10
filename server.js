@@ -787,7 +787,8 @@ async function scanHome(depth) {
   const refused = [];
   const worker = async () => { while (next < jobs.length) { const i = next++; const [p, d] = jobs[i]; const r = await _diskHooks.du(p, d); results[i] = DM.parseDu(r.out, p);
     // du couldn't read the folder itself (macOS refused it, or its permissions): say so instead of counting it as empty
-    if (r.err && new RegExp(`^du: ${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}: (Operation not permitted|Permission denied)$`, 'm').test(r.err)) refused.push(path.relative(DISK_HOME, p)); } };
+    // (macOS du: "du: /p: Permission denied"; GNU du: "du: cannot read directory '/p': Permission denied")
+    if (r.err && new RegExp(`^du: (?:cannot (?:read|open|access) directory )?'?${p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}'?: (Operation not permitted|Permission denied)$`, 'm').test(r.err)) refused.push(path.relative(DISK_HOME, p)); } };
   await Promise.all(Array.from({ length: Math.min(6, jobs.length) }, worker));
   const top = [], libKids = [];
   results.forEach((t, i) => (jobs[i][2] === 'lib' ? libKids : top).push(t));
