@@ -111,6 +111,19 @@
   .row{display:flex;gap:6px;align-items:center;justify-content:flex-end}
   .clickable{cursor:pointer}
   .blk{display:contents}.blk[hidden]{display:none}
+  /* security card */
+  .sec-list{display:grid;gap:8px;margin-top:10px}
+  .sec-item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;align-items:start;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--row)}
+  .sec-lv{font:600 11px ui-monospace,"SF Mono",Menlo,monospace;padding:2px 8px;border-radius:999px;margin-top:2px;border:1px solid currentColor}
+  .sec-lv.high{color:var(--bad)}.sec-lv.medium{color:var(--warn)}.sec-lv.low{color:var(--mut)}
+  .sec-item b{color:var(--tx);font-weight:600;word-break:break-word}.sec-item .sub{word-break:break-all}
+  .sec-cmd{font:12px ui-monospace,"SF Mono",Menlo,monospace;color:var(--soft-tx);word-break:break-all;margin-top:2px}
+  .sec-why{margin:4px 0 0;padding-left:16px;font-size:13px;color:var(--soft-tx)}
+  .sec-acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+  .sec-fix{grid-column:2/4;font:12px ui-monospace,"SF Mono",Menlo,monospace;background:var(--inset);padding:6px 8px;border-radius:6px;word-break:break-all;color:var(--soft-tx)}
+  #security details{margin-top:12px}#security summary{cursor:pointer;color:var(--soft-tx)}
+  .sec-fine{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;margin-top:6px;font-size:13px}
+  @media (max-width:700px){.sec-item{grid-template-columns:1fr}.sec-acts{justify-content:flex-start}.sec-fix{grid-column:auto}}
   /* disk map: one colour per kind of storage. Deliberately not green/amber/red, which mean status. */
   :root{--k-cache:#22a9bd;--k-deps:#8576f2;--k-build:#b08ef0;--k-devtools:#e0679f;--k-games:#d0a03c;--k-backups:#5aa0e0;--k-docker:#3f86d1;--k-media:#c2875f;--k-docs:#a9a35c;--k-apps:#5fa898;--k-library:#677996;--k-other:#4f5f7a;--k-system:#33405a;--k-trash:#8a96ab}
   #sec-disk{cursor:pointer;transition:border-color .15s}#sec-disk:hover{border-color:color-mix(in srgb,var(--acc) 55%,var(--line))}
@@ -352,6 +365,13 @@
   <section class="card c12" id="tabsCard" data-fold="tabs">
     <h2>Browser tabs <span class="sp"></span><span class="sub" id="chromeSum" style="text-transform:none;letter-spacing:0"></span><button onclick="loadTabs()">Load tabs</button></h2>
     <div id="tabs" class="sub">Works with Chrome, Brave, Edge, Arc and Chromium. Click “Load tabs”. The first time, macOS asks whether DevMon (node) may control your browser.</div>
+  </section>
+  </div>
+
+  <div class="blk" data-blk="security">
+  <section class="card c12" id="sec-security" data-fold="security">
+    <h2>Security: what starts by itself <span class="sp"></span><span class="sub" id="secSum" style="text-transform:none;letter-spacing:0"></span><button onclick="secScan()">Scan</button></h2>
+    <div id="security" class="sub">Lists everything set to start on its own (launch agents, scheduled jobs, shell startup files) and flags what looks like something an attacker left behind. Nothing changes until you choose to, and nothing is ever deleted: "Disable" moves it to a quarantine you can restore from. Click Scan.</div>
   </section>
   </div>
 
@@ -642,6 +662,47 @@ function showEvent(i) {
     ${e.macosKills && e.macosKills.length ? `<p><b>${esc(last?.osName || 'macOS')} memory log</b></p><pre>${esc(e.macosKills.join('\n'))}</pre>` : ''}`;
 }
 let tabApp = null;
+// ---------- security: what starts by itself ----------
+const SEC_KIND = { launchagent: 'Launch agent', launchdaemon: 'Launch daemon (system)', systemd: 'systemd service', autostart: 'Autostart entry', cron: 'Scheduled job (crontab)', shell: 'Shell startup file' };
+async function secScan() {
+  $('security').innerHTML = 'Scanning…';
+  await post('/api/security/scan');
+  await loadSecurity();
+}
+async function loadSecurity() {
+  const v = await (await fetch('/api/security')).json();
+  if (v.idle && !v.quarantine.length) return;
+  const open = v.items.filter((i) => i.level && !i.trusted), fine = v.items.filter((i) => !i.level || i.trusted);
+  $('secSum').textContent = v.idle ? '' : open.length ? `${open.length} to look at` : 'nothing suspicious';
+  const where = (i) => i.kind === 'cron' ? 'your crontab' : esc(i.shortFile || i.file) + (i.line && i.kind !== 'shell' ? `, line ${i.line}` : '');
+  const row = (i) => `<div class="sec-item">
+      <span class="sec-lv ${i.level}">${i.level}</span>
+      <div><b>${esc(i.label)}</b> <span class="sub">· ${esc(SEC_KIND[i.kind] || i.kind)} · ${where(i)}</span>
+        ${i.command ? `<div class="sec-cmd">${esc(i.command.length > 220 ? i.command.slice(0, 220) + '…' : i.command)}</div>` : ''}
+        <ul class="sec-why">${i.reasons.map((r) => `<li>${esc(r[0].toUpperCase() + r.slice(1))}</li>`).join('')}</ul></div>
+      <div class="sec-acts">
+        ${i.kind !== 'cron' ? `<button onclick="post('/api/security/reveal',{id:'${i.id}'})">Show in ${IS_MAC() ? 'Finder' : 'Files'}</button>` : ''}
+        ${i.canQuarantine ? `<button class="danger" onclick="secAct('quarantine','${i.id}')">Disable</button>` : ''}
+        <button onclick="secAct('trust','${i.id}')">Trust</button>
+      </div>
+      ${i.fix ? `<div class="sec-fix">Needs admin rights, so DevMon won't touch it. To disable it yourself, in Terminal: ${esc(i.fix)}</div>` : ''}
+    </div>`;
+  const who = (i) => i.own ? 'DevMon itself' : i.trusted ? 'you trusted it' : i.signature?.name ? `signed by ${esc(i.signature.name)}` : i.signature?.adhoc ? 'Homebrew' : '';
+  $('security').innerHTML = `${v.idle ? '' : open.length ? `<div class="sec-list">${open.map(row).join('')}</div>`
+      : '<div>Nothing that starts by itself looks suspicious.</div>'}
+    ${v.quarantine.length ? `<details open><summary>In quarantine (${v.quarantine.length})</summary><div class="sec-fine">${v.quarantine.map((q) => `<div><b>${esc(q.label)}</b> <span class="sub">· from ${esc(q.from)} · ${ago(q.at)}</span></div>
+      <div><button onclick="secAct('restore','${esc(q.qid)}')">Restore</button></div>`).join('')}</div></details>` : ''}
+    ${fine.length ? `<details><summary>Looks fine (${fine.length})</summary><div class="sec-fine">${fine.map((i) => `<div>${esc(i.label)} <span class="sub">· ${esc(SEC_KIND[i.kind] || i.kind)}</span></div><div class="sub">${who(i)}</div>`).join('')}</div></details>` : ''}
+    ${v.idle ? '' : `<div class="sub" style="margin-top:10px">Checked ${ago(v.scannedAt)}. Login items in System Settings → General → Login Items aren't checked yet. This is not an antivirus: macOS's own protection (XProtect) still does that.</div>`}`;
+}
+async function secAct(what, id) {
+  const it = what === 'restore' ? null : (await (await fetch('/api/security')).json()).items.find((i) => i.id === id);
+  if (what === 'quarantine' && !confirm(`Disable ${it?.label}?\n\n${it?.kind === 'shell' || it?.kind === 'cron' ? 'The line is commented out' : 'It is stopped and its file moved to DevMon\'s quarantine folder'}; nothing is deleted, and Restore puts it back.`)) return;
+  if (what === 'trust' && !confirm(`Trust ${it?.label}?\n\nDevMon won't flag it again unless its file changes.`)) return;
+  const j = await post(`/api/security/${what}`, what === 'restore' ? { qid: id } : { id });
+  if (j.ok) { if (what === 'restore') await post('/api/security/scan'); await loadSecurity(); }
+}
+
 async function loadTabs(app) {
   if (app) tabApp = app;
   $('tabs').textContent = 'Loading…';
@@ -743,6 +804,7 @@ const BLOCKS = {
   procs: ['Top processes', 'Every process by memory'],
   tabs: ['Browser tabs', 'Tabs and their memory'],
   dbs: ['Databases & containers', 'Postgres and Docker'],
+  security: ['Security', 'What starts by itself, and anything suspicious'],
 };
 const LAYOUT_DEFAULT = { order: Object.keys(BLOCKS), hidden: [], swapped: [] };
 function layout() {
@@ -1226,6 +1288,7 @@ async function tick() {
 if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
 applyTheme(localStorage.getItem('devmon-theme') || 'auto');
 tick(); setInterval(tick, 5000);
+loadSecurity().catch(() => {}); // an earlier scan or anything in quarantine
 if (location.hash === '#settings') openSettings();
 loadCaches(); setInterval(loadCaches, 120000);
 loadSessions(); setInterval(loadSessions, 30000);

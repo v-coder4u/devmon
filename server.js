@@ -3,6 +3,7 @@
 // Run:  node server.js   → http://localhost:7777 (or the "port" in config.json)
 const http = require('http');
 const os = require('os');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
@@ -46,6 +47,7 @@ const DEFAULT_CONFIG = {
   guardCommands: [],
   appGroups: [], // [{ pattern, name }]: your own "By app" groups, checked before the built-in ones
   extraCaches: [], // [{ path, label }]: ~/… or /… = a shared cache; anything else = a folder inside each project
+  securityTrust: [], // [{ id, file, label, at }]: items the security check was told to trust (until they change)
   diskRules: [], // [{ path, as, label }]: disk map rules; as = cache (Delete) | files (Move to Trash) | keep (never a button)
   // Postgres panel: psql is found automatically; set user/db/password only if the defaults don't connect. false = hide.
   postgres: {},
@@ -872,6 +874,197 @@ async function revealDiskItem(p) {
   return r.ok ? { ok: true, msg: 'Opened.' } : { ok: false, msg: r.err.split('\n')[0] };
 }
 
+// ---------- security, step 1: what starts by itself ----------
+// Lists launch agents/daemons, systemd user units, autostart entries, crontab lines and shell startup lines, judges
+// them (lib/security/persistence.js), and can quarantine (never delete), restore or trust one. Runs only when asked.
+const SEC = require('./lib/security/persistence.js');
+const SEC_HOME = process.env.DEVMON_SEC_HOME || HOME;
+const QUARANTINE = path.join(STATE_DIR, 'quarantine');
+const SHELL_FILES = ['.zshrc', '.zprofile', '.zshenv', '.zlogin', '.bash_profile', '.bashrc', '.profile'];
+// Seams for tests: every command the scan or a quarantine runs.
+const _secHooks = {
+  platform: process.platform, systemDirs: null, exists: (p) => fs.existsSync(p),
+  plist: async (f) => {
+    const r = await run('plutil', ['-convert', 'json', '-o', '-', f]);
+    if (r.ok) return JSON.parse(r.out);
+    // a <date> or <data> value can't become JSON: take just the keys the check needs
+    const get = async (k, fmt) => { const x = await run('plutil', ['-extract', k, fmt, '-o', '-', f]); return x.ok ? (fmt === 'json' ? JSON.parse(x.out) : x.out.trim()) : undefined; };
+    const j = { Label: await get('Label', 'raw'), Program: await get('Program', 'raw'), ProgramArguments: await get('ProgramArguments', 'json') };
+    if (!j.Label && !j.Program && !j.ProgramArguments) throw new Error(r.err);
+    return j;
+  },
+  codesign: async (f) => (await run('codesign', ['-dv', '--verbose=2', f])).err,
+  launchctl: (args) => run('launchctl', args),
+  systemctl: (args) => run('systemctl', ['--user', ...args]),
+  crontabRead: () => run('crontab', ['-l']),
+  crontabWrite: (text) => new Promise((res) => { const c = execFile('crontab', ['-'], (e, out, err) => res({ ok: !e, out: String(out || ''), err: String(err || (e && e.message) || '') })); c.stdin.end(text); }),
+};
+let SECV = { view: null, running: null };
+const clearSecurity = () => { SECV.view = null; }; // a scan already running finishes; the next one waits for it
+const secMac = () => _secHooks.platform !== 'linux';
+const userDirs = () => (secMac() ? [path.join(SEC_HOME, 'Library/LaunchAgents')] : [path.join(SEC_HOME, '.config/systemd/user'), path.join(SEC_HOME, '.config/autostart')]);
+const systemDirs = () => _secHooks.systemDirs || (secMac() ? ['/Library/LaunchAgents', '/Library/LaunchDaemons'] : ['/etc/xdg/autostart']);
+const listDir = (d, ext) => { try { return fs.readdirSync(d).filter((f) => f.endsWith(ext)).map((f) => path.join(d, f)); } catch { return []; } };
+const trustedIds = () => new Set((config.securityTrust || []).map((t) => t.id));
+const ageDays = (f) => { try { return (Date.now() - fs.statSync(f).mtimeMs) / 86400000; } catch { return null; } };
+const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+function finish(item, trusted) {
+  // DevMon's own login items (installed by install.sh / devmon install) are not something to warn about
+  const a = item.args || [], dirs = [__dirname, path.join(STATE_DIR, 'app')];
+  const ownCmd = dirs.some((d) => (a.length === 2 && /\/node$/.test(a[0]) && a[1] === path.join(d, 'server.js'))
+    || (a[0] === '/usr/bin/open' && a.includes(path.join(d, 'menubar', 'DevMonBar.app')) && a.every((x) => !/[;|&`$]/.test(x))));
+  if (/^local\.devmon\./.test(item.label || '') && ownCmd)
+    return { ...item, level: null, reasons: [], own: true, trusted: false, shortFile: item.file.startsWith(SEC_HOME + '/') ? '~' + item.file.slice(SEC_HOME.length) : item.file };
+  const j = item.level !== undefined ? { level: item.level, reasons: item.reasons } : SEC.judge({ ...item, home: SEC_HOME });
+  return { ...item, ...j, trusted: trusted.has(item.id), shortFile: item.file.startsWith(SEC_HOME + '/') ? '~' + item.file.slice(SEC_HOME.length) : item.file };
+}
+async function launchItem(file, system, signs) {
+  const raw = fs.readFileSync(file, 'latin1'), id = SEC.itemId(file, raw);
+  const base = { id, kind: 'launchagent', file, system, canQuarantine: !system, age: ageDays(file) };
+  let json;
+  try { json = await _secHooks.plist(file); } catch { return { ...base, label: path.basename(file, '.plist'), command: '', level: 'low', reasons: ["couldn't read this file as a launch item"] }; }
+  const label = String(json.Label || path.basename(file, '.plist')), command = SEC.commandOf(json);
+  const args = Array.isArray(json.ProgramArguments) ? json.ProgramArguments.map(String) : [];
+  const program = json.Program ? String(json.Program) : args[0] || ''; // never re-split the joined command: paths have spaces
+  const exists = path.isAbsolute(program) ? _secHooks.exists(program) : null;
+  let signature;
+  if (exists && !/\.(sh|py|rb|pl|js)$/.test(program)) signature = signs.get(program) || SEC.parseCodesign(await _secHooks.codesign(program)), signs.set(program, signature);
+  const daemon = file.includes('LaunchDaemons');
+  return { ...base, kind: daemon ? 'launchdaemon' : 'launchagent', label, command, args, program, programExists: exists, signature, ageDays: base.age,
+    fix: system ? `sudo launchctl bootout ${shq('system/' + label)} 2>/dev/null; launchctl bootout "gui/$(id -u)/"${shq(label)} 2>/dev/null; sudo mv ${shq(file)} ~/Desktop/` : null };
+}
+function unitItem(file, system) {
+  const raw = fs.readFileSync(file, 'utf8'), u = SEC.parseUnit(raw), command = String(u.exec || '').replace(/\s%[a-zA-Z]/g, '');
+  const program = SEC.programOf(command);
+  return { id: SEC.itemId(file, raw), kind: file.endsWith('.desktop') ? 'autostart' : 'systemd', file, system, canQuarantine: !system, label: u.description || path.basename(file),
+    command, program, programExists: path.isAbsolute(program) ? _secHooks.exists(program) : null, ageDays: ageDays(file),
+    fix: system ? `sudo mv ${shq(file)} ~/Desktop/` : null };
+}
+async function securityScan() {
+  if (SECV.running) return SECV.running;
+  SECV.running = (async () => {
+    try {
+      const items = [], signs = new Map(), trusted = trustedIds();
+      for (const [dirs, system] of [[userDirs(), false], [systemDirs(), true]])
+        for (const d of dirs)
+          for (const f of [...listDir(d, '.plist'), ...listDir(d, '.service'), ...listDir(d, '.desktop')])
+            try { items.push(f.endsWith('.plist') ? await launchItem(f, system, signs) : unitItem(f, system)); } catch {}
+      const cron = await _secHooks.crontabRead();
+      for (const c of SEC.cronLines(cron.ok ? cron.out : '')) {
+        const program = SEC.programOf(c.command);
+        items.push({ id: SEC.itemId('crontab', c.text), kind: 'cron', file: 'crontab', line: c.line, text: c.text, label: c.text, command: c.command, program,
+          programExists: path.isAbsolute(program) ? _secHooks.exists(program) : null, system: false, canQuarantine: true });
+      }
+      for (const name of SHELL_FILES) {
+        const f = path.join(SEC_HOME, name); let text; try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
+        for (const s of SEC.shellFindings(text, f)) items.push({ id: SEC.itemId(f, s.text), kind: 'shell', file: f, line: s.line, text: s.text, label: `${name}, line ${s.line}`, command: s.text, level: s.level, reasons: s.reasons, system: false, canQuarantine: true });
+      }
+      const order = { high: 0, medium: 1, low: 2 };
+      const view = items.map((i) => finish(i, trusted)).sort((a, b) => (order[a.level] ?? 3) - (order[b.level] ?? 3) || String(a.label).localeCompare(String(b.label)));
+      SECV.view = { scannedAt: Date.now(), platform: _secHooks.platform, items: view };
+      return securityView();
+    } finally { SECV.running = null; }
+  })();
+  return SECV.running;
+}
+const QID = /^\d+-[0-9a-f]{6}$/;
+function quarantineList() {
+  let dirs = []; try { dirs = fs.readdirSync(QUARANTINE); } catch { return []; }
+  // the id is the folder's own name (checked), never what record.json claims, so it is safe to put in the page
+  return dirs.filter((q) => QID.test(q)).map((q) => { try { return { ...JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')), qid: q }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
+}
+const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList() });
+const moveFile = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(from, to); fs.unlinkSync(from); } };
+const stamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
+function newQuarantine(record) {
+  const qid = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, dir = path.join(QUARANTINE, qid);
+  fs.mkdirSync(dir, { recursive: true });
+  const rec = { ...record, qid, at: Date.now() };
+  return { dir, rec, save: () => fs.writeFileSync(path.join(dir, 'record.json'), JSON.stringify(rec, null, 2)) };
+}
+// Comment out one exact line of text (still where the scan saw it). Returns the new text, null if it changed, or
+// { refused } when it can't be done safely. In a shell file it becomes `true # …`, so an if/then or function body
+// that held only this line stays valid; indentation and a CRLF ending are kept, and the raw line is kept for Restore.
+function disableLine(text, lineNo, exact, shell) {
+  const lines = text.split('\n'), raw = lines[lineNo - 1];
+  if (raw?.trim() !== exact) return null;
+  if (shell && /\\\r?$/.test(lines[lineNo - 2] || '')) return { refused: 'This line continues the line before it, so commenting it out would change that command. Edit the file yourself.' };
+  const off = `${raw.match(/^\s*/)[0]}${shell ? 'true ' : ''}# disabled by DevMon ${stamp()}: ${exact}${raw.endsWith('\r') ? '\r' : ''}`;
+  lines[lineNo - 1] = off; return { text: lines.join('\n'), off, raw };
+}
+// shell files are read and written as latin1, so bytes that aren't UTF-8 go back exactly as they were
+const readShell = (f) => { try { return fs.readFileSync(f, 'latin1'); } catch { return null; } };
+async function quarantineItem(id) {
+  const it = SECV.view?.items.find((i) => i.id === id);
+  if (!it) return { ok: false, msg: 'That item is not in the latest scan. Scan again.' };
+  if (!it.canQuarantine) return { ok: false, msg: `This one needs admin rights, so DevMon won't touch it. In Terminal: ${it.fix}` };
+  const gone = () => { if (SECV.view) SECV.view.items = SECV.view.items.filter((i) => i.id !== id); }; // a new scan may have cleared it
+  if (it.kind === 'shell' || it.kind === 'cron') {
+    let cur;
+    if (it.kind === 'shell') cur = readShell(it.file);
+    else { const r = await _secHooks.crontabRead(); if (!r.ok) return { ok: false, msg: `Couldn't read your crontab (${r.err.split('\n')[0] || 'no answer'}); nothing was changed.` }; cur = r.out; }
+    const d = cur == null ? null : disableLine(cur, it.line, it.text, it.kind === 'shell');
+    if (d?.refused) return { ok: false, msg: d.refused };
+    if (!d) return { ok: false, msg: `${it.kind === 'shell' ? it.shortFile : 'Your crontab'} changed since the scan. Scan again.` };
+    const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, text: it.text, raw: d.raw, off: d.off, reasons: it.reasons });
+    fs.writeFileSync(path.join(q.dir, 'original'), cur, 'latin1');
+    if (it.kind === 'shell') fs.writeFileSync(it.file, d.text, 'latin1');
+    else { const w = await _secHooks.crontabWrite(d.text); if (!w.ok) { fs.rmSync(q.dir, { recursive: true, force: true }); return { ok: false, msg: w.err.split('\n')[0] }; } }
+    q.save(); gone();
+    return { ok: true, msg: `Disabled ${it.label}. It's commented out; Restore puts it back. Open a new terminal for it to take effect.` };
+  }
+  // a file: re-read it, so what moves is exactly what was judged
+  let raw; try { raw = fs.readFileSync(it.file, it.kind === 'launchagent' ? 'latin1' : 'utf8'); } catch { gone(); return { ok: true, msg: 'Already gone.' }; }
+  if (SEC.itemId(it.file, raw) !== id) return { ok: false, msg: `${it.shortFile} changed since the scan. Scan again.` };
+  if (!userDirs().includes(path.dirname(it.file))) return { ok: false, msg: 'DevMon only quarantines items in your own folders.' };
+  const unit = path.basename(it.file);
+  if (it.kind === 'launchagent') await _secHooks.launchctl(['bootout', `gui/${process.getuid()}/${it.label}`]); // may not be loaded: fine
+  if (it.kind === 'systemd') await _secHooks.systemctl(['disable', '--now', unit]);
+  const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, name: unit, reasons: it.reasons });
+  q.save(); // the record first: if anything after the move fails, it's still listed and can be restored
+  try { moveFile(it.file, path.join(q.dir, unit)); } catch (e) { fs.rmSync(q.dir, { recursive: true, force: true }); return { ok: false, msg: `Couldn't move it: ${e.message}` }; }
+  gone();
+  if (it.kind === 'systemd') await _secHooks.systemctl(['daemon-reload']);
+  return { ok: true, msg: `Stopped and quarantined ${it.label}. Nothing was deleted; Restore puts it back.` };
+}
+async function restoreItem(qid) {
+  const rec = quarantineList().find((r) => r.qid === qid);
+  if (!rec) return { ok: false, msg: 'Nothing like that in quarantine.' };
+  const dir = path.join(QUARANTINE, rec.qid);
+  if (rec.kind === 'shell' || rec.kind === 'cron') {
+    let cur;
+    if (rec.kind === 'shell') cur = readShell(rec.from);
+    else { const r = await _secHooks.crontabRead(); if (!r.ok) return { ok: false, msg: `Couldn't read your crontab; nothing was changed.` }; cur = r.out; }
+    const lines = cur == null ? [] : cur.split('\n'), i = lines.findIndex((l) => l === rec.off);
+    if (i < 0) return { ok: false, msg: `Couldn't find the disabled line in ${rec.kind === 'shell' ? rec.from : 'your crontab'} any more; nothing was changed.` };
+    lines[i] = rec.raw ?? rec.text;
+    if (rec.kind === 'shell') fs.writeFileSync(rec.from, lines.join('\n'), 'latin1');
+    else { const w = await _secHooks.crontabWrite(lines.join('\n')); if (!w.ok) return { ok: false, msg: w.err.split('\n')[0] }; }
+  } else {
+    if (fs.existsSync(rec.from)) return { ok: false, msg: `Something is already at ${rec.from}; nothing was overwritten. Move it away, then restore.` };
+    fs.mkdirSync(path.dirname(rec.from), { recursive: true });
+    moveFile(path.join(dir, rec.name), rec.from);
+    if (rec.kind === 'launchagent') await _secHooks.launchctl(['bootstrap', `gui/${process.getuid()}`, rec.from]);
+    if (rec.kind === 'systemd') { await _secHooks.systemctl(['daemon-reload']); await _secHooks.systemctl(['enable', '--now', rec.name]); }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  SECV.view = null; // what's on the list changed: the page scans again
+  return { ok: true, msg: `Restored ${rec.label}.` };
+}
+function trustItem(id) {
+  const it = SECV.view?.items.find((i) => i.id === id);
+  if (!it) return { ok: false, msg: 'That item is not in the latest scan. Scan again.' };
+  config.securityTrust = [...(config.securityTrust || []).filter((t) => t.id !== id), { id, file: it.file, label: String(it.label).slice(0, 200), at: Date.now() }];
+  saveConfig(); it.trusted = true;
+  return { ok: true, msg: `DevMon won't flag ${it.label} again, unless it changes.` };
+}
+async function revealSecurityItem(id) {
+  const it = SECV.view?.items.find((i) => i.id === id);
+  if (!it || it.kind === 'cron') return { ok: false, msg: 'Nothing to show there.' };
+  const r = secMac() ? await run('open', ['-R', it.file]) : await run('xdg-open', [path.dirname(it.file)]);
+  return r.ok ? { ok: true, msg: 'Opened.' } : { ok: false, msg: r.err.split('\n')[0] };
+}
+
 // ---------- Claude sessions ----------
 function readChunk(file, start, len) {
   const fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(len);
@@ -1314,7 +1507,7 @@ function settingsView() {
     port: PORT, savedPort: config.port || 7777, file: CONFIG_FILE, version: VERSION,
     notify: config.notify, autoCleanup: config.autoCleanup, autoRestart: config.autoRestart, guardClaude: config.guardClaude, checkUpdates: config.checkUpdates !== false,
     thresholds: config.thresholds, guardCommands: config.guardCommands || [], root: config.root || '',
-    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [], diskRules: config.diskRules || [],
+    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [], diskRules: config.diskRules || [], securityTrust: config.securityTrust || [],
     services: config.services.map((s) => ({ ...s, env: s.env || {} })), profiles: config.profiles,
     postgres: config.postgres === false ? { off: true } : { user: pg.user || '', db: pg.db || '', port: pg.port || '', psql: pg.psql || '', hasPassword: !!pg.password },
   };
@@ -1469,6 +1662,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, snap);
       }
       if (url.pathname === '/api/caches') return send(res, 200, await caches(url.searchParams.has('refresh')));
+      if (url.pathname === '/api/security') return send(res, 200, securityView());
       if (url.pathname === '/api/disk-map/places') return send(res, 200, await diskPlaces());
       if (url.pathname === '/api/disk-map') {
         const sub = url.searchParams.get('path'), root = url.searchParams.get('root');
@@ -1535,6 +1729,11 @@ const server = http.createServer(async (req, res) => {
           if (root && root !== DISK_HOME) { const bad = folderProblem(root); if (bad) return { ok: false, msg: bad }; PLACE_SCANS.delete(root); scanPlace(root).catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring…' }; }
           clearDiskView(); scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
+        '/api/security/scan': async () => { clearSecurity(); const v = await securityScan(); const n = v.items.filter((i) => i.level && !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious starts by itself.' }; },
+        '/api/security/quarantine': () => quarantineItem(String(b.id || '')),
+        '/api/security/restore': () => restoreItem(String(b.qid || '')),
+        '/api/security/trust': () => trustItem(String(b.id || '')),
+        '/api/security/reveal': () => revealSecurityItem(String(b.id || '')),
         '/api/disk-map/reveal': () => revealDiskItem(b.path),
         '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/chrome/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
@@ -1571,5 +1770,6 @@ if (require.main === module) start();
 module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
+  securityScan, securityView, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };
