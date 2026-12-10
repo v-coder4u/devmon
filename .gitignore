@@ -2,6 +2,10 @@
 config.json
 logs/
 data/
+# the disk map's saved scan (it lists your folders) and the security quarantine
+disk-home.json
+disk-home.json.tmp
+quarantine/
 *.bak
 # built by install.sh
 menubar/DevMonBar.app/
