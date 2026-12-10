@@ -87,7 +87,7 @@ test('demo server sends every field the page reads from a real server', { skip: 
   const realPort = await freePort(), demoPort = await freePort(), home = tempDir('drift');
   await startServer(path.join(ROOT, 'server.js'), { PORT: String(realPort), DEVMON_HOME: home, CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') });
   await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(demoPort) });
-  for (const p of ['/api/stats', '/api/config']) {
+  for (const p of ['/api/stats', '/api/config', '/api/explain']) {
     const real = await (await get(realPort, p)).json(), demo = await (await get(demoPort, p)).json();
     const missing = Object.keys(real).filter((k) => !(k in demo) && !['host', 'update', 'port', 'file', 'savedPort', 'claudeHooks', 'hookCalls'].includes(k));
     assert.deepEqual(missing, [], `demo ${p} is missing: ${missing.join(', ')}`);

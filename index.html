@@ -182,6 +182,12 @@
   .sys-row.off{background:color-mix(in srgb,var(--bad) 8%,transparent)}
   .sys-row .sub{font-size:13px}.sys-how{margin-top:2px;color:var(--soft-tx)}
   @media (max-width:700px){.sys-row{grid-template-columns:1fr}}
+  .happened{margin-top:14px;border-top:1px solid var(--line);padding-top:12px;display:grid;gap:8px}
+  .happened h3{margin:0;font-size:13.5px;font-weight:600;display:flex;gap:8px;align-items:baseline}
+  .hap{padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--row)}
+  .hap-when{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}.hap-when b{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:12.5px}
+  .hap ul{margin:6px 0 0;padding-left:18px;font-size:13px;color:var(--soft-tx)}
+  .hap-next{margin-top:6px;font-size:12.5px;color:var(--soft-tx)}.hap-next b,.why b{color:var(--tx);font-weight:600}
   .sug-list{display:grid;gap:8px}
   .sug{display:flex;gap:14px;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r,9px);background:var(--row)}
   .sug>div{min-width:0}.sug b{color:var(--tx);font-weight:600}.sug .sub{margin-top:2px}
@@ -388,6 +394,7 @@
       <span class="legend" style="text-transform:none;letter-spacing:0"><span><b style="background:#ff5468"></b>Memory used %</span><span><b style="background:#5b9dff"></b>CPU %</span><span><b style="background:#ffb547"></b>Pressure (100 − free %)</span><span><b style="background:#ff5d8f;width:2px"></b>Crash</span></span></h2>
     <canvas id="chart" style="height:140px"></canvas>
     <div class="sub" id="pattern" style="margin-top:8px"></div>
+    <div id="happened" class="happened"></div>
   </section>
   </div>
 </div>
@@ -613,6 +620,7 @@ function level(m, f) {
 }
 
 function render(d) {
+  if (PAGE === 'overview') loadExplain().catch(() => {}); // at most once a minute
   if (d.thresholds) TH = d.thresholds;
   if (d.osName) document.querySelectorAll('.osname').forEach((el) => (el.textContent = d.osName));
   $('tabsCard').style.display = d.platform === 'linux' ? 'none' : '';
@@ -629,7 +637,7 @@ function render(d) {
   $('profileJob').textContent = d.profileJob ? (d.profileJob.running ? `⏳ ${d.profileJob.name}: ${d.profileJob.step}…` : d.profileJob.step === 'Done' ? '' : d.profileJob.step) : '';
   window._events = d.events;
   $('events').innerHTML = d.events.length ? d.events.map((e, i) => `<tr class="clickable" onclick="showEvent(${i})"><td class="sub" style="white-space:nowrap">${ago(e.t)}</td>
-    <td><div class="${e.likely ? 'ev-likely' : ''}">${e.likely ? '⚠ ' : ''}${esc(e.title)}</div><div class="sub">${esc(e.reason || '')}</div></td>
+    <td><div class="${e.likely ? 'ev-likely' : ''}">${e.likely ? '⚠ ' : ''}${esc(e.title)}</div><div class="sub">${esc(e.reason || '')}</div>${e.why?.summary ? `<div class="sub why">Likely: ${esc(e.why.summary)}${e.why.advice?.[0] ? ` · <b>Next time:</b> ${esc(e.why.advice[0])}` : ''}</div>` : ''}</td>
     <td class="n">${e.resume ? `<button onclick="event.stopPropagation();copy(_events[${i}].resume)">Copy resume command</button>` : ''}</td></tr>`).join('')
     : '<tr><td class="sub empty">No crashes recorded. DevMon notes here when something ends because memory ran out.</td></tr>';
   const h = d.claudeHooks || {}, hc = d.hookCalls || {};
@@ -1019,6 +1027,19 @@ function doList(d, lv) {
 }
 
 // ---------- section bar ----------
+// ---------- what happened: when memory got tight in the last 24 hours, and why ----------
+let lastExplain = 0;
+async function loadExplain(force) {
+  if (!force && Date.now() - lastExplain < 60000) return; lastExplain = Date.now();
+  const v = await (await fetch('/api/explain')).json();
+  const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const day = (t) => (new Date(t).toDateString() === new Date().toDateString() ? '' : 'yesterday ');
+  $('happened').innerHTML = `<h3>What happened <span class="sub">last 24 hours</span></h3>${v.episodes.length ? v.episodes.map((e) => `<div class="hap">
+      <div class="hap-when"><b>${day(e.from)}${hhmm(e.from)}–${hhmm(e.to)}</b><span class="sub">memory got tight, down to ${Number(e.minFree)}% free</span></div>
+      ${e.causes.length ? `<ul>${e.causes.map((c) => `<li>${esc(c.text)}</li>`).join('')}</ul>` : `<div class="sub">${esc(e.note || '')}</div>`}
+      ${e.advice.length ? `<div class="hap-next"><b>Next time:</b> ${e.advice.map(esc).join(' ')}</div>` : ''}</div>`).join('')
+    : `<div class="sub">Memory didn't get tight (below ${Number(v.warnFreePct)}% free) in the last 24 hours.</div>`}`;
+}
 // ---------- suggestions: learned from how you use your servers; nothing changes until you apply one ----------
 async function loadSuggestions() {
   const v = await (await fetch('/api/patterns')).json();
@@ -1070,7 +1091,7 @@ function showPage(p) {
   $('pageTitle').textContent = PAGES[p];
   if (was !== p) scrollTo(0, 0);
   if (last) { renderSide(last); render(last); }
-  if (p === 'overview') drawRange();
+  if (p === 'overview') { drawRange(); loadExplain().catch(() => {}); }
   const first = !SEEN.has(p); SEEN.add(p);
   if (p === 'disk') { if (first) dmStart(); else { if (DMV) drawDiskMap(); if (!DMV || DMV.cached) loadDiskMap(); } }
   if (p === 'security' && first) loadSecurity().catch(() => {});

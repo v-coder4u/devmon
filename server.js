@@ -281,7 +281,7 @@ async function detectServers(list, pm, known) {
       id: 'auto-' + root.pid, name: `${path.basename(project)} (${fw})`, label: path.basename(project), port, ports: [...new Set(ports)].sort((a, b) => a - b),
       cwd: cwdMap[root.pid] || project, project, cmd: root.command, kind: kindOf(listener.group), detected: true,
       exists: true, running: true, starting: false, managed: false, capMb: null,
-      rss: tree.reduce((a, t) => a + t.rss, 0), cpu: tree.reduce((a, t) => a + t.cpu, 0), pids: tree.map((t) => t.pid), growth,
+      rss: tree.reduce((a, t) => a + t.rss, 0), cpu: tree.reduce((a, t) => a + t.cpu, 0), pids: tree.map((t) => t.pid), memGroup: mainGroup(tree), growth,
     };
   });
 }
@@ -337,7 +337,7 @@ function serviceStatus(list, pm) {
       exists: fs.existsSync(svcDir(s)),
       running: listeners.length > 0, starting: !listeners.length && tree.length > 0,
       managed: !!(spawned[s.id] && alive(spawned[s.id])),
-      rss: tree.reduce((a, p) => a + p.rss, 0), cpu: tree.reduce((a, p) => a + p.cpu, 0), pids, growth,
+      rss: tree.reduce((a, p) => a + p.rss, 0), cpu: tree.reduce((a, p) => a + p.cpu, 0), pids, memGroup: mainGroup(tree), growth,
     };
   });
 }
@@ -499,6 +499,7 @@ async function guard(s) {
     msg = critical ? `Memory critical: ${m.freePct}% free.` : `Memory runs out in about ${Math.round(s.forecast.minutesLeft)} min.`;
     if (bigClaude && bigClaude.rss > 700 * MB) msg += ` Run /compact in the Claude session in ${short(bigClaude.cwd)} (${(bigClaude.rss / GB).toFixed(1)} GB).`;
     else if (s.leaks[0]) msg += ` ${s.leaks[0].name} is growing ${Math.round(s.leaks[0].growth)} MB/min.`;
+    else { try { const w = whyAt(HIST24, Date.now()); if (w.summary) msg += ` Mostly: ${w.summary}.`; } catch {} } // what grew or started
   } else if (bigClaude && bigClaude.rss > 1.5 * GB) {
     msg = `Claude session in ${short(bigClaude.cwd)} is using ${(bigClaude.rss / GB).toFixed(1)} GB. Run /compact, or restart with claude --continue.`;
   }
@@ -1642,7 +1643,7 @@ function persistHistory(s) {
   if (s.t - lastPersist < 30000) return;
   lastPersist = s.t;
   const h = SYS_HIST[SYS_HIST.length - 1];
-  const point = { ...h, claude: s.claude.reduce((a, c) => a + c.rss, 0), svc: [...s.services, ...s.detected].filter((x) => x.running).map((x) => x.label) };
+  const point = { ...h, claude: s.claude.reduce((a, c) => a + c.rss, 0), svc: [...s.services, ...s.detected].filter((x) => x.running).map((x) => x.label), ...historyExtras(s) };
   HIST24.push(point);
   fs.appendFileSync(HIST_FILE, JSON.stringify(point) + '\n');
   if (s.t - lastTrim > 3600000) {
@@ -1653,7 +1654,7 @@ function persistHistory(s) {
 function rangeHistory(r) {
   const ms = { '10m': 10 * 60000, '1h': 3600000, '6h': 6 * 3600000, '24h': DAY }[r] || 600000;
   const now = Date.now();
-  let pts = r === '10m' ? SYS_HIST.map(({ avail, ...x }) => x) : HIST24.filter((x) => now - x.t <= ms).map(({ avail, ...x }) => x);
+  let pts = r === '10m' ? SYS_HIST.map(({ avail, ...x }) => x) : HIST24.filter((x) => now - x.t <= ms).map(({ avail, top, srv, ...x }) => x);
   if (pts.length > 400) { const k = Math.ceil(pts.length / 400); pts = pts.filter((_, i) => i % k === 0); }
   return { from: now - ms, to: now, points: pts, events: EVENTS.filter((e) => now - e.t <= ms).map((e) => ({ t: e.t, title: e.title, likely: e.likely })) };
 }
@@ -1721,9 +1722,40 @@ function saveProfile(services, name) {
   return { ok: true, msg: `Saved the profile "${nm}".` };
 }
 
+// ---------- smarter, step 2: why memory got tight ----------
+// Each saved history point also keeps the biggest apps and the running servers (names and MB only). From those,
+// lib/explain.js finds the tight stretches of the last 24 hours and what started or grew before them; crashes get a
+// "why" the same way. It explains only; any fix is still the person's click.
+const EXPLAIN = require('./lib/explain.js');
+// the app group most of a server's memory is in (its launcher, npm say, is usually a small part)
+function mainGroup(tree) {
+  const by = {}; for (const p of tree) by[p.group] = (by[p.group] || 0) + p.rss;
+  return Object.entries(by).sort((a, b) => b[1] - a[1])[0]?.[0] || null;
+}
+function historyExtras(s) {
+  const toMB = (b) => Math.round((b || 0) / MB);
+  const top = (s.groups || []).filter((g) => g.rss > 0).sort((a, b) => b.rss - a.rss).slice(0, 8).map((g) => [g.name, toMB(g.rss)]);
+  // keyed like step 1 (svc:<id>, or the project path), so two servers both called "web" stay apart
+  const srv = [...(s.services || []), ...(s.detected || [])].filter((x) => x.running && x.rss > 0)
+    .map((x) => [patKey(x), x.name || x.label || x.id, toMB(x.rss), x.memGroup || null]);
+  return { top, srv };
+}
+// what step 1 learned is normal for a server, by the same key
+function explainOpts(now) {
+  let store = null; try { store = loadPatterns(); } catch {}
+  return { baseline: (k) => (store ? PAT.baseline(store, k, now) : null), warnFreePct: config.thresholds.warnFreePct };
+}
+function explainView(points, now = Date.now(), extra = {}) {
+  const pts = points.filter((p) => now - p.t <= DAY), opts = { ...explainOpts(now), ...extra };
+  const eps = EXPLAIN.episodes(pts, opts).reverse().slice(0, 8);
+  return { warnFreePct: opts.warnFreePct, episodes: eps.map((e) => ({ from: e.from, to: e.to, minFree: e.minFree, ...EXPLAIN.explain(pts, e, opts) })) };
+}
+const whyAt = (points, t) => EXPLAIN.explainAt(points, t, explainOpts(t));
+
 // ---------- crash reports ----------
 let EVENTS = readJsonl(EVENTS_FILE).slice(-100);
 function addEvent(e) {
+  if (e.likely && !e.why) try { const w = whyAt(HIST24, e.t); if (w.causes.length) e.why = w; } catch {} // what led up to it
   EVENTS.push(e); if (EVENTS.length > 100) EVENTS = EVENTS.slice(-100);
   fs.writeFileSync(EVENTS_FILE, EVENTS.map((x) => JSON.stringify(x)).join('\n') + '\n');
 }
@@ -1782,7 +1814,7 @@ async function checkJetsam(ev) {
   if (lines.some((l) => l.includes(`[${ev.pid}]`) || l.includes(`pid ${ev.pid}`) || l.includes(` ${ev.pid} `))) { ev.likely = true; ev.reason = 'macOS killed it to free memory'; }
   if (ev.kind === 'claude' && !ev.likely) return; // a normal close: don't clutter the list
   addEvent(ev);
-  if (ev.likely) notify(`${ev.title}: ${ev.reason}.${ev.resume ? ' Resume command is in DevMon → What crashed.' : ''}`);
+  if (ev.likely) notify(`${ev.title}: ${ev.reason}.${ev.why?.summary ? ` Likely: ${ev.why.summary}.` : ''}${ev.resume ? ' Resume command is in DevMon → What crashed.' : ''}`);
 }
 
 // Linux: did the kernel's OOM killer take it? (journalctl -k, else dmesg; both may need the systemd-journal/adm group)
@@ -1794,7 +1826,7 @@ async function checkOomKiller(ev) {
   if (kills.some((k) => k.pid === ev.pid)) { ev.likely = true; ev.reason = 'Linux (OOM killer) killed it to free memory'; }
   if (ev.kind === 'claude' && !ev.likely) return;
   addEvent(ev);
-  if (ev.likely) notify(`${ev.title}: ${ev.reason}.${ev.resume ? ' Resume command is in DevMon → What crashed.' : ''}`);
+  if (ev.likely) notify(`${ev.title}: ${ev.reason}.${ev.why?.summary ? ` Likely: ${ev.why.summary}.` : ''}${ev.resume ? ' Resume command is in DevMon → What crashed.' : ''}`);
 }
 
 // ---------- restart a dev server that is over its limit and still growing ----------
@@ -2221,6 +2253,7 @@ const server = http.createServer(async (req, res) => {
         }
         return send(res, 200, diskHomeState());
       }
+      if (url.pathname === '/api/explain') return send(res, 200, explainView(HIST24));
       if (url.pathname === '/api/patterns') return send(res, 200, patternsView(snap));
       if (url.pathname === '/api/disk-map/access') return send(res, 200, diskAccess());
       if (url.pathname === '/api/sessions') return send(res, 200, sessions());
@@ -2322,6 +2355,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
+  historyExtras, explainView, whyAt, rangeHistory,
   recordPatterns, patternsView, patternsSummary, safePatterns, resetPatterns, reloadPatterns, applyLimit, saveProfile,
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
