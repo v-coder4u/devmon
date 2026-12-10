@@ -31,6 +31,11 @@ When a dev server or Claude session disappears, DevMon checks whether the system
 **Shows where memory and disk go.**
 Memory per app (browsers, IDEs, Docker, simulators, MCP servers, test workers, …), processes growing fast, open tabs per browser, Postgres and Docker, and caches you can clear, each with a plain explanation of what clearing it costs.
 
+**Maps your disk.**
+Click the Disk card to see your home folder as coloured blocks, sized by the space each folder takes and coloured by what it is: caches, installed packages, Xcode data, your own files, the Trash. Click a block to see what it is; open it to go inside. Caches and installed packages can be deleted, your own files can only be moved to the Trash, and the system and anything outside your home folder can't be touched from here. A running server's `node_modules` is never deleted.
+
+<img src="docs/disk-map.png?v=0.3.0" alt="The disk map: home folder as coloured blocks, with the Trash selected" width="720">
+
 **Works the way you do.**
 Light and dark themes, a layout you can reorder and hide ("Arrange" in the header), keyboard shortcuts (`?` lists them), and a menu-bar icon on macOS that shows memory in colour.
 
@@ -177,6 +182,7 @@ Environment variables: `PORT` (overrides `port`), `DEVMON_HOME`, `DEVMON_ROOT`, 
 ## Good to know
 
 - "Purge cached memory" runs `sudo -n purge`, which only works if you've allowed that without a password. DevMon never asks for your password.
+- The disk map measures your home folder with `du` when you first open it (usually under a minute) and keeps the result until you press Rescan. "Move to Trash" works like Finder's; "Delete" and "Empty Trash" can't be undone, and both ask first.
 - The browser tabs panel (macOS) uses AppleScript. macOS asks for Automation permission the first time, once per browser.
 
 ## Development
