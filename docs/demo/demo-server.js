@@ -10,6 +10,53 @@ const PAGE = path.join(__dirname, '..', '..', 'index.html');
 const GB = 2 ** 30, MB = 2 ** 20, MIN = 60000;
 const H = '/Users/dev';
 
+// ---- a made-up home folder for the disk map, run through the real rules in lib/disk-map.js ----
+const DM = require('../../lib/disk-map.js');
+const DISK_LEAVES = [ // [path under /Users/dev, GB]
+  ['Library/Developer/CoreSimulator/Devices', 11.2], ['Library/Developer/Xcode/DerivedData', 8.4], ['Library/Developer/Xcode/iOS DeviceSupport', 4.1],
+  ['Library/Containers/com.docker.docker', 14], ['Library/Caches/Google', 1.9], ['Library/Caches/Homebrew', 1.2], ['Library/Caches/com.spotify.client', 0.9],
+  ['Library/Application Support/Code', 2.3], ['Library/Application Support/Slack', 1.1], ['Library/Mail', 1.6],
+  ['code/shop/web/node_modules', 1.4], ['code/shop/web/.next/cache', 0.8], ['code/shop/admin/node_modules', 1.2], ['code/shop/api/target', 0.7],
+  ['code/old-prototype/node_modules', 2.1], ['code/ml-notebook/.venv', 3.2], ['.npm/_cacache', 2.6], ['.gradle/caches', 3.1], ['.cache/huggingface', 6.5],
+  ['Downloads/old-installers', 3.4], ['Downloads/screen-recordings', 2.2], ['Downloads/Xcode_16.xip', 3.1],
+  ['Documents/projects-archive', 4.4], ['Documents/taxes', 0.3], ['Desktop/screenshots', 0.6],
+  ['Movies/exports', 9.8], ['Pictures/Photos Library.photoslibrary', 12.5], ['Music/Logic', 2],
+  ['.Trash/old-backup.zip', 2.5], ['.Trash/node_modules', 0.8],
+  ['Library/Application Support/MobileSync/Backup/00008110-001A2B3C', 9.6], ['Library/Application Support/MobileSync/Backup/00008030-0044DD55', 6.1],
+  ['.android/avd/Pixel_8_API_35.avd', 7.4], ['Library/Application Support/Steam/steamapps/common/Hades II', 11.3], ['work/datasets', 4.8],
+];
+// a made-up external drive, shown view-only like any place outside home
+const DRIVE = '/Volumes/Backup';
+const DRIVE_LEAVES = [['Backups.backupdb/MacBook', 310], ['Photos archive/2019', 64], ['Photos archive/2020', 81], ['Projects/old-site', 3.2], ['Projects/ml-data', 42], ['Installers', 12]];
+function duText(root, leaves) {
+  const kb = new Map(), add = (p, v) => kb.set(p, (kb.get(p) || 0) + v);
+  for (const [rel, gb] of leaves) {
+    const v = Math.round(gb * 1048576);
+    for (let p = `${root}/${rel}`; p.length >= root.length; p = path.dirname(p)) { add(p, v); if (p === root) break; }
+  }
+  for (const p of kb.keys()) if (p !== root) add(p, Math.round(kb.get(p) * 0.02)); // a few loose files in every folder
+  return [...kb].map(([p, v]) => `${v}\t${p}`).join('\n');
+}
+function demoDiskMap(root = H) {
+  const text = duText(root, root === H ? DISK_LEAVES : DRIVE_LEAVES);
+  const ctx = { home: H, trash: `${H}/.Trash`, safe: [`${H}/.npm/_cacache`, `${H}/.gradle/caches`], projectCaches: ['.next/cache'], running: [`${H}/code/shop/web`, `${H}/code/shop/api`], own: [`${H}/.devmon`],
+    exists: (p) => p.startsWith(`${H}/code/`) && /\/(package\.json|pyvenv\.cfg)$/.test(p), // the made-up projects' marker files
+    platform: 'darwin', userRules: [{ path: `${H}/work/datasets`, as: 'cache', label: 'Training data' }, { path: `${H}/Documents/taxes`, as: 'keep', label: '' }] };
+  const kctx = root === H ? ctx : { ...ctx, home: root, userRules: [] };
+  const decorate = (n) => {
+    n.kind = DM.kindOf(n.path, kctx); n.action = DM.actionFor(n, ctx); n.blocked = n.action ? DM.removeProblem(n.path, n.action, ctx) : null;
+    n.what = n.files || n.small ? null : DM.whatOf(n.path, ctx); n.children.forEach(decorate); return n;
+  };
+  const tree = decorate(DM.prune(DM.parseDu(text, root), 0.4 * GB));
+  if (root !== H) return { tree, disk: { total: 2000 * GB, used: 540 * GB, avail: 1460 * GB }, outside: 540 * GB - tree.size, scannedAt: Date.now() - 2 * MIN, home: H, root, viewOnly: true };
+  const disk = { total: 494 * GB, used: 391 * GB, avail: 103 * GB };
+  return { tree, disk, outside: disk.used - tree.size, scannedAt: Date.now() - 4 * MIN, home: H, root: H, viewOnly: false };
+}
+const PLACES = [{ id: 'home', name: 'Home folder', path: H, kind: 'home', total: 494 * GB, avail: 103 * GB },
+  { id: 'disk', name: "This Mac's disk", path: '/System/Volumes/Data', kind: 'disk', total: 494 * GB, avail: 103 * GB },
+  { id: 'drive:' + DRIVE, name: 'Backup', path: DRIVE, kind: 'drive', total: 2000 * GB, avail: 1460 * GB }];
+const findNode = (n, p) => (n.path === p && !n.files && !n.small ? n : n.children.map((c) => findNode(c, p)).find(Boolean));
+
 // a little deterministic noise so charts look alive
 let seed = 7; const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
 const wave = (i, base, amp) => base + amp * Math.sin(i / 9) + amp * 0.4 * (rnd() - 0.5);
@@ -125,7 +172,7 @@ const fixed = {
   ] }),
   '/api/events': () => stats().events,
   '/api/config': () => ({ port: 7777, savedPort: 7777, file: '~/.devmon/config.json', version: '0.2.0', notify: true, autoCleanup: false, autoRestart: true, guardClaude: true, checkUpdates: true,
-    thresholds: { warnFreePct: 25, criticalFreePct: 12, warnMinutes: 20, criticalMinutes: 5, alertMinutes: 10 }, appGroups: [{ pattern: 'acme-agent', name: 'Acme tools' }], extraCaches: [{ path: '~/.cache/acme', label: 'Acme build cache' }], guardCommands: [{ pattern: '\\bmake release\\b', label: 'a release build', gb: 2 }], root: '',
+    thresholds: { warnFreePct: 25, criticalFreePct: 12, warnMinutes: 20, criticalMinutes: 5, alertMinutes: 10 }, appGroups: [{ pattern: 'acme-agent', name: 'Acme tools' }], diskRules: [{ path: '~/work/datasets', as: 'cache', label: 'Training data' }, { path: '~/Documents/taxes', as: 'keep', label: '' }], extraCaches: [{ path: '~/.cache/acme', label: 'Acme build cache' }], guardCommands: [{ pattern: '\\bmake release\\b', label: 'a release build', gb: 2 }], root: '',
     services: stats().services.map(({ id, name, port, capMb, cwd }) => ({ id, name, port, capMb, cwd, kind: id === 'api' ? 'java' : 'node', cmd: id === 'api' ? './mvnw spring-boot:run "-Dspring-boot.run.jvmArguments=-Xmx{cap}m"' : 'npm run dev', env: id === 'api' ? { SPRING_PROFILES_ACTIVE: 'local' } : {} })),
     profiles: stats().profiles, postgres: { user: '', db: 'shop', port: '', psql: '', hasPassword: false } }),
   '/api/log': () => '> shop-web@0.1.0 dev\n> next dev -p 3000\n\n  ▲ Next.js 15.1.0\n  - Local: http://localhost:3000\n\n ✓ Ready in 2.1s\n ○ Compiling /products ...\n ✓ Compiled /products in 3.4s\n',
@@ -137,6 +184,14 @@ http.createServer((req, res) => {
   if (req.method === 'POST') return send(200, { ok: true, msg: 'Demo mode: nothing was changed.' });
   if (url.pathname === '/') return send(200, fs.readFileSync(PAGE, 'utf8'), 'text/html; charset=utf-8');
   if (url.pathname === '/api/stats') return send(200, stats());
+  if (url.pathname === '/treemap.js') return send(200, fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'treemap.js'), 'utf8'), 'text/javascript; charset=utf-8');
+  if (url.pathname === '/api/disk-map/places') return send(200, PLACES);
+  if (url.pathname === '/api/disk-map') {
+    const root = url.searchParams.get('root');
+    if (root && root !== H && root !== DRIVE) return send(200, { error: 'Demo mode: only the home folder and the Backup drive have made-up data.', root });
+    const map = demoDiskMap(root || H), sub = url.searchParams.get('path');
+    return send(200, sub ? { tree: findNode(map.tree, sub) || { name: path.basename(sub), path: sub, size: 0, children: [] } } : map);
+  }
   if (url.pathname === '/api/range') return send(200, range(url.searchParams.get('r')));
   if (url.pathname === '/api/history') {
     const now = Date.now();
