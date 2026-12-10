@@ -18,7 +18,7 @@ const AGENTS = {
   claude: {
     name: 'Claude Code',
     file: () => process.env.CLAUDE_SETTINGS || path.join(home, '.claude', 'settings.json'),
-    guard: { event: 'PreToolUse', matcher: 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit' }, // file tools too: the security check reads their paths
+    guard: { event: 'PreToolUse', matcher: 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit|Grep' }, // file tools too: the security check reads their paths
     prompt: { event: 'UserPromptSubmit' },
     entry: (command) => ({ type: 'command', command, timeout: 5 }), // seconds
     statusLine: true,
@@ -35,7 +35,7 @@ const AGENTS = {
   gemini: {
     name: 'Gemini CLI',
     file: () => process.env.GEMINI_SETTINGS || path.join(home, '.gemini', 'settings.json'),
-    guard: { event: 'BeforeTool', matcher: 'run_shell_command|read_file|read_many_files|write_file|replace' },
+    guard: { event: 'BeforeTool', matcher: 'run_shell_command|read_file|read_many_files|write_file|replace|search_file_content' },
     prompt: { event: 'BeforeAgent' },
     entry: (command, kind) => ({ name: `devmon-${kind}`, type: 'command', command, timeout: 5000 }), // milliseconds
     done: 'They apply to new Gemini CLI sessions (see /hooks panel).',
@@ -50,6 +50,10 @@ const q = (f, agent) => (PORT !== 7777 ? `DEVMON=http://127.0.0.1:${PORT} ` : ''
 const ours = (cmd) => typeof cmd === 'string' && /claude\/(statusline|pretool|prompt)\.sh"?( \w+)?$/.test(cmd) &&
   (cmd.includes(DIR) || /devmon[^/"]*\/(app\/)?claude\/(statusline|pretool|prompt)\.sh/.test(cmd));
 
+// a matcher covers ours when it is '*' or empty (every tool), or lists at least every tool ours does
+const covers = (m, ours) => m === '*' || m === '' || m == null || ours.split('|').every((t) => String(m).split('|').includes(t));
+// the matcher of our current guard entry, if the user widened it by hand (kept when reconnecting)
+const ourMatcher = (s, A) => ((s.hooks && s.hooks[A.guard.event]) || []).find((m) => (m.hooks || []).some((h) => ours(h.command)))?.matcher;
 function install(remove, port, agent = 'claude') {
   const A = AGENTS[agent];
   if (!A) return { ok: false, msg: `Unknown agent "${agent}". Use one of: ${Object.keys(AGENTS).join(', ')}` };
@@ -62,6 +66,7 @@ function install(remove, port, agent = 'claude') {
     fs.writeFileSync(FILE + '.bak', text);
   }
   s.hooks ||= {};
+  const keep = ourMatcher(s, A), matcher = keep != null && covers(keep, A.guard.matcher) ? keep : A.guard.matcher;
   const events = [A.guard.event, A.prompt.event];
   // drop our old entries (wherever this folder was), then add the current ones
   for (const ev of events) {
@@ -70,7 +75,7 @@ function install(remove, port, agent = 'claude') {
   }
   const otherStatus = A.statusLine && s.statusLine && !ours(s.statusLine.command);
   if (!remove) {
-    s.hooks[A.guard.event].push({ matcher: A.guard.matcher, hooks: [A.entry(q('pretool.sh', agent), 'guard')] });
+    s.hooks[A.guard.event].push({ matcher, hooks: [A.entry(q('pretool.sh', agent), 'guard')] });
     s.hooks[A.prompt.event].push({ hooks: [A.entry(q('prompt.sh', agent), 'prompt')] });
     if (A.statusLine && !otherStatus) s.statusLine = { type: 'command', command: q('statusline.sh'), refreshInterval: 10 };
   } else if (A.statusLine && !otherStatus) delete s.statusLine;
@@ -91,7 +96,7 @@ function status() {
     const has = (f) => t.split('\n').some((line) => line.includes(`claude/${f}`) && (line.includes(DIR) || /devmon[^/"]*\/(app\/)?claude\//.test(line)));
     // DevMon scripts this agent runs that no longer exist (e.g. the folder was moved or an npx copy was cleaned up)
     let cmds = [], files = false;
-    try { const j = JSON.parse(t); files = (j.hooks?.[A.guard.event] || []).some((m) => m.matcher === A.guard.matcher && (m.hooks || []).some((h) => ours(h.command))); cmds = [...Object.values(j.hooks || {}).flat().flatMap((m) => (m.hooks || []).map((h) => h.command)), j.statusLine && j.statusLine.command]; } catch {}
+    try { const j = JSON.parse(t); files = (j.hooks?.[A.guard.event] || []).some((m) => covers(m.matcher, A.guard.matcher) && (m.hooks || []).some((h) => ours(h.command))); cmds = [...Object.values(j.hooks || {}).flat().flatMap((m) => (m.hooks || []).map((h) => h.command)), j.statusLine && j.statusLine.command]; } catch {}
     const missing = [...new Set(cmds.filter(ours).map((c) => (c.match(/"([^"]+\.sh)"/) || [])[1]).filter(Boolean))].filter((p) => !fs.existsSync(p));
     out[id] = { name: A.name, present: fs.existsSync(path.dirname(file)), guard: has('pretool.sh'), files, prompt: has('prompt.sh'), ...(A.statusLine ? { statusLine: has('statusline.sh') } : {}), missing };
   }

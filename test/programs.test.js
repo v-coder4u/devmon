@@ -79,3 +79,11 @@ test('review: the real file wins over the name a process gives itself', () => {
   assert.equal(unknown, 1, 'a name with no path and no lsof answer is counted, not judged');
   assert.equal(P.parsePsComm('  9   501 /Applications/My App \n')[0].exe, '/Applications/My App ', 'trailing spaces are part of the path');
 });
+
+// ---------- deferred review items ----------
+test('minor: only listening on this machine is not "accepts connections from the network"', () => {
+  assert.equal(mac(`${home}/.cache/.u/helper`, { listening: [] }).level, 'medium');
+  assert.equal(P.listenersOf('p40\nn127.0.0.1:4444\nn[::1]:4445\np41\nn*:5555\nn192.168.1.9:6666\n')[40], undefined);
+  assert.deepEqual(P.listenersOf('p40\nn127.0.0.1:4444\nn[::1]:4445\np41\nn*:5555\nn192.168.1.9:6666\n')[41], ['5555', '6666']);
+  assert.deepEqual(P.listenersOfSs('LISTEN 0 4096 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=9,fd=7))\nLISTEN 0 511 *:3000 *:* users:(("node",pid=12,fd=20))\nLISTEN 0 50 [::]:8080 [::]:* users:(("java",pid=14,fd=5))\n'), { 12: ['3000'], 14: ['8080'] });
+});

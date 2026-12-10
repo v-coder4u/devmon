@@ -1096,7 +1096,8 @@ const _progHooks = {
     return out;
   },
   codesign: (f) => _secHooks.codesign(f),
-  ports: () => ports(true),
+  // ports open to the network, per pid, read once per scan (the sampler's port cache has no addresses)
+  ports: async () => (_progHooks.platform === 'linux' ? PROG.listenersOfSs((await run('ss', ['-Htlnp'])).out) : PROG.listenersOf((await run('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'])).out)),
   stat: (f) => fs.statSync(f),
   kill: (pid, sig) => process.kill(pid, sig),
 };
@@ -1111,7 +1112,7 @@ function programsScan() { // not async: a scan already running is returned as is
       const [L, listen] = await Promise.all([_progHooks.list(), _progHooks.ports().catch(() => ({}))]);
       const list = Array.isArray(L) ? L : L.procs, unknown = Array.isArray(L) ? 0 : L.unknown;
       const byExe = new Map();
-      for (const p of list) { const g = byExe.get(p.exe) || { exe: p.exe, pids: [], uids: new Set(), deleted: false, listening: [] }; g.pids.push(p.pid); g.uids.add(p.uid); g.deleted ||= !!p.deleted; g.listening.push(...(listen[p.pid] || [])); byExe.set(p.exe, g); }
+      for (const p of list) { const g = byExe.get(p.exe) || { exe: p.exe, pids: [], myPids: [], otherPids: [], uids: new Set(), deleted: false, listening: [] }; g.pids.push(p.pid); (p.uid === me ? g.myPids : g.otherPids).push(p.pid); g.uids.add(p.uid); g.deleted ||= !!p.deleted; g.listening.push(...(listen[p.pid] || [])); byExe.set(p.exe, g); }
       // signatures: once per program, a few at a time, only where it means something
       const need = [...byExe.keys()].filter((e) => PROG.needsSignature(e, SEC_HOME, platform)), sigs = new Map();
       for (let i = 0; i < need.length; i += 6) await Promise.all(need.slice(i, i + 6).map(async (e) => { try { sigs.set(e, SEC.parseCodesign(await _progHooks.codesign(e))); } catch {} }));
@@ -1121,7 +1122,7 @@ function programsScan() { // not async: a scan already running is returned as is
         if (!j.level) { fine++; continue; }
         const id = progId(g.exe);
         items.push({ id, kind: 'program', exe: g.exe, file: g.exe, label: path.basename(g.exe), shortExe: g.exe.startsWith(SEC_HOME + '/') ? '~' + g.exe.slice(SEC_HOME.length) : g.exe,
-          pids: g.pids.sort((a, b) => a - b), mine: [...g.uids].every((u) => u === me), listening: [...new Set(g.listening)], ...j, trusted: trusted.has(id) });
+          pids: g.pids.sort((a, b) => a - b), myPids: g.myPids.sort((a, b) => a - b), otherPids: g.otherPids.sort((a, b) => a - b), mine: [...g.uids].every((u) => u === me), listening: [...new Set(g.listening)], ...j, trusted: trusted.has(id) });
       }
       const order = { high: 0, medium: 1, low: 2 };
       items.sort((a, b) => order[a.level] - order[b.level] || a.label.localeCompare(b.label));
@@ -1204,7 +1205,7 @@ function secretsScan() { // not async: a scan already running is returned as is
   if (SECRETS_V.running) return SECRETS_V.running;
   SECRETS_V.running = (async () => {
     try {
-      const items = [], trusted = trustedIds(); let files = 0, capped = false;
+      const items = [], trusted = trustedIds(); let files = 0, capped = false, bytes = 0;
       const gitOk = await (_secretHooks.hasGit || defaultHasGit)().catch(() => false);
       const found_ = gitOk ? findRepos(secretsRoot()) : [], email = gitOk ? await _secretHooks.myEmail().catch(() => '') : '';
       const repos = []; for (const r of found_) if (await ownedRepo(r, email)) repos.push(r);
@@ -1214,16 +1215,17 @@ function secretsScan() { // not async: a scan already running is returned as is
         const tracked = await gitList(repo), untracked = await gitList(repo, ['--others', '--exclude-standard', '--', ':(glob)**/.env', ':(glob)**/.env.*']);
         for (const rel of tracked) {
           if (++files > MAX_FILES) { capped = true; break; }
-          if (files % 200 === 0) await breathe();
+          if (files % 200 === 0) await (_secretHooks.breathe || breathe)();
           const f = path.join(repo, rel), name = path.basename(rel);
           if (SECRETS.isEnvFile(name)) {
-            items.push(secretItem('env-tracked', f, { repo, rel, level: 'medium', reasons: ['git tracks this .env file, so what is in it is in the repository'], command: `git -C ${shq(repo)} rm --cached ${shq(rel)}` }));
+            items.push(secretItem('env-tracked', f, { repo, rel, level: 'medium', reasons: ['git tracks this .env file, so what is in it is in the repository'], command: `git -C ${shq(repo)} rm --cached -- ${shq(rel)}` }));
             envPerm.add(f);
           }
           if (SKIP_FILES.test(rel) || rel.split('/').includes('node_modules')) continue; // lockfiles, media, third-party code
           let st; try { st = fs.lstatSync(f); } catch { continue; }
           if (!st.isFile() || st.size > 1024 * 1024) continue; // symlinks, folders, big files
           let buf; try { buf = fs.readFileSync(f); } catch { continue; }
+          if ((bytes += buf.length) > 8 * 1024 * 1024) { bytes = 0; await (_secretHooks.breathe || breathe)(); } // let the server answer between big reads
           if (buf.subarray(0, 8000).includes(0)) continue; // binary
           const found = SECRETS.findSecrets(buf.toString('utf8')).filter((k) => !(k.rule === 'google' && PUBLIC_KEY_FILES.has(name)));
           if (found.length) {
@@ -1243,7 +1245,7 @@ function secretsScan() { // not async: a scan already running is returned as is
         if (capped) break;
       }
       const readable = (f, why, dir) => { let st; try { st = fs.lstatSync(f); } catch { return; } if (st.isSymbolicLink() || !SECRETS.othersCanRead(st.mode)) return;
-        items.push(secretItem('readable', f, { mode: st.mode & 0o777, dir: !!dir, level: 'medium', reasons: [`${why}, and other users on this ${IS_LINUX ? 'computer' : 'Mac'} can read it (permissions ${(st.mode & 0o777).toString(8)})`] })); };
+        items.push(secretItem('readable', f, { mode: st.mode & 0o777, dev: st.dev, ino: st.ino, dir: !!dir, level: 'medium', reasons: [`${why}, and other users on this ${IS_LINUX ? 'computer' : 'Mac'} can read it (permissions ${(st.mode & 0o777).toString(8)})`] })); };
       for (const f of envPerm) readable(f, 'this .env file usually holds keys');
       const ssh = path.join(SEC_HOME, '.ssh');
       readable(ssh, 'your SSH folder holds your private keys', true);
@@ -1275,9 +1277,14 @@ const secretIn = (id) => SECRETS_V.view?.items.find((i) => i.id === id);
 async function fixSecret(id) {
   const it = secretIn(id);
   if (!it || it.type !== 'readable') return { ok: false, msg: 'That is not in the latest scan. Scan again.' };
-  let st; try { st = fs.lstatSync(it.file); } catch { return { ok: false, msg: `${it.shortFile} is gone.` }; }
-  if ((st.mode & 0o777) !== it.mode || st.isSymbolicLink()) return { ok: false, msg: `${it.shortFile} changed since the scan. Scan again.` };
-  fs.chmodSync(it.file, it.dir ? 0o700 : 0o600);
+  // open without following a link, check it is the very file the scan saw (same inode), then change that file
+  let fd; try { fd = fs.openSync(it.file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | (it.dir ? fs.constants.O_DIRECTORY : 0)); }
+  catch (e) { return { ok: false, msg: e.code === 'ENOENT' ? `${it.shortFile} is gone.` : `${it.shortFile} changed since the scan. Scan again.` }; }
+  try {
+    const st = fs.fstatSync(fd);
+    if ((st.mode & 0o777) !== it.mode || st.ino !== it.ino || st.dev !== it.dev) return { ok: false, msg: `${it.shortFile} changed since the scan. Scan again.` };
+    fs.fchmodSync(fd, it.dir ? 0o700 : 0o600);
+  } finally { fs.closeSync(fd); }
   SECRETS_V.view.items = SECRETS_V.view.items.filter((i) => i.id !== id);
   return { ok: true, msg: `Only you can read ${it.shortFile} now.` };
 }
@@ -1706,7 +1713,7 @@ function securityDecision(body, agent) {
   const ti = body.tool_input, tool = body.tool_name, paths = AGENT_SEC.pathsOf(ti, tool);
   // only a shell tool's command is a command line; Codex puts apply_patch's whole patch in `command` too
   const command = isShellTool(tool) ? (typeof ti.command === 'string' ? ti.command : typeof ti.cmd === 'string' ? ti.cmd : '') : '';
-  const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, home: SEC_HOME, port: PORT, stateDir: STATE_DIR });
+  const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, home: SEC_HOME, port: PORT, stateDir: STATE_DIR, cwd: typeof body.cwd === 'string' ? body.cwd : null });
   if (!r) return null;
   const ask = agent === 'claude';
   const what = command ? 'this command' : `this ${READ_TOOLS.test(body.tool_name || '') ? 'read' : 'change'} of ${paths[0]}`;
@@ -1786,8 +1793,10 @@ function saveSettings(b) {
   if (b.root != null) { if (b.root) next.root = String(b.root); else delete next.root; }
   if (b.secretsRoot != null) {
     const r = String(b.secretsRoot).trim().replace(/^~(?=\/|$)/, SEC_HOME);
-    if (r && path.resolve(r) !== SEC_HOME && !path.resolve(r).startsWith(SEC_HOME + '/')) return err('The projects folder for the secrets scan must be inside your home folder');
     if (r && !(() => { try { return fs.statSync(r).isDirectory(); } catch { return false; } })()) return err(`The projects folder ${r} doesn't exist`);
+    // where it really points (a link inside home can lead outside it)
+    const real = (x) => { try { return fs.realpathSync(x); } catch { return path.resolve(x); } }, rh = real(SEC_HOME);
+    if (r && real(r) !== rh && !real(r).startsWith(rh + '/')) return err('The projects folder for the secrets scan must be inside your home folder');
     next.secretsRoot = r ? path.resolve(r) : '';
   }
   if (b.thresholds) {

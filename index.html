@@ -694,15 +694,15 @@ async function loadSecurity() {
   $('secSum').textContent = v.idle ? '' : total ? `${total} to look at` : 'nothing suspicious';
   const progRow = (i) => `<div class="sec-item">
       <span class="sec-lv ${i.level}">${i.level}</span>
-      <div><b>${esc(i.label)}</b> <span class="sub">· running · pid ${i.pids.map(Number).join(', ')}${i.mine ? '' : ' · another user or the system'}</span>
+      <div><b>${esc(i.label)}</b> <span class="sub">· running · pid ${i.pids.map(Number).join(', ')}${i.mine ? '' : (i.myPids || []).length ? ' · some copies run as another user' : ' · another user or the system'}</span>
         <div class="sec-cmd">${esc(i.shortExe)}</div>
         <ul class="sec-why">${i.reasons.map((r) => `<li>${esc(r[0].toUpperCase() + r.slice(1))}</li>`).join('')}</ul></div>
       <div class="sec-acts">
         <button onclick="post('/api/security/reveal',{id:'${i.id}'})">Show in ${IS_MAC() ? 'Finder' : 'Files'}</button>
-        ${i.mine ? `<button class="danger" onclick="secAct('quit','${i.id}')">Quit</button>` : ''}
+        ${(i.myPids || (i.mine ? i.pids : [])).length ? `<button class="danger" onclick="secAct('quit','${i.id}')">Quit${i.mine ? '' : ' yours'}</button>` : ''}
         <button onclick="secAct('trust','${i.id}')">Trust</button>
       </div>
-      ${i.mine ? '' : `<div class="sec-fix">It runs as another user, so DevMon won't stop it. To stop it yourself, in Terminal: sudo kill ${i.pids.map(Number).join(' ')}</div>`}
+      ${i.mine ? '' : `<div class="sec-fix">${(i.myPids || []).length ? 'Some copies run' : 'It runs'} as another user, so DevMon won't stop ${(i.myPids || []).length ? 'those' : 'it'}. To stop ${(i.myPids || []).length ? 'them' : 'it'} yourself, in Terminal: sudo kill ${(i.otherPids || i.pids).map(Number).join(' ')}</div>`}
     </div>`;
   const K = v.secrets || { idle: true, items: [] };
   const kOpen = K.items.filter((i) => !i.trusted);
