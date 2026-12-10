@@ -112,7 +112,7 @@ You can also connect and disconnect them from the dashboard.
 - The hooks never get in the way when DevMon is off: if it isn't running, every command goes ahead.
 - To run a held-back command anyway, tell the agent to run it anyway. It prefixes the command with `DEVMON_FORCE=1`.
 
-![What crashed and the coding-agent guard: a session the system killed for memory, with a resume command, and builds that were held back](docs/claude-guard.png?v=0.2.0b)
+![What crashed and the guard for coding agents: a session the system killed for memory, with a resume command; a downloaded install script Claude Code asked about, a credentials read Codex was refused, and builds held back for memory](docs/claude-guard.png?v=0.3.0)
 
 ### Any other tool
 
