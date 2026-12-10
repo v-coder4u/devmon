@@ -17,6 +17,10 @@ function loadServer(name, config) {
   process.env.CODEX_HOOKS = path.join(dir, 'codex', 'hooks.json');
   process.env.GEMINI_SETTINGS = path.join(dir, 'gemini', 'settings.json');
   process.env.CLAUDE_PROJECTS = process.env.CLAUDE_PROJECTS || path.join(dir, 'claude-projects');
+  // the disk map scans and trashes inside these, never the real home folder
+  if (!process.env.DEVMON_DISK_HOME) { process.env.DEVMON_DISK_HOME = path.join(dir, 'disk-home'); fs.mkdirSync(process.env.DEVMON_DISK_HOME, { recursive: true }); }
+  process.env.DEVMON_TRASH = process.env.DEVMON_TRASH || path.join(process.env.DEVMON_DISK_HOME, '.Trash');
+  if (!process.env.DEVMON_SEC_HOME) { process.env.DEVMON_SEC_HOME = path.join(path.dirname(dir), path.basename(dir) + '-sechome'); fs.mkdirSync(process.env.DEVMON_SEC_HOME, { recursive: true }); } // the security scan never reads the real home
   return require('../server.js');
 }
 

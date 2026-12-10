@@ -102,3 +102,25 @@ test('names a project folder with generic names after its parent', () => {
   assert.equal(m.projectLabel('/Users/me/code/omh-pwa/android'), 'omh-pwa/android');
   assert.equal(m.projectLabel('/Users/me/code/ownmyhotel-web'), 'ownmyhotel-web');
 });
+
+test('disk map rules are validated', () => {
+  const bad = [
+    [{ diskRules: [{ path: '~/Documents', as: 'cache' }] }, /Disk map rule/],
+    [{ diskRules: [{ path: '~', as: 'files' }] }, /Disk map rule/],
+    [{ diskRules: [{ path: '/etc/x', as: 'keep' }] }, /inside your home/],
+    [{ diskRules: [{ path: '~/a/../b', as: 'keep' }] }, /\.\./],
+    [{ diskRules: [{ path: '~/work/x', as: 'nuke' }] }, /cache, files or keep/],
+    [{ diskRules: [{ path: 'node_modules', as: 'files' }] }, /Disk map rule/],
+  ];
+  for (const [b, re] of bad) assert.match(m.saveSettings(b).msg, re, JSON.stringify(b));
+  const ok = m.saveSettings({ diskRules: [{ path: '~/work/datasets/', as: 'cache', label: 'Datasets' }, { path: '.terraform', as: 'cache' }, { path: '~/Downloads', as: 'keep' }, { path: '', as: 'keep' }] });
+  assert.equal(ok.ok, true, ok.msg);
+  assert.deepEqual(m.settingsView().diskRules, [{ path: '~/work/datasets', as: 'cache', label: 'Datasets' }, { path: '.terraform', as: 'cache', label: '' }, { path: '~/Downloads', as: 'keep', label: '' }]);
+  assert.deepEqual(onDisk().diskRules.length, 3);
+});
+
+test('disk map name rules are checked like path rules', () => {
+  for (const [path, as] of [['Documents', 'cache'], ['Library', 'cache'], ['Backup', 'cache'], ['Pictures', 'files'], ['Users', 'cache'], ['Application Support', 'cache'], ['Videos', 'files']])
+    assert.match(m.saveSettings({ diskRules: [{ path, as }] }).msg, /Disk map rule/, `${path} as ${as}`);
+  assert.equal(m.saveSettings({ diskRules: [{ path: '.terraform', as: 'cache' }] }).ok, true);
+});

@@ -18,7 +18,7 @@ const AGENTS = {
   claude: {
     name: 'Claude Code',
     file: () => process.env.CLAUDE_SETTINGS || path.join(home, '.claude', 'settings.json'),
-    guard: { event: 'PreToolUse', matcher: 'Bash' },
+    guard: { event: 'PreToolUse', matcher: 'Bash|Read|Edit|MultiEdit|Write|NotebookEdit' }, // file tools too: the security check reads their paths
     prompt: { event: 'UserPromptSubmit' },
     entry: (command) => ({ type: 'command', command, timeout: 5 }), // seconds
     statusLine: true,
@@ -27,7 +27,7 @@ const AGENTS = {
   codex: {
     name: 'Codex',
     file: () => process.env.CODEX_HOOKS || path.join(process.env.CODEX_HOME || path.join(home, '.codex'), 'hooks.json'),
-    guard: { event: 'PreToolUse', matcher: 'Bash' },
+    guard: { event: 'PreToolUse', matcher: 'Bash|apply_patch' },
     prompt: { event: 'UserPromptSubmit' },
     entry: (command) => ({ type: 'command', command, timeout: 5 }), // seconds
     done: 'Codex runs new hooks only after you trust them: open Codex and run /hooks.',
@@ -35,7 +35,7 @@ const AGENTS = {
   gemini: {
     name: 'Gemini CLI',
     file: () => process.env.GEMINI_SETTINGS || path.join(home, '.gemini', 'settings.json'),
-    guard: { event: 'BeforeTool', matcher: 'run_shell_command' },
+    guard: { event: 'BeforeTool', matcher: 'run_shell_command|read_file|read_many_files|write_file|replace' },
     prompt: { event: 'BeforeAgent' },
     entry: (command, kind) => ({ name: `devmon-${kind}`, type: 'command', command, timeout: 5000 }), // milliseconds
     done: 'They apply to new Gemini CLI sessions (see /hooks panel).',
@@ -90,10 +90,10 @@ function status() {
     let t = ''; try { t = fs.readFileSync(file, 'utf8'); } catch {}
     const has = (f) => t.split('\n').some((line) => line.includes(`claude/${f}`) && (line.includes(DIR) || /devmon[^/"]*\/(app\/)?claude\//.test(line)));
     // DevMon scripts this agent runs that no longer exist (e.g. the folder was moved or an npx copy was cleaned up)
-    let cmds = [];
-    try { const j = JSON.parse(t); cmds = [...Object.values(j.hooks || {}).flat().flatMap((m) => (m.hooks || []).map((h) => h.command)), j.statusLine && j.statusLine.command]; } catch {}
+    let cmds = [], files = false;
+    try { const j = JSON.parse(t); files = (j.hooks?.[A.guard.event] || []).some((m) => m.matcher === A.guard.matcher && (m.hooks || []).some((h) => ours(h.command))); cmds = [...Object.values(j.hooks || {}).flat().flatMap((m) => (m.hooks || []).map((h) => h.command)), j.statusLine && j.statusLine.command]; } catch {}
     const missing = [...new Set(cmds.filter(ours).map((c) => (c.match(/"([^"]+\.sh)"/) || [])[1]).filter(Boolean))].filter((p) => !fs.existsSync(p));
-    out[id] = { name: A.name, present: fs.existsSync(path.dirname(file)), guard: has('pretool.sh'), prompt: has('prompt.sh'), ...(A.statusLine ? { statusLine: has('statusline.sh') } : {}), missing };
+    out[id] = { name: A.name, present: fs.existsSync(path.dirname(file)), guard: has('pretool.sh'), files, prompt: has('prompt.sh'), ...(A.statusLine ? { statusLine: has('statusline.sh') } : {}), missing };
   }
   return out;
 }

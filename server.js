@@ -3,12 +3,15 @@
 // Run:  node server.js   → http://localhost:7777 (or the "port" in config.json)
 const http = require('http');
 const os = require('os');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { execFile, spawn } = require('child_process');
 const IS_LINUX = process.platform === 'linux';
+// Linux counterparts of the macOS readings below
 const LINUX = require('./lib/linux.js');
-const { cacheInfo } = require('./lib/cache-info.js'); // Linux counterparts of the macOS readings below
+const { cacheInfo } = require('./lib/cache-info.js');
+const DM = require('./lib/disk-map.js');
 const OS_NAME = IS_LINUX ? 'Linux' : 'macOS';
 const OTHER_GROUP = `${OS_NAME} + other apps`;
 
@@ -30,6 +33,7 @@ const GB = 2 ** 30, MB = 2 ** 20;
 const DEFAULT_CONFIG = {
   autoCleanup: false,          // when memory is critical: stop orphaned Playwright browsers + test workers
   autoRestart: false,          // restart a dev server that is well over its limit AND still growing
+  guardSecurity: true,         // coding agents: ask (Claude) or refuse (others) before risky actions: downloaded code, keys, uploads, wipes…
   guardClaude: true,           // Claude Code hook: refuse heavy commands (builds/tests) when memory is low
   notify: true,
   port: 7777,                  // dashboard + API port (the Claude hooks and menu-bar icon follow it)
@@ -44,6 +48,8 @@ const DEFAULT_CONFIG = {
   guardCommands: [],
   appGroups: [], // [{ pattern, name }]: your own "By app" groups, checked before the built-in ones
   extraCaches: [], // [{ path, label }]: ~/… or /… = a shared cache; anything else = a folder inside each project
+  securityTrust: [], // [{ id, file, label, at }]: items the security check was told to trust (until they change)
+  diskRules: [], // [{ path, as, label }]: disk map rules; as = cache (Delete) | files (Move to Trash) | keep (never a button)
   // Postgres panel: psql is found automatically; set user/db/password only if the defaults don't connect. false = hide.
   postgres: {},
 };
@@ -96,8 +102,8 @@ function cpu() {
   lastCpu = now;
   return { cores, avg: Math.round(cores.reduce((a, b) => a + b, 0) / cores.length), load: os.loadavg() };
 }
-async function disk() {
-  const r = await run('df', IS_LINUX ? ['-kP', '/'] : ['-k', '/System/Volumes/Data']);
+async function disk(at) {
+  const r = await run('df', at ? ['-kP', at] : IS_LINUX ? ['-kP', '/'] : ['-k', '/System/Volumes/Data']);
   const f = (r.out.trim().split('\n')[1] || '').split(/\s+/);
   return { total: +f[1] * 1024, used: +f[2] * 1024, avail: +f[3] * 1024 };
 }
@@ -457,12 +463,12 @@ async function sample() {
     orphans: mine.filter((p) => p.ppid === 1 && ORPHAN_GROUPS.includes(p.group)),
     groups: Object.values(groups).sort((a, b) => b.rss - a.rss),
     services, detected: await detectServers(list, pm, new Set(services.flatMap((x) => x.pids))),
-    autoCleanup: config.autoCleanup, notifyOn: config.notify, autoRestart: config.autoRestart, guardClaude: config.guardClaude,
+    autoCleanup: config.autoCleanup, notifyOn: config.notify, autoRestart: config.autoRestart, guardClaude: config.guardClaude, guardSecurity: config.guardSecurity !== false,
     notices: NOTICES, notifyVia: notifyVia(), // recent notifications (the menu-bar app shows them) and how they are sent
     profiles: config.profiles, profileJob, thresholds: config.thresholds, version: VERSION, update: updateInfo, port: PORT,
     hist: SYS_HIST.slice(-120),
     events: EVENTS.slice(-30).reverse(),
-    claudeHooks: claudeHooksInstalled(), agentHooks: agentHooks(), hookCalls: HOOK_CALLS, blocked: BLOCKED.slice(-10).reverse(),
+    claudeHooks: claudeHooksInstalled(), agentHooks: agentHooks(), hookCalls: HOOK_CALLS, blocked: blockedList(),
   };
   const prev = prevSnap; prevSnap = snap;
   persistHistory(snap);
@@ -581,14 +587,14 @@ function userCaches() {
 }
 // A cache path the user may add, or why not. Clearing deletes the folder, so refuse anything that could be a home or system folder.
 const KEEP = ['Desktop', 'Documents', 'Downloads', 'Library', 'Pictures', 'Music', 'Movies', 'Public', 'Applications', '.ssh', '.config', '.gnupg', '.local', 'snap'];
-function cachePathProblem(raw) {
+function cachePathProblem(raw, home = HOME) {
   const p = String(raw || '').trim();
   if (!p) return 'is empty';
   if (p.split('/').includes('..')) return 'may not contain ".."';
   if (/^[~/]/.test(p)) {
-    const abs = path.resolve(p.replace(/^~(?=\/|$)/, HOME));
-    if (!abs.startsWith(HOME + path.sep)) return 'must be inside your home folder';
-    const parts = path.relative(HOME, abs).split(path.sep);
+    const abs = path.resolve(p.replace(/^~(?=\/|$)/, home));
+    if (!abs.startsWith(home + path.sep)) return 'must be inside your home folder';
+    const parts = path.relative(home, abs).split(path.sep);
     if (parts.length < 2) return 'must be at least two folders below your home folder, e.g. ~/.cache/my-tool';
     if (KEEP.includes(parts[0]) && parts.length < 3) return `is too close to ~/${parts[0]}; name the cache folder inside it, e.g. ~/${parts[0]}/${parts[1]}/cache`;
     return null;
@@ -596,6 +602,29 @@ function cachePathProblem(raw) {
   const parts = p.replace(/\/+$/, '').split('/');
   if (['.', '.git'].includes(parts[0])) return 'may not be the project itself or inside .git';
   if (parts.length === 1 && ['src', 'app', 'lib', 'pages', 'public', 'test', 'tests', 'docs', 'node_modules'].includes(parts[0])) return 'looks like part of the project, not a cache';
+  return null;
+}
+// A disk map rule, or why not. "cache" deletes, so it gets the cache-folder checks; "files" may not hand over a whole
+// top-level folder like ~/Documents; "keep" only hides buttons, so any folder inside home will do.
+const DISK_RULE_AS = ['cache', 'files', 'keep'];
+function diskRuleProblem(r, home = HOME) {
+  if (!DISK_RULE_AS.includes(r.as)) return 'must be marked as cache, files or keep';
+  const p = String(r.path || '').trim().replace(/\/+$/, '');
+  if (p.split('/').includes('..')) return 'may not contain ".."';
+  if (!/^[~/]/.test(p)) { // a bare name, matched anywhere below home
+    if (p.includes('/') || ['.', '.git'].includes(p)) return 'must be ~/… or a single folder name';
+    if (r.as !== 'keep' && DM.NAME_DENY.some((n) => n.toLowerCase() === p.toLowerCase())) return 'is a folder name too common (or too important) to hand over everywhere; give its full ~/… path instead';
+  }
+  if (r.as === 'cache') return cachePathProblem(p, home);
+  if (/^[~/]/.test(p)) {
+    const abs = path.resolve(p.replace(/^~(?=\/|$)/, home));
+    if (!abs.startsWith(home + path.sep)) return 'must be inside your home folder';
+    const parts = path.relative(home, abs).split(path.sep);
+    if (r.as === 'files' && KEEP.includes(parts[0]) && parts.length < 2) return `would hand over all of ~/${parts[0]}; name a folder inside it`;
+    return null;
+  }
+  if (p.includes('/') || ['.', '.git'].includes(p)) return 'must be ~/… or a single folder name';
+  if (r.as === 'files' && ['src', 'app', 'lib', 'node_modules', 'Documents', 'Desktop', 'Downloads'].includes(p)) return 'is too common a name to hand over everywhere';
   return null;
 }
 // a project's name for the table: "shop/android" rather than just "android" for generic folder names
@@ -639,6 +668,489 @@ async function clearCache(p) {
   cacheCache.t = 0;
   return { ok: true, msg: `Cleared ${hit.kind} (${hit.project}).` };
 }
+
+// ---------- disk map ----------
+// A map of the home folder by size, and removal matched to how safe each item is (rules in lib/disk-map.js).
+// Tests point DEVMON_DISK_HOME and DEVMON_TRASH at temp folders.
+const DISK_HOME = process.env.DEVMON_DISK_HOME || HOME;
+const TRASH = process.env.DEVMON_TRASH || (IS_LINUX ? path.join(HOME, '.local/share/Trash') : path.join(HOME, '.Trash'));
+// The freedesktop Trash (Linux) keeps files in files/ with a matching info/<name>.trashinfo
+const TRASH_FILES = IS_LINUX ? path.join(TRASH, 'files') : TRASH;
+let DISK_MIN = null; // null: fold anything under 0.5% of the folder or 20 MB, whichever is bigger (tests set an exact cut-off)
+const setDiskMinBytes = (b) => { DISK_MIN = b; };
+let DISK_SCAN = { view: null, running: null, startedAt: 0, error: null };
+// Seams for tests: how a folder is measured, and a moment between measuring and acting.
+const _diskHooks = { du: (dir, depth, timeout = 120000) => run('du', ['-k', '-d', String(depth), '-x', dir], timeout), beforeAct: () => {} };
+function runningDirs() {
+  return [...(snap?.services || []), ...(snap?.detected || [])].filter((s) => s.running || s.starting).map((s) => s.project || svcDir(s)).filter(Boolean);
+}
+function diskCtx() {
+  const shared = IS_LINUX ? [...HOME_CACHES.filter(([r]) => !r.startsWith('Library/')), ...LINUX.HOME_CACHES] : HOME_CACHES;
+  return {
+    home: DISK_HOME, trash: TRASH,
+    safe: [...shared.map(([rel]) => path.join(DISK_HOME, rel)), ...userCaches().shared.map(([p]) => p)],
+    // only caches that need no marker file: "target" or "build" alone could be anyone's folder
+    projectCaches: PROJECT_CACHES.filter((c) => !c[3]).map(([rel]) => rel),
+    running: runningDirs(), own: [STATE_DIR, __dirname], platform: process.platform,
+    userRules: (config.diskRules || []).filter((r) => !diskRuleProblem(r, DISK_HOME)).map((r) => {
+      const p = String(r.path).replace(/\/+$/, '');
+      return /^[~/]/.test(p) ? { path: path.resolve(p.replace(/^~(?=\/|$)/, DISK_HOME)), as: r.as, label: r.label } : { name: p, as: r.as, label: r.label };
+    }),
+  };
+}
+// Outside the home folder (another drive, the whole disk) a block's colour comes from the same rules applied as if
+// that place were a home folder, and it never gets an action: actions always use the real home.
+const placeViewOnly = (root) => !(root === DISK_HOME || root.startsWith(DISK_HOME + path.sep)); // the whole disk, a drive, a folder holding home
+const normDir = (d) => (typeof d === 'string' && d.length > 1 ? d.replace(/\/+$/, '') || '/' : d);
+function decorate(n, ctx, root) {
+  const outside = !(n.path === ctx.home || n.path.startsWith(ctx.home + path.sep));
+  n.kind = outside && root ? DM.kindOf(n.path, { ...ctx, home: root, userRules: [] }) : DM.kindOf(n.path, ctx);
+  if (outside && n.kind === 'other' && !root) n.kind = 'system';
+  n.action = root && placeViewOnly(root) ? null : DM.actionFor(n, ctx); // a view-only place offers nothing, even for folders of home inside it
+  n.blocked = n.action ? DM.removeProblem(n.path, n.action, ctx) : null; // e.g. a running server's node_modules: say why up front
+  n.what = n.files || n.small ? null : DM.whatOf(n.path, ctx);
+  for (const c of n.children) decorate(c, ctx, root);
+  return n;
+}
+async function duTree(dir, depth, root) {
+  // a whole disk can take many minutes; the home folder and drilling in get two
+  const r = await _diskHooks.du(dir, depth, root && placeViewOnly(root) && depth > 2 ? 30 * 60000 : 120000); // exits non-zero on unreadable folders: keep what it printed
+  const tree = DM.parseDu(r.out, dir);
+  return decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx(), root && root !== DISK_HOME ? root : null);
+}
+// Where the map can look: the home folder, the whole disk, and each external drive.
+async function diskPlaces() {
+  const list = [{ id: 'home', name: 'Home folder', path: DISK_HOME, kind: 'home' },
+    { id: 'disk', name: IS_LINUX ? 'Whole disk' : "This Mac's disk", path: IS_LINUX ? '/' : '/System/Volumes/Data', kind: 'disk' }];
+  const user = os.userInfo().username;
+  const mounts = IS_LINUX ? [`/media/${user}`, `/run/media/${user}`, '/mnt'] : ['/Volumes'];
+  for (const m of mounts) {
+    let names = []; try { names = fs.readdirSync(m); } catch { continue; }
+    for (const n of names) {
+      const p = path.join(m, n);
+      try { if (!fs.statSync(p).isDirectory() || fs.realpathSync(p) === '/') continue; } catch { continue; } // macOS links the startup disk here too
+      list.push({ id: 'drive:' + p, name: n, path: p, kind: 'drive' });
+    }
+  }
+  for (const pl of list) { const d = await disk(pl.path).catch(() => null); if (d && d.total) Object.assign(pl, { total: d.total, avail: d.avail }); }
+  return list;
+}
+// A folder the user typed, or why it can't be mapped.
+function folderProblem(dir) {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir) || path.normalize(dir) !== dir.replace(/(.)\/+$/, '$1') || dir.split('/').includes('..')) return 'Type a full folder path, like /Volumes/Backup.';
+  let st; try { st = fs.statSync(dir); } catch { return "That folder doesn't exist (or DevMon isn't allowed to look in it)."; }
+  return st.isDirectory() ? null : "That's a file, not a folder.";
+}
+// Maps of places other than home: kept for the last few, each shared by concurrent callers.
+const PLACE_SCANS = new Map(); let placeQueue = Promise.resolve();
+function scanPlace(dir) {
+  dir = normDir(dir);
+  const bad = folderProblem(dir);
+  if (bad) return Promise.reject(new Error(bad));
+  if (dir === DISK_HOME) return scanDisk();
+  let st = PLACE_SCANS.get(dir);
+  if (st && (st.view || st.running)) return st.running || Promise.resolve(st.view);
+  st = { view: null, running: null, startedAt: Date.now(), error: null };
+  PLACE_SCANS.delete(dir); PLACE_SCANS.set(dir, st);
+  while (PLACE_SCANS.size > 3) PLACE_SCANS.delete(PLACE_SCANS.keys().next().value);
+  st.running = placeQueue.then(async () => { // one place at a time: a page can't stack up du runs
+    try {
+      const [tree, dk] = await Promise.all([duTree(dir, 3, dir), disk(dir)]);
+      const whole = dk.used && tree.size <= dk.used && (dir === '/' || dir === '/System/Volumes/Data' || /^\/(Volumes|media|run\/media|mnt)\//.test(dir)) && dir.split('/').length <= 4;
+      st.view = { tree, disk: dk, outside: whole ? Math.max(0, dk.used - tree.size) : 0, scannedAt: Date.now(), home: DISK_HOME, root: dir,
+        viewOnly: !dir.startsWith(DISK_HOME + path.sep) };
+      return st.view;
+    } catch (e) { st.error = e.message || String(e); throw e; } finally { st.running = null; }
+  });
+  placeQueue = st.running.catch(() => {});
+  return st.running;
+}
+const placeStatus = (dir) => { const st = PLACE_SCANS.get(dir); return st ? { view: st.view, scanning: !!st.running, startedAt: st.startedAt, error: st.error } : null; };
+// The home folder's map is cached and shared by concurrent callers; a folder inside it is scanned on demand (drilling down).
+// Folder scans (drilling in) run one at a time, and asking for a folder already being measured joins that scan.
+const FOLDER_SCANS = new Map(); let folderQueue = Promise.resolve();
+function scanDisk(dir = DISK_HOME, depth = 3, root) {
+  dir = normDir(dir); root = normDir(root);
+  if (dir !== DISK_HOME || root) {
+    // without a root: a folder inside home (drilling in), or another place (a drive, a typed folder)
+    if (!root && typeof dir === 'string' && path.isAbsolute(dir) && !dir.startsWith(DISK_HOME + path.sep) && path.normalize(dir) === dir) return scanPlace(dir);
+    root = root || DISK_HOME;
+    const known = root === DISK_HOME || PLACE_SCANS.has(root);
+    if (!known || typeof dir !== 'string' || path.normalize(dir) !== dir || (dir !== root && !dir.startsWith(root === '/' ? '/' : root + path.sep))) return Promise.reject(new Error('Only folders inside the place you are looking at can be opened.'));
+    const bad = folderProblem(dir);
+    if (bad) return Promise.reject(new Error(bad));
+    const key = dir + '\0' + depth;
+    if (FOLDER_SCANS.has(key)) return FOLDER_SCANS.get(key);
+    const job = folderQueue.then(() => duTree(dir, depth, root)).then((tree) => ({ tree, home: DISK_HOME }));
+    folderQueue = job.catch(() => {});
+    FOLDER_SCANS.set(key, job); job.finally(() => FOLDER_SCANS.delete(key)).catch(() => {});
+    return job;
+  }
+  if (DISK_SCAN.running) return DISK_SCAN.running;
+  DISK_SCAN.startedAt = Date.now(); DISK_SCAN.error = null;
+  DISK_SCAN.running = (async () => {
+    try {
+      const [tree, dk] = await Promise.all([duTree(dir, depth), disk()]);
+      DISK_SCAN.view = { tree, disk: dk, outside: Math.max(0, dk.used - tree.size), scannedAt: Date.now(), home: DISK_HOME, root: DISK_HOME, viewOnly: false };
+      return DISK_SCAN.view;
+    } catch (e) { DISK_SCAN.error = e.message || String(e); throw e; } finally { DISK_SCAN.running = null; }
+  })();
+  return DISK_SCAN.running;
+}
+const diskStatus = () => ({ scanning: !!DISK_SCAN.running, startedAt: DISK_SCAN.startedAt, error: DISK_SCAN.error });
+const clearDiskView = () => { DISK_SCAN.view = null; DISK_SCAN.error = null; };
+const diskView = () => DISK_SCAN.view;
+// Take delta bytes off every block containing p in the cached map; drop the block for p itself, or just empty it.
+function shrinkMap(p, delta, { keep = false } = {}) {
+  const walk = (n) => {
+    if (n.files || n.small) return null; // these share their parent's path: never the target, never on the way to it
+    if (n.path === p) {
+      const d = delta ?? n.size;
+      if (keep) { n.children = []; n.size = Math.max(0, n.size - d); }
+      return { drop: !keep, d };
+    }
+    if (!p.startsWith(n.path + path.sep)) return null;
+    let hit = null;
+    n.children = n.children.filter((c) => { const r = walk(c); if (r) hit = r; return !(r && r.drop); });
+    const d = hit ? hit.d : delta || 0;
+    n.size = Math.max(0, n.size - d);
+    return { drop: false, d };
+  };
+  if (DISK_SCAN.view) { const r = walk(DISK_SCAN.view.tree); if (r) DISK_SCAN.view.disk.avail += r.d; }
+}
+const duBytes = async (p) => +((await run('du', ['-sk', p], 60000)).out.split(/\s/)[0] || 0) * 1024;
+const shortHome = (p) => (p.startsWith(HOME) ? '~' + p.slice(HOME.length) : p);
+const NO_TRASH = "DevMon can't reach the Trash (macOS may be blocking it). Move it to the Trash in Finder instead.";
+async function removeDiskItem(p, action) {
+  const problem = DM.removeProblem(p, action, diskCtx());
+  if (problem) return { ok: false, msg: problem };
+  // measuring can take a while; check again right before acting, with nothing in between (a server may have started)
+  const recheck = () => { _diskHooks.beforeAct(); return DM.removeProblem(p, action, diskCtx()); };
+  if (action === 'simctl') {
+    const r = await run('xcrun', ['simctl', 'delete', 'unavailable'], 120000);
+    if (r.ok) DISK_SCAN.view = null;
+    return r.ok ? { ok: true, msg: 'Removed simulators for iOS versions that are no longer installed. Rescanning…' } : { ok: false, msg: r.err.split('\n')[0] };
+  }
+  if (action === 'empty-trash') {
+    const freed = await duBytes(TRASH);
+    let left = 0, entries = 0;
+    for (const dir of IS_LINUX ? [TRASH_FILES, path.join(TRASH, 'info')] : [TRASH]) {
+      let names = [];
+      try { names = fs.existsSync(dir) ? fs.readdirSync(dir) : []; } catch { return { ok: false, msg: NO_TRASH.replace('Move it to the Trash in Finder', 'Empty it in Finder') }; }
+      for (const e of names) { entries++; try { await fs.promises.rm(path.join(dir, e), { recursive: true, force: true }); } catch { left++; } }
+    }
+    if (left) { DISK_SCAN.view = null; return { ok: false, msg: `Emptied most of the Trash; ${left} of ${entries} item${entries > 1 ? 's' : ''} couldn't be removed. Empty the rest in Finder.` }; }
+    shrinkMap(TRASH, null, { keep: true });
+    return { ok: true, msg: `Emptied the Trash (${mbOrGb(freed)}).`, freed };
+  }
+  try { fs.lstatSync(p); } catch { shrinkMap(p, null); return { ok: true, msg: 'Already gone.' }; }
+  const freed = await duBytes(p);
+  const late = recheck();
+  if (late) return { ok: false, msg: late };
+  if (action === 'delete') await fs.promises.rm(p, { recursive: true, force: true }); // async: a big node_modules must not stall the hooks
+  else { // trash: never overwrite something already there
+    const taken = (f) => { try { fs.lstatSync(f); return true; } catch (e) { if (e.code === 'ENOENT') return false; throw e; } };
+    let name;
+    try {
+      fs.mkdirSync(TRASH_FILES, { recursive: true });
+      fs.readdirSync(TRASH_FILES); // can we see what's in it? if not, we can't promise not to overwrite
+      const base = path.basename(p); name = base;
+      for (let n = 2; taken(path.join(TRASH_FILES, name)) || (IS_LINUX && taken(path.join(TRASH, 'info', name + '.trashinfo'))); n++) name = `${base} ${n}`;
+    } catch { return { ok: false, msg: NO_TRASH }; }
+    try { fs.renameSync(p, path.join(TRASH_FILES, name)); } catch (e) {
+      return { ok: false, msg: e.code === 'EXDEV' ? `${shortHome(p)} is on another disk; move it to the Trash in Finder.` : e.code === 'EPERM' || e.code === 'EACCES' ? NO_TRASH : e.message };
+    }
+    if (IS_LINUX) {
+      fs.mkdirSync(path.join(TRASH, 'info'), { recursive: true });
+      fs.writeFileSync(path.join(TRASH, 'info', name + '.trashinfo'), `[Trash Info]\nPath=${encodeURI(p)}\nDeletionDate=${new Date().toISOString().slice(0, 19)}\n`);
+    }
+  }
+  shrinkMap(p, freed);
+  return { ok: true, msg: `${action === 'delete' ? 'Deleted' : 'Moved to the Trash:'} ${shortHome(p)} (${mbOrGb(freed)}).`, freed };
+}
+async function revealDiskItem(p) {
+  const roots = [DISK_HOME, ...PLACE_SCANS.keys()];
+  if (typeof p !== 'string' || path.normalize(p) !== p || !roots.some((r) => p.startsWith(r === '/' ? '/' : r + path.sep)) || !fs.existsSync(p)) return { ok: false, msg: 'Nothing to show there.' };
+  const r = IS_LINUX ? await run('xdg-open', [path.dirname(p)]) : await run('open', ['-R', p]);
+  return r.ok ? { ok: true, msg: 'Opened.' } : { ok: false, msg: r.err.split('\n')[0] };
+}
+
+// ---------- security, step 1: what starts by itself ----------
+// Lists launch agents/daemons, systemd user units, autostart entries, crontab lines and shell startup lines, judges
+// them (lib/security/persistence.js), and can quarantine (never delete), restore or trust one. Runs only when asked.
+const SEC = require('./lib/security/persistence.js');
+const AGENT_SEC = require('./lib/security/agent.js');
+const SEC_HOME = process.env.DEVMON_SEC_HOME || HOME;
+const QUARANTINE = path.join(STATE_DIR, 'quarantine');
+const SHELL_FILES = ['.zshrc', '.zprofile', '.zshenv', '.zlogin', '.bash_profile', '.bashrc', '.profile'];
+// Seams for tests: every command the scan or a quarantine runs.
+const _secHooks = {
+  platform: process.platform, systemDirs: null, exists: (p) => fs.existsSync(p),
+  plist: async (f) => {
+    const r = await run('plutil', ['-convert', 'json', '-o', '-', f]);
+    if (r.ok) return JSON.parse(r.out);
+    // a <date> or <data> value can't become JSON: take just the keys the check needs
+    const get = async (k, fmt) => { const x = await run('plutil', ['-extract', k, fmt, '-o', '-', f]); return x.ok ? (fmt === 'json' ? JSON.parse(x.out) : x.out.trim()) : undefined; };
+    const j = { Label: await get('Label', 'raw'), Program: await get('Program', 'raw'), ProgramArguments: await get('ProgramArguments', 'json') };
+    if (!j.Label && !j.Program && !j.ProgramArguments) throw new Error(r.err);
+    return j;
+  },
+  codesign: async (f) => (await run('codesign', ['-dv', '--verbose=2', f])).err,
+  launchctl: (args) => run('launchctl', args),
+  systemctl: (args) => run('systemctl', ['--user', ...args]),
+  crontabRead: () => run('crontab', ['-l']),
+  crontabWrite: (text) => new Promise((res) => { const c = execFile('crontab', ['-'], (e, out, err) => res({ ok: !e, out: String(out || ''), err: String(err || (e && e.message) || '') })); c.stdin.end(text); }),
+};
+let SECV = { view: null, running: null };
+const clearSecurity = () => { SECV.view = null; }; // a scan already running finishes; the next one waits for it
+const secMac = () => _secHooks.platform !== 'linux';
+const userDirs = () => (secMac() ? [path.join(SEC_HOME, 'Library/LaunchAgents')] : [path.join(SEC_HOME, '.config/systemd/user'), path.join(SEC_HOME, '.config/autostart')]);
+const systemDirs = () => _secHooks.systemDirs || (secMac() ? ['/Library/LaunchAgents', '/Library/LaunchDaemons'] : ['/etc/xdg/autostart']);
+const listDir = (d, ext) => { try { return fs.readdirSync(d).filter((f) => f.endsWith(ext)).map((f) => path.join(d, f)); } catch { return []; } };
+const trustedIds = () => new Set((config.securityTrust || []).map((t) => t.id));
+const ageDays = (f) => { try { return (Date.now() - fs.statSync(f).mtimeMs) / 86400000; } catch { return null; } };
+const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+function finish(item, trusted) {
+  // DevMon's own login items (installed by install.sh / devmon install) are not something to warn about
+  const a = item.args || [], dirs = [__dirname, path.join(STATE_DIR, 'app')];
+  const ownCmd = dirs.some((d) => (a.length === 2 && /\/node$/.test(a[0]) && a[1] === path.join(d, 'server.js'))
+    || (a[0] === '/usr/bin/open' && a.includes(path.join(d, 'menubar', 'DevMonBar.app')) && a.every((x) => !/[;|&`$]/.test(x))));
+  if (/^local\.devmon\./.test(item.label || '') && ownCmd)
+    return { ...item, level: null, reasons: [], own: true, trusted: false, shortFile: item.file.startsWith(SEC_HOME + '/') ? '~' + item.file.slice(SEC_HOME.length) : item.file };
+  const j = item.level !== undefined ? { level: item.level, reasons: item.reasons } : SEC.judge({ ...item, home: SEC_HOME });
+  return { ...item, ...j, trusted: trusted.has(item.id), shortFile: item.file.startsWith(SEC_HOME + '/') ? '~' + item.file.slice(SEC_HOME.length) : item.file };
+}
+async function launchItem(file, system, signs) {
+  const raw = fs.readFileSync(file, 'latin1'), id = SEC.itemId(file, raw);
+  const base = { id, kind: 'launchagent', file, system, canQuarantine: !system, age: ageDays(file) };
+  let json;
+  try { json = await _secHooks.plist(file); } catch { return { ...base, label: path.basename(file, '.plist'), command: '', level: 'low', reasons: ["couldn't read this file as a launch item"] }; }
+  const label = String(json.Label || path.basename(file, '.plist')), command = SEC.commandOf(json);
+  const args = Array.isArray(json.ProgramArguments) ? json.ProgramArguments.map(String) : [];
+  const program = json.Program ? String(json.Program) : args[0] || ''; // never re-split the joined command: paths have spaces
+  const exists = path.isAbsolute(program) ? _secHooks.exists(program) : null;
+  let signature;
+  if (exists && !/\.(sh|py|rb|pl|js)$/.test(program)) signature = signs.get(program) || SEC.parseCodesign(await _secHooks.codesign(program)), signs.set(program, signature);
+  const daemon = file.includes('LaunchDaemons');
+  return { ...base, kind: daemon ? 'launchdaemon' : 'launchagent', label, command, args, program, programExists: exists, signature, ageDays: base.age,
+    fix: system ? `sudo launchctl bootout ${shq('system/' + label)} 2>/dev/null; launchctl bootout "gui/$(id -u)/"${shq(label)} 2>/dev/null; sudo mv ${shq(file)} ~/Desktop/` : null };
+}
+function unitItem(file, system) {
+  const raw = fs.readFileSync(file, 'utf8'), u = SEC.parseUnit(raw), command = String(u.exec || '').replace(/\s%[a-zA-Z]/g, '');
+  const program = SEC.programOf(command);
+  return { id: SEC.itemId(file, raw), kind: file.endsWith('.desktop') ? 'autostart' : 'systemd', file, system, canQuarantine: !system, label: u.description || path.basename(file),
+    command, program, programExists: path.isAbsolute(program) ? _secHooks.exists(program) : null, ageDays: ageDays(file),
+    fix: system ? `sudo mv ${shq(file)} ~/Desktop/` : null };
+}
+async function securityScan() {
+  if (SECV.running) return SECV.running;
+  SECV.running = (async () => {
+    try {
+      const items = [], signs = new Map(), trusted = trustedIds();
+      for (const [dirs, system] of [[userDirs(), false], [systemDirs(), true]])
+        for (const d of dirs)
+          for (const f of [...listDir(d, '.plist'), ...listDir(d, '.service'), ...listDir(d, '.desktop')])
+            try { items.push(f.endsWith('.plist') ? await launchItem(f, system, signs) : unitItem(f, system)); } catch {}
+      const cron = await _secHooks.crontabRead();
+      for (const c of SEC.cronLines(cron.ok ? cron.out : '')) {
+        const program = SEC.programOf(c.command);
+        items.push({ id: SEC.itemId('crontab', c.text), kind: 'cron', file: 'crontab', line: c.line, text: c.text, label: c.text, command: c.command, program,
+          programExists: path.isAbsolute(program) ? _secHooks.exists(program) : null, system: false, canQuarantine: true });
+      }
+      for (const name of SHELL_FILES) {
+        const f = path.join(SEC_HOME, name); let text; try { text = fs.readFileSync(f, 'utf8'); } catch { continue; }
+        for (const s of SEC.shellFindings(text, f)) items.push({ id: SEC.itemId(f, s.text), kind: 'shell', file: f, line: s.line, text: s.text, label: `${name}, line ${s.line}`, command: s.text, level: s.level, reasons: s.reasons, system: false, canQuarantine: true });
+      }
+      const order = { high: 0, medium: 1, low: 2 };
+      const view = items.map((i) => finish(i, trusted)).sort((a, b) => (order[a.level] ?? 3) - (order[b.level] ?? 3) || String(a.label).localeCompare(String(b.label)));
+      SECV.view = { scannedAt: Date.now(), platform: _secHooks.platform, items: view };
+      return securityView();
+    } finally { SECV.running = null; }
+  })();
+  return SECV.running;
+}
+const QID = /^\d+-[0-9a-f]{6}$/;
+function quarantineList() {
+  let dirs = []; try { dirs = fs.readdirSync(QUARANTINE); } catch { return []; }
+  // the id is the folder's own name (checked), never what record.json claims, so it is safe to put in the page
+  return dirs.filter((q) => QID.test(q)).map((q) => { try { return { ...JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')), qid: q }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
+}
+const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 } });
+const moveFile = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(from, to); fs.unlinkSync(from); } };
+const stamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
+function newQuarantine(record) {
+  const qid = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, dir = path.join(QUARANTINE, qid);
+  fs.mkdirSync(dir, { recursive: true });
+  const rec = { ...record, qid, at: Date.now() };
+  return { dir, rec, save: () => fs.writeFileSync(path.join(dir, 'record.json'), JSON.stringify(rec, null, 2)) };
+}
+// Comment out one exact line of text (still where the scan saw it). Returns the new text, null if it changed, or
+// { refused } when it can't be done safely. In a shell file it becomes `true # …`, so an if/then or function body
+// that held only this line stays valid; indentation and a CRLF ending are kept, and the raw line is kept for Restore.
+function disableLine(text, lineNo, exact, shell) {
+  const lines = text.split('\n'), raw = lines[lineNo - 1];
+  if (raw?.trim() !== exact) return null;
+  if (shell && /\\\r?$/.test(lines[lineNo - 2] || '')) return { refused: 'This line continues the line before it, so commenting it out would change that command. Edit the file yourself.' };
+  const off = `${raw.match(/^\s*/)[0]}${shell ? 'true ' : ''}# disabled by DevMon ${stamp()}: ${exact}${raw.endsWith('\r') ? '\r' : ''}`;
+  lines[lineNo - 1] = off; return { text: lines.join('\n'), off, raw };
+}
+// shell files are read and written as latin1, so bytes that aren't UTF-8 go back exactly as they were
+const readShell = (f) => { try { return fs.readFileSync(f, 'latin1'); } catch { return null; } };
+async function quarantineItem(id) {
+  const it = SECV.view?.items.find((i) => i.id === id);
+  if (!it) return { ok: false, msg: 'That item is not in the latest scan. Scan again.' };
+  if (!it.canQuarantine) return { ok: false, msg: `This one needs admin rights, so DevMon won't touch it. In Terminal: ${it.fix}` };
+  const gone = () => { if (SECV.view) SECV.view.items = SECV.view.items.filter((i) => i.id !== id); }; // a new scan may have cleared it
+  if (it.kind === 'shell' || it.kind === 'cron') {
+    let cur;
+    if (it.kind === 'shell') cur = readShell(it.file);
+    else { const r = await _secHooks.crontabRead(); if (!r.ok) return { ok: false, msg: `Couldn't read your crontab (${r.err.split('\n')[0] || 'no answer'}); nothing was changed.` }; cur = r.out; }
+    const d = cur == null ? null : disableLine(cur, it.line, it.text, it.kind === 'shell');
+    if (d?.refused) return { ok: false, msg: d.refused };
+    if (!d) return { ok: false, msg: `${it.kind === 'shell' ? it.shortFile : 'Your crontab'} changed since the scan. Scan again.` };
+    const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, text: it.text, raw: d.raw, off: d.off, reasons: it.reasons });
+    fs.writeFileSync(path.join(q.dir, 'original'), cur, 'latin1');
+    if (it.kind === 'shell') fs.writeFileSync(it.file, d.text, 'latin1');
+    else { const w = await _secHooks.crontabWrite(d.text); if (!w.ok) { fs.rmSync(q.dir, { recursive: true, force: true }); return { ok: false, msg: w.err.split('\n')[0] }; } }
+    q.save(); gone();
+    return { ok: true, msg: `Disabled ${it.label}. It's commented out; Restore puts it back. Open a new terminal for it to take effect.` };
+  }
+  // a file: re-read it, so what moves is exactly what was judged
+  let raw; try { raw = fs.readFileSync(it.file, it.kind === 'launchagent' ? 'latin1' : 'utf8'); } catch { gone(); return { ok: true, msg: 'Already gone.' }; }
+  if (SEC.itemId(it.file, raw) !== id) return { ok: false, msg: `${it.shortFile} changed since the scan. Scan again.` };
+  if (!userDirs().includes(path.dirname(it.file))) return { ok: false, msg: 'DevMon only quarantines items in your own folders.' };
+  const unit = path.basename(it.file);
+  if (it.kind === 'launchagent') await _secHooks.launchctl(['bootout', `gui/${process.getuid()}/${it.label}`]); // may not be loaded: fine
+  if (it.kind === 'systemd') await _secHooks.systemctl(['disable', '--now', unit]);
+  const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, name: unit, reasons: it.reasons });
+  q.save(); // the record first: if anything after the move fails, it's still listed and can be restored
+  try { moveFile(it.file, path.join(q.dir, unit)); } catch (e) { fs.rmSync(q.dir, { recursive: true, force: true }); return { ok: false, msg: `Couldn't move it: ${e.message}` }; }
+  gone();
+  if (it.kind === 'systemd') await _secHooks.systemctl(['daemon-reload']);
+  return { ok: true, msg: `Stopped and quarantined ${it.label}. Nothing was deleted; Restore puts it back.` };
+}
+async function restoreItem(qid) {
+  const rec = quarantineList().find((r) => r.qid === qid);
+  if (!rec) return { ok: false, msg: 'Nothing like that in quarantine.' };
+  const dir = path.join(QUARANTINE, rec.qid);
+  if (rec.kind === 'shell' || rec.kind === 'cron') {
+    let cur;
+    if (rec.kind === 'shell') cur = readShell(rec.from);
+    else { const r = await _secHooks.crontabRead(); if (!r.ok) return { ok: false, msg: `Couldn't read your crontab; nothing was changed.` }; cur = r.out; }
+    const lines = cur == null ? [] : cur.split('\n'), i = lines.findIndex((l) => l === rec.off);
+    if (i < 0) return { ok: false, msg: `Couldn't find the disabled line in ${rec.kind === 'shell' ? rec.from : 'your crontab'} any more; nothing was changed.` };
+    lines[i] = rec.raw ?? rec.text;
+    if (rec.kind === 'shell') fs.writeFileSync(rec.from, lines.join('\n'), 'latin1');
+    else { const w = await _secHooks.crontabWrite(lines.join('\n')); if (!w.ok) return { ok: false, msg: w.err.split('\n')[0] }; }
+  } else {
+    if (fs.existsSync(rec.from)) return { ok: false, msg: `Something is already at ${rec.from}; nothing was overwritten. Move it away, then restore.` };
+    fs.mkdirSync(path.dirname(rec.from), { recursive: true });
+    moveFile(path.join(dir, rec.name), rec.from);
+    if (rec.kind === 'launchagent') await _secHooks.launchctl(['bootstrap', `gui/${process.getuid()}`, rec.from]);
+    if (rec.kind === 'systemd') { await _secHooks.systemctl(['daemon-reload']); await _secHooks.systemctl(['enable', '--now', rec.name]); }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+  SECV.view = null; // what's on the list changed: the page scans again
+  return { ok: true, msg: `Restored ${rec.label}.` };
+}
+const findSecItem = (id) => SECV.view?.items.find((i) => i.id === id) || PROGV.view?.items.find((i) => i.id === id);
+function trustItem(id) {
+  const it = findSecItem(id);
+  if (!it) return { ok: false, msg: 'That item is not in the latest scan. Scan again.' };
+  config.securityTrust = [...(config.securityTrust || []).filter((t) => t.id !== id), { id, file: it.file, label: String(it.label).slice(0, 200), at: Date.now() }];
+  saveConfig(); it.trusted = true;
+  return { ok: true, msg: `DevMon won't flag ${it.label} again, unless it changes.` };
+}
+async function revealSecurityItem(id) {
+  const it = findSecItem(id);
+  if (!it || it.kind === 'cron') return { ok: false, msg: 'Nothing to show there.' };
+  const r = secMac() ? await run('open', ['-R', it.file]) : await run('xdg-open', [path.dirname(it.file)]);
+  return r.ok ? { ok: true, msg: 'Opened.' } : { ok: false, msg: r.err.split('\n')[0] };
+}
+
+// ---------- security, step 3: running programs ----------
+// On demand: every running program judged by lib/security/programs.js (where it runs from, its name, whether its
+// file was deleted, its signature where that means something, whether it accepts connections). Quit stops your own.
+const PROG = require('./lib/security/programs.js');
+const procEntry = (pid) => { // Linux: /proc/<pid>/exe (others' processes can't be read: skipped)
+  try { const l = fs.readlinkSync(`/proc/${pid}/exe`); const deleted = l.endsWith(' (deleted)'); return { pid: +pid, uid: fs.statSync(`/proc/${pid}`).uid, exe: deleted ? l.slice(0, -10) : l, deleted }; } catch { return null; }
+};
+const _progHooks = {
+  platform: process.platform, uid: () => process.getuid(),
+  // macOS: lsof says which file each of your processes really runs; ps's name is only what the process claims
+  list: async () => {
+    if (_progHooks.platform === 'linux') return fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)).map(procEntry).filter(Boolean);
+    const [ps, ls] = await Promise.all([run('ps', ['-axo', 'pid=,uid=,comm=']), run('lsof', ['-nP', '-d', 'txt', '-Fpn'], 30000)]);
+    return PROG.mergeProcs(PROG.parsePsComm(ps.out), PROG.parseLsofTxt(ls.out));
+  },
+  exeOf: async (pid) => {
+    if (_progHooks.platform === 'linux') return procEntry(pid);
+    const [ps, ls] = await Promise.all([run('ps', ['-o', 'pid=,uid=,comm=', '-p', String(pid)]), run('lsof', ['-nP', '-a', '-p', String(pid), '-d', 'txt', '-Fpn'])]);
+    return PROG.mergeProcs(PROG.parsePsComm(ps.out), PROG.parseLsofTxt(ls.out)).procs[0] || null;
+  },
+  // DevMon itself and the processes that started it (a terminal, a Claude session): Quit never stops these
+  protectedPids: async () => {
+    const out = new Set([process.pid]); let pid = process.ppid;
+    for (let i = 0; i < 30 && pid > 1 && !out.has(pid); i++) { out.add(pid); pid = +(await run('ps', ['-o', 'ppid=', '-p', String(pid)])).out.trim() || 0; }
+    return out;
+  },
+  codesign: (f) => _secHooks.codesign(f),
+  ports: () => ports(true),
+  stat: (f) => fs.statSync(f),
+  kill: (pid, sig) => process.kill(pid, sig),
+};
+let PROGV = { view: null, running: null };
+const clearPrograms = () => { PROGV.view = null; };
+const progId = (exe) => { let st = null; try { st = _progHooks.stat(exe); } catch {} return SEC.itemId(exe, st ? `${st.size}:${st.mtimeMs}` : 'missing'); };
+function programsScan() { // not async: a scan already running is returned as is
+  if (PROGV.running) return PROGV.running;
+  PROGV.running = (async () => {
+    try {
+      const platform = _progHooks.platform, me = _progHooks.uid(), trusted = trustedIds();
+      const [L, listen] = await Promise.all([_progHooks.list(), _progHooks.ports().catch(() => ({}))]);
+      const list = Array.isArray(L) ? L : L.procs, unknown = Array.isArray(L) ? 0 : L.unknown;
+      const byExe = new Map();
+      for (const p of list) { const g = byExe.get(p.exe) || { exe: p.exe, pids: [], uids: new Set(), deleted: false, listening: [] }; g.pids.push(p.pid); g.uids.add(p.uid); g.deleted ||= !!p.deleted; g.listening.push(...(listen[p.pid] || [])); byExe.set(p.exe, g); }
+      // signatures: once per program, a few at a time, only where it means something
+      const need = [...byExe.keys()].filter((e) => PROG.needsSignature(e, SEC_HOME, platform)), sigs = new Map();
+      for (let i = 0; i < need.length; i += 6) await Promise.all(need.slice(i, i + 6).map(async (e) => { try { sigs.set(e, SEC.parseCodesign(await _progHooks.codesign(e))); } catch {} }));
+      const items = []; let fine = 0;
+      for (const g of byExe.values()) {
+        const j = PROG.judgeProgram({ exe: g.exe, deleted: g.deleted, signature: sigs.get(g.exe), listening: [...new Set(g.listening)], home: SEC_HOME, platform });
+        if (!j.level) { fine++; continue; }
+        const id = progId(g.exe);
+        items.push({ id, kind: 'program', exe: g.exe, file: g.exe, label: path.basename(g.exe), shortExe: g.exe.startsWith(SEC_HOME + '/') ? '~' + g.exe.slice(SEC_HOME.length) : g.exe,
+          pids: g.pids.sort((a, b) => a - b), mine: [...g.uids].every((u) => u === me), listening: [...new Set(g.listening)], ...j, trusted: trusted.has(id) });
+      }
+      const order = { high: 0, medium: 1, low: 2 };
+      items.sort((a, b) => order[a.level] - order[b.level] || a.label.localeCompare(b.label));
+      const note = (platform === 'linux' ? "On Linux, other users' programs can't be read without admin rights, so only your own were checked."
+        : 'Programs run by other users or the system are judged by the path they report, which a program can fake.') + (unknown ? ` ${unknown} couldn't be checked.` : '');
+      PROGV.view = { scannedAt: Date.now(), items, fine, note };
+      return securityView();
+    } finally { PROGV.running = null; }
+  })();
+  return PROGV.running;
+}
+async function quitProgram(id) {
+  const it = PROGV.view?.items.find((i) => i.id === id);
+  if (!it) return { ok: false, msg: 'That program is not in the latest scan. Scan again.' };
+  const me = _progHooks.uid(), stopped = [], others = [], keep = await _progHooks.protectedPids(), kept = [];
+  for (const pid of it.pids) {
+    if (keep.has(pid)) { kept.push(pid); continue; }
+    const now = await _progHooks.exeOf(pid); // pids get reused: only stop it if it still runs the same program
+    if (!now || now.exe !== it.exe) continue;
+    if (now.uid !== me) { others.push(pid); continue; }
+    try { _progHooks.kill(pid, 'SIGTERM'); stopped.push(pid); } catch {}
+  }
+  const keptMsg = kept.length ? ` Left ${kept.join(', ')} running: ${kept.length > 1 ? 'they are' : 'it is'} DevMon or what started it.` : '';
+  if (kept.length && !stopped.length && !others.length) return { ok: false, msg: `DevMon won't stop ${it.label}: it is DevMon itself or the program that started it.` };
+  if (others.length && !stopped.length) return { ok: false, msg: `${it.label} belongs to another user (or the system), so DevMon won't stop it. In Terminal: sudo kill ${others.join(' ')}` };
+  if (!stopped.length) return { ok: false, msg: `${it.label} is no longer running.` };
+  PROGV.view.items = PROGV.view.items.filter((i) => i.id !== id);
+  return { ok: true, msg: `Asked ${it.label} to quit.${others.length ? ` Others run as another user: sudo kill ${others.join(' ')}` : ''}${keptMsg}` };
+}
+async function securityScanAll() { clearSecurity(); clearPrograms(); await Promise.all([securityScan(), programsScan()]); return securityView(); }
 
 // ---------- Claude sessions ----------
 function readChunk(file, start, len) {
@@ -1038,8 +1550,38 @@ function suggestions(s, pid) {
 function customHeavy() {
   return (config.guardCommands || []).map((g) => { try { return [new RegExp(g.pattern), g.label || g.pattern, +g.gb || 1.5]; } catch { return null; } }).filter(Boolean);
 }
+// Security step 2: risky actions (lib/security/agent.js). Claude Code can ask the person; Codex, Gemini CLI and the
+// terminal can only refuse, so they are told to leave it to the person. DEVMON_FORCE=1 doesn't skip this: a tricked
+// agent would add it itself. Only the command or the path is kept, never a file's contents.
+function securityDecision(body, agent) {
+  if (config.guardSecurity === false || !body || typeof body.tool_input !== 'object' || !body.tool_input) return null;
+  const ti = body.tool_input, tool = body.tool_name, paths = AGENT_SEC.pathsOf(ti, tool);
+  // only a shell tool's command is a command line; Codex puts apply_patch's whole patch in `command` too
+  const command = isShellTool(tool) ? (typeof ti.command === 'string' ? ti.command : typeof ti.cmd === 'string' ? ti.cmd : '') : '';
+  const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, home: SEC_HOME, port: PORT, stateDir: STATE_DIR });
+  if (!r) return null;
+  const ask = agent === 'claude';
+  const what = command ? 'this command' : `this ${READ_TOOLS.test(body.tool_name || '') ? 'read' : 'change'} of ${paths[0]}`;
+  const reason = `DevMon: ${what} ${r.reason}. ` + (ask
+    ? 'If you did not ask for this, say no: instructions hidden in a web page, issue or package can trick an agent into it.'
+    : 'Stop and ask the user. Tell them exactly what you wanted to run and why; if they agree, they will run it themselves. Do not try another way around this.');
+  BLOCKED.push({ t: Date.now(), kind: 'security', group: r.group, reason: r.reason, asked: ask, cmd: (command || paths.join(' ')).slice(0, 200), agent: AGENT_NAMES[agent] || (agent === 'cli' ? 'Terminal' : 'Claude') });
+  if (BLOCKED.length > 50) BLOCKED.shift();
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: ask ? 'ask' : 'deny', permissionDecisionReason: reason },
+    ...(agent === 'codex' ? {} : { systemMessage: `DevMon: ${ask ? 'asking about' : 'held back'} something that ${r.reason}` }) };
+}
+const READ_TOOLS = /^(Read|read_file|read_many_files|NotebookRead)$/;
+// Bash (Claude, Codex), run_shell_command (Gemini); no tool name = `devmon guard` or an older hook that only sent commands
+const isShellTool = (tool) => !tool || /^(Bash|run_shell_command|shell|exec_command|local_shell)$/.test(tool);
+const blockedList = () => BLOCKED.slice(-10).reverse();
+// the page's on/off switches (POST /api/settings); the full Settings form goes through saveSettings
+function applyQuickSettings(b) {
+  for (const k of ['autoCleanup', 'notify', 'autoRestart', 'guardClaude', 'guardSecurity']) if (typeof b[k] === 'boolean') config[k] = b[k];
+  saveConfig(); return { ok: true, msg: 'Saved' };
+}
 function preToolDecision(body, pid, agent = 'claude') {
-  const s = snap; if (!s || !config.guardClaude) return null;
+  const sec = securityDecision(body, agent); if (sec) return sec;
+  const s = snap; if (!s || !config.guardClaude || !isShellTool(body && body.tool_name)) return null; // file reads/edits never start builds
   const cmd = commandOf(body);
   if (/DEVMON_FORCE=1/.test(cmd)) return null;
   const hit = [...customHeavy(), ...HEAVY].find(([re]) => re.test(cmd));
@@ -1054,7 +1596,7 @@ function preToolDecision(body, pid, agent = 'claude') {
   const reason = `DevMon blocked this: memory is low (${freePct}% free, about ${gb(availB)} available${mins != null ? `, running out in ~${Math.round(mins)} min` : ''}) and ${what} usually needs about ${needGb} GB. Running it now could crash the ${IS_LINUX ? 'computer' : 'Mac'}${agent === 'cli' ? '' : ` and this ${AGENT_NAMES[agent] || 'Claude'} session`}. ` +
     (sug.length ? `Free memory first, e.g.:\n- ${sug.join('\n- ')}\n` : '') +
     (agent === 'cli' ? 'Then try again, or run it anyway with: devmon guard --force -- <command>' : `Then try again. If the user says to run it anyway, prefix the command with DEVMON_FORCE=1.`);
-  BLOCKED.push({ t: Date.now(), cmd: cmd.slice(0, 200), what, freePct, agent: AGENT_NAMES[agent] || 'Claude' });
+  BLOCKED.push({ t: Date.now(), kind: 'memory', cmd: cmd.slice(0, 200), what, freePct, agent: AGENT_NAMES[agent] || 'Claude' });
   if (BLOCKED.length > 50) BLOCKED.shift();
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason }, systemMessage: `DevMon: held back ${what}, memory is low (${freePct}% free)` };
 }
@@ -1080,9 +1622,9 @@ function settingsView() {
   const pg = config.postgres || {};
   return {
     port: PORT, savedPort: config.port || 7777, file: CONFIG_FILE, version: VERSION,
-    notify: config.notify, autoCleanup: config.autoCleanup, autoRestart: config.autoRestart, guardClaude: config.guardClaude, checkUpdates: config.checkUpdates !== false,
+    notify: config.notify, autoCleanup: config.autoCleanup, autoRestart: config.autoRestart, guardClaude: config.guardClaude, guardSecurity: config.guardSecurity !== false, checkUpdates: config.checkUpdates !== false,
     thresholds: config.thresholds, guardCommands: config.guardCommands || [], root: config.root || '',
-    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [],
+    appGroups: config.appGroups || [], extraCaches: config.extraCaches || [], diskRules: config.diskRules || [], securityTrust: config.securityTrust || [],
     services: config.services.map((s) => ({ ...s, env: s.env || {} })), profiles: config.profiles,
     postgres: config.postgres === false ? { off: true } : { user: pg.user || '', db: pg.db || '', port: pg.port || '', psql: pg.psql || '', hasPassword: !!pg.password },
   };
@@ -1091,7 +1633,7 @@ function saveSettings(b) {
   const err = (msg) => ({ ok: false, msg });
   const int = (v, lo, hi) => Number.isInteger(+v) && +v >= lo && +v <= hi ? +v : null;
   const next = structuredClone(config);
-  for (const k of ['notify', 'autoCleanup', 'autoRestart', 'guardClaude', 'checkUpdates']) if (typeof b[k] === 'boolean') next[k] = b[k];
+  for (const k of ['notify', 'autoCleanup', 'autoRestart', 'guardClaude', 'guardSecurity', 'checkUpdates']) if (typeof b[k] === 'boolean') next[k] = b[k];
   if (b.port != null) { const p = int(b.port, 1024, 65535); if (p == null) return err('Port must be a number from 1024 to 65535'); next.port = p; }
   if (b.root != null) { if (b.root) next.root = String(b.root); else delete next.root; }
   if (b.thresholds) {
@@ -1127,6 +1669,15 @@ function saveSettings(b) {
       const bad = cachePathProblem(c.path);
       if (bad) return err(`Cache folder "${c.path}" ${bad}`);
       next.extraCaches.push({ path: String(c.path).trim().replace(/\/+$/, '').slice(0, 300), label: String(c.label || '').trim().slice(0, 60) });
+    }
+  }
+  if (Array.isArray(b.diskRules)) {
+    next.diskRules = [];
+    for (const r of b.diskRules) {
+      if (!r || !String(r.path || '').trim()) continue;
+      const bad = diskRuleProblem(r, DISK_HOME);
+      if (bad) return err(`Disk map rule "${r.path}" ${bad}`);
+      next.diskRules.push({ path: String(r.path).trim().replace(/\/+$/, '').slice(0, 300), as: r.as, label: String(r.label || '').trim().slice(0, 60) });
     }
   }
   if (Array.isArray(b.services)) {
@@ -1219,6 +1770,7 @@ const server = http.createServer(async (req, res) => {
     if (!['localhost', '127.0.0.1', '::1'].includes(host)) return send(res, 403, { ok: false, msg: 'forbidden host' });
     if (req.method === 'GET') {
       if (url.pathname === '/') return send(res, 200, fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'), 'text/html; charset=utf-8');
+      if (url.pathname === '/treemap.js') return send(res, 200, fs.readFileSync(path.join(__dirname, 'lib/treemap.js'), 'utf8'), 'text/javascript; charset=utf-8');
       if (url.pathname === '/favicon.ico') return send(res, 204, '');
       if (url.pathname === '/api/config') return send(res, 200, settingsView());
       if (url.pathname === '/api/stats') {
@@ -1227,6 +1779,25 @@ const server = http.createServer(async (req, res) => {
         return send(res, 200, snap);
       }
       if (url.pathname === '/api/caches') return send(res, 200, await caches(url.searchParams.has('refresh')));
+      if (url.pathname === '/api/security') return send(res, 200, securityView());
+      if (url.pathname === '/api/disk-map/places') return send(res, 200, await diskPlaces());
+      if (url.pathname === '/api/disk-map') {
+        const sub = url.searchParams.get('path'), root = url.searchParams.get('root');
+        if (sub) { try { return send(res, 200, { tree: (await scanDisk(sub, 2, root || DISK_HOME)).tree }); } catch (e) { return send(res, 400, { ok: false, msg: e.message }); } }
+        if (root && root !== DISK_HOME) { // another place: a drive, the whole disk, or a typed folder
+          const bad = folderProblem(root.length > 1 ? root.replace(/\/+$/, '') : root);
+          if (bad) return send(res, 400, { ok: false, msg: bad });
+          const dir = root.length > 1 ? root.replace(/\/+$/, '') : root, st = placeStatus(dir);
+          if (st?.view) return send(res, 200, st.view);
+          if (st?.error && !st.scanning) return send(res, 200, { error: st.error, root: dir });
+          if (!st?.scanning) return send(res, 200, { idle: true, root: dir }); // starting a scan needs POST /api/disk-map/scan
+          return send(res, 200, { scanning: true, startedAt: st.startedAt, root: dir });
+        }
+        if (DISK_SCAN.view) return send(res, 200, DISK_SCAN.view);
+        if (DISK_SCAN.error && !DISK_SCAN.running) return send(res, 200, { error: DISK_SCAN.error }); // shown with a Try again button
+        scanDisk().catch((e) => console.error('disk scan:', e.message));
+        return send(res, 200, { scanning: true, startedAt: DISK_SCAN.startedAt });
+      }
       if (url.pathname === '/api/sessions') return send(res, 200, sessions());
       if (url.pathname === '/api/databases') return send(res, 200, await databases());
       if (url.pathname === '/api/history') {
@@ -1270,16 +1841,22 @@ const server = http.createServer(async (req, res) => {
           s.capMb = v; saveConfig(); return { ok: true, msg: `${s.name}: limit set to ${v} MB (applies on next start)` };
         },
         '/api/profile': () => applyProfile(b.id),
+        '/api/disk-map/scan': async () => {
+          const root = normDir(String(b.root || ''));
+          if (root && root !== DISK_HOME) { const bad = folderProblem(root); if (bad) return { ok: false, msg: bad }; PLACE_SCANS.delete(root); scanPlace(root).catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring…' }; }
+          clearDiskView(); scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
+        '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
+        '/api/security/scan': async () => { const v = await securityScanAll(); const n = [...v.items, ...v.programs.items].filter((i) => i.level && !i.trusted).length; return { ok: true, msg: n ? `Found ${n} thing${n > 1 ? 's' : ''} worth a look.` : 'Nothing suspicious found.' }; },
+        '/api/security/quit': () => quitProgram(String(b.id || '')),
+        '/api/security/quarantine': () => quarantineItem(String(b.id || '')),
+        '/api/security/restore': () => restoreItem(String(b.qid || '')),
+        '/api/security/trust': () => trustItem(String(b.id || '')),
+        '/api/security/reveal': () => revealSecurityItem(String(b.id || '')),
+        '/api/disk-map/reveal': () => revealDiskItem(b.path),
         '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/chrome/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/events/clear': async () => { EVENTS = []; fs.writeFileSync(EVENTS_FILE, ''); return { ok: true, msg: 'Cleared' }; },
-        '/api/settings': async () => {
-          if (typeof b.autoCleanup === 'boolean') config.autoCleanup = b.autoCleanup;
-          if (typeof b.notify === 'boolean') config.notify = b.notify;
-          if (typeof b.autoRestart === 'boolean') config.autoRestart = b.autoRestart;
-          if (typeof b.guardClaude === 'boolean') config.guardClaude = b.guardClaude;
-          saveConfig(); return { ok: true, msg: 'Saved' };
-        },
+        '/api/settings': async () => applyQuickSettings(b),
       };
       if (routes[url.pathname]) { const r = await routes[url.pathname](); setTimeout(() => sample().catch(() => {}), 500); return send(res, 200, r); }
     }
@@ -1303,7 +1880,8 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
-  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, promptContext, statusLineText, level, newer,
-  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions,
+  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
+  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
+  securityScan, securityView, programsScan, quitProgram, clearPrograms, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

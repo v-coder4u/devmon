@@ -31,6 +31,24 @@ When a dev server or Claude session disappears, DevMon checks whether the system
 **Shows where memory and disk go.**
 Memory per app (browsers, IDEs, Docker, simulators, MCP servers, test workers, …), processes growing fast, open tabs per browser, Postgres and Docker, and caches you can clear, each with a plain explanation of what clearing it costs.
 
+**Maps your disk.**
+Click the Disk card to see your home folder as coloured blocks, sized by the space each folder takes and coloured by what it is: caches, installed packages, developer tools (Xcode, Android emulators and SDKs, simulators), iPhone backups and virtual machines, games, your own files, the Trash. Click a block to see what it is in plain words; open it to go inside.
+
+- **What can go:** caches and a project's installed packages can be deleted; your own files, backups and virtual machines can only be moved to the Trash. A running server's `node_modules` is never deleted, and keys and passwords (`~/.ssh`, `~/.gnupg`, `~/.aws`, Keychains) never get a button.
+- **Any folder or drive:** pick your whole disk, an external drive, or type any folder. Outside your home folder the map only measures (view only), and "Show in Finder" takes you there.
+- **Your own rules:** in Settings → Disk map rules, mark a folder (`~/work/datasets`, or a name like `.terraform`) as a cache, as your files, or as never to be touched.
+- **Linux too:** Flatpak and Snap caches, XDG folders, Steam and the Linux Trash are recognised.
+
+<img src="docs/disk-map.png?v=0.3.0b" alt="The disk map inside iPhone backups, with one backup selected" width="720">
+
+**Stops a tricked coding agent.**
+Instructions hidden in a web page, an issue or a package can talk an agent into something harmful. With the hooks connected, DevMon checks every command (and every file read or edit) before Claude Code, Codex or Gemini CLI runs it. It looks for running code downloaded on the spot, reading SSH keys or cloud logins, sending files to another computer, wiping your home folder or the disk, adding something that starts by itself, turning off Gatekeeper, SIP or the firewall, and changing DevMon's own settings or the agent's hooks. Claude Code asks you first, with DevMon's reason. Codex and Gemini CLI can't ask from a hook, so they're stopped and told to leave it to you. Everyday work (`rm -rf node_modules`, `curl localhost`, `ssh`, `git push`) isn't affected. It's a tripwire for the obvious moves, not a sandbox, and it can be turned off on the guard card.
+
+**Checks what starts by itself.**
+The Security card lists everything set to run on its own (launch agents and daemons, systemd services and autostart entries on Linux, crontab, and suspicious lines in shell startup files like `~/.zshrc`) and explains anything that looks like something an attacker left behind: code downloaded and run on the spot, remote-control shells, hidden or temporary folders, unsigned programs, fake `com.apple` names. "Disable" stops it and moves it to a quarantine folder (a shell or crontab line is commented out instead); Restore puts it back, and "Trust" stops it being flagged until it changes. Nothing is ever deleted, nothing leaves your machine, and it only runs when you click Scan. The same Scan also checks every program running right now: one running from a temporary folder or Downloads, named like part of macOS but living elsewhere, kept in a hidden folder, unsigned (outside your home folder, where your own builds live), or whose file was deleted after it started, and one level more serious if it also accepts network connections. You can show it in Finder, quit it (your own programs only; others get the `sudo kill` command) or trust it until it's updated. It isn't an antivirus: macOS's own XProtect still does that.
+
+<img src="docs/security.png?v=0.3.1" alt="The Security card with two high findings, a quarantined item and the list of items that look fine" width="720">
+
 **Works the way you do.**
 Light and dark themes, a layout you can reorder and hide ("Arrange" in the header), keyboard shortcuts (`?` lists them), and a menu-bar icon on macOS that shows memory in colour.
 
@@ -177,6 +195,7 @@ Environment variables: `PORT` (overrides `port`), `DEVMON_HOME`, `DEVMON_ROOT`, 
 ## Good to know
 
 - "Purge cached memory" runs `sudo -n purge`, which only works if you've allowed that without a password. DevMon never asks for your password.
+- The disk map measures your home folder with `du` when you first open it (usually under a minute; a whole disk can take several minutes) and keeps the result until you press Rescan. On macOS the first scan may ask whether Node can access your Desktop, Documents and Downloads; without that, those folders show as smaller than they are. "Move to Trash" moves the item into your Trash, where you can drag it back out (Finder's "Put Back" isn't available for it). "Delete" and "Empty Trash" can't be undone, and both ask first. Installed packages are only offered for deletion inside a project (next to its `package.json`, `Podfile` or Python venv), never inside apps, editors or Node version managers.
 - The browser tabs panel (macOS) uses AppleScript. macOS asks for Automation permission the first time, once per browser.
 
 ## Development

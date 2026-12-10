@@ -38,7 +38,8 @@ test('the page script parses', () => {
 
 test('DevMon server', { skip: !mac && 'macOS and Linux only' }, async (t) => {
   const port = await freePort(), home = tempDir('http');
-  await startServer(path.join(ROOT, 'server.js'), { PORT: String(port), DEVMON_HOME: home, CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') });
+  fs.mkdirSync(path.join(home, 'disk-home', '.Trash'), { recursive: true });
+  await startServer(path.join(ROOT, 'server.js'), { PORT: String(port), DEVMON_HOME: home, DEVMON_DISK_HOME: path.join(home, 'disk-home'), DEVMON_TRASH: path.join(home, 'disk-home', '.Trash'), CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') });
 
   await t.test('serves the page and a full snapshot', async () => {
     assert.equal((await get(port, '/')).status, 200);
@@ -46,6 +47,13 @@ test('DevMon server', { skip: !mac && 'macOS and Linux only' }, async (t) => {
     for (const k of ['mem', 'cpu', 'disk', 'forecast', 'top', 'claude', 'services', 'detected', 'groups', 'thresholds', 'version', 'hist']) assert.ok(k in s, `missing ${k}`);
     assert.ok(s.mem.total > 0 && s.mem.used > 0);
     assert.ok(s.top.length > 0);
+  });
+
+  await t.test('serves the treemap layout script', async () => {
+    const r = await get(port, '/treemap.js');
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('content-type'), /^text\/javascript/);
+    assert.match(await r.text(), /squarify/);
   });
 
   await t.test('refuses requests for another host name (DNS rebinding)', async () => {
@@ -56,6 +64,7 @@ test('DevMon server', { skip: !mac && 'macOS and Linux only' }, async (t) => {
 
   await t.test('refuses actions without the X-DevMon header', async () => {
     assert.equal((await post(port, '/api/settings', { notify: false }, {})).status, 403);
+    assert.equal((await post(port, '/api/disk-map/remove', { path: '/tmp/x', action: 'trash' }, {})).status, 403);
   });
 
   await t.test('settings round-trip', async () => {
@@ -85,6 +94,17 @@ test('demo server sends every field the page reads from a real server', { skip: 
   }
 });
 
+test('demo serves the disk map', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });
+  const v = await (await get(port, '/api/disk-map')).json();
+  assert.ok(v.tree && v.tree.children.length > 3, 'a tree with several top-level blocks');
+  assert.ok(v.disk.total > 0 && v.outside >= 0);
+  const kinds = new Set(); const walk = (n) => { kinds.add(n.kind); n.children.forEach(walk); }; walk(v.tree);
+  for (const k of ['cache', 'deps', 'devtools', 'docs', 'media', 'trash']) assert.ok(kinds.has(k), `demo has a ${k} block`);
+  assert.equal((await get(port, '/treemap.js')).status, 200);
+});
+
 test('devmon guard and status, for tools without hooks', { skip: !mac && 'macOS and Linux only' }, async () => {
   const port = await freePort(), home = tempDir('cli');
   const env = { PORT: String(port), DEVMON_HOME: home, DEVMON_SIMULATE_FREE: '8', CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') };
@@ -111,4 +131,46 @@ test('devmon guard and status, for tools without hooks', { skip: !mac && 'macOS 
   // DevMon not running: never block
   const off = spawnSync(process.execPath, [path.join(ROOT, 'bin', 'devmon.js'), 'guard', '--check', '--', 'npm', 'run', 'build'], { env: { ...process.env, ...env, PORT: String(await freePort()) }, encoding: 'utf8' });
   assert.equal(off.status, 0);
+});
+
+test('a plain GET never starts a scan of another place', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  const dir = tempDir('http-place');
+  await startServer(path.join(ROOT, 'server.js'), { PORT: String(port), DEVMON_HOME: tempDir('http-place-state'), DEVMON_DISK_HOME: tempDir('http-place-home'), DEVMON_TRASH: tempDir('http-place-trash'), CLAUDE_SETTINGS: path.join(tempDir('http-place-cs'), 's.json') });
+  const r1 = await (await get(port, '/api/disk-map?root=' + encodeURIComponent(dir))).json();
+  assert.equal(r1.idle, true, 'it only says nothing is measured yet');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await (await get(port, '/api/disk-map?root=' + encodeURIComponent(dir))).json()).idle, true, 'and still nothing started');
+});
+
+test('demo serves disk map places and a view-only drive', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });
+  const places = await (await get(port, '/api/disk-map/places')).json();
+  assert.deepEqual(places.map((p) => p.kind), ['home', 'disk', 'drive']);
+  const drive = places[2];
+  const v = await (await get(port, '/api/disk-map?root=' + encodeURIComponent(drive.path))).json();
+  assert.equal(v.viewOnly, true); assert.equal(v.root, drive.path);
+  const all = []; const walk = (n) => { all.push(n); n.children.forEach(walk); }; walk(v.tree);
+  assert.ok(all.length > 3 && all.every((n) => n.action === null));
+  const home = await (await get(port, '/api/disk-map')).json();
+  const kinds = new Set(); const w2 = (n) => { kinds.add(n.kind); n.children.forEach(w2); }; w2(home.tree);
+  for (const k of ['devtools', 'backups', 'games']) assert.ok(kinds.has(k), `demo has a ${k} block`);
+});
+
+test('demo serves a security scan', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });
+  const v = await (await get(port, '/api/security')).json();
+  const levels = new Set(v.items.map((i) => i.level));
+  for (const l of ['high', 'medium', 'low', null]) assert.ok(levels.has(l), `a ${l} item`);
+  assert.ok(v.items.every((i) => i.id && i.kind && i.label && Array.isArray(i.reasons)));
+  assert.ok(v.quarantine.length >= 1 && v.quarantine[0].qid);
+});
+
+test('demo serves running programs in the security view', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });
+  const v = await (await get(port, '/api/security')).json();
+  assert.ok(v.programs.fine > 0 && v.programs.items.some((i) => i.level === 'high') && v.programs.items.some((i) => !i.mine));
 });

@@ -1,6 +1,7 @@
 #!/bin/sh
-# Before a shell command (Claude Code PreToolUse, Codex PreToolUse, Gemini CLI BeforeTool):
-# DevMon may refuse heavy commands (builds, test suites) when memory is low.
+# Before a shell command or file read/edit (Claude Code PreToolUse, Codex PreToolUse, Gemini CLI BeforeTool):
+# DevMon asks about or refuses risky actions (downloaded code, keys, uploads, wipes…), and heavy commands
+# (builds, test suites) when memory is low.
 # $1 = agent (claude, codex or gemini; default claude). If DevMon isn't running, the command goes ahead.
 . "$(dirname "$0")/common.sh"
 AGENT=${1:-claude}

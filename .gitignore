@@ -7,3 +7,6 @@ data/
 menubar/DevMonBar.app/
 .DS_Store
 node_modules/
+
+# local agent scratch
+.superpowers/
