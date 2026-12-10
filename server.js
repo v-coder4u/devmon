@@ -608,6 +608,10 @@ function diskRuleProblem(r, home = HOME) {
   if (!DISK_RULE_AS.includes(r.as)) return 'must be marked as cache, files or keep';
   const p = String(r.path || '').trim().replace(/\/+$/, '');
   if (p.split('/').includes('..')) return 'may not contain ".."';
+  if (!/^[~/]/.test(p)) { // a bare name, matched anywhere below home
+    if (p.includes('/') || ['.', '.git'].includes(p)) return 'must be ~/… or a single folder name';
+    if (r.as !== 'keep' && DM.NAME_DENY.some((n) => n.toLowerCase() === p.toLowerCase())) return 'is a folder name too common (or too important) to hand over everywhere; give its full ~/… path instead';
+  }
   if (r.as === 'cache') return cachePathProblem(p, home);
   if (/^[~/]/.test(p)) {
     const abs = path.resolve(p.replace(/^~(?=\/|$)/, home));
@@ -673,7 +677,7 @@ let DISK_MIN = null; // null: fold anything under 0.5% of the folder or 20 MB, w
 const setDiskMinBytes = (b) => { DISK_MIN = b; };
 let DISK_SCAN = { view: null, running: null, startedAt: 0, error: null };
 // Seams for tests: how a folder is measured, and a moment between measuring and acting.
-const _diskHooks = { du: (dir, depth) => run('du', ['-k', '-d', String(depth), '-x', dir], 120000), beforeAct: () => {} };
+const _diskHooks = { du: (dir, depth, timeout = 120000) => run('du', ['-k', '-d', String(depth), '-x', dir], timeout), beforeAct: () => {} };
 function runningDirs() {
   return [...(snap?.services || []), ...(snap?.detected || [])].filter((s) => s.running || s.starting).map((s) => s.project || svcDir(s)).filter(Boolean);
 }
@@ -693,18 +697,21 @@ function diskCtx() {
 }
 // Outside the home folder (another drive, the whole disk) a block's colour comes from the same rules applied as if
 // that place were a home folder, and it never gets an action: actions always use the real home.
+const placeViewOnly = (root) => !(root === DISK_HOME || root.startsWith(DISK_HOME + path.sep)); // the whole disk, a drive, a folder holding home
+const normDir = (d) => (typeof d === 'string' && d.length > 1 ? d.replace(/\/+$/, '') || '/' : d);
 function decorate(n, ctx, root) {
   const outside = !(n.path === ctx.home || n.path.startsWith(ctx.home + path.sep));
   n.kind = outside && root ? DM.kindOf(n.path, { ...ctx, home: root, userRules: [] }) : DM.kindOf(n.path, ctx);
   if (outside && n.kind === 'other' && !root) n.kind = 'system';
-  n.action = DM.actionFor(n, ctx);
+  n.action = root && placeViewOnly(root) ? null : DM.actionFor(n, ctx); // a view-only place offers nothing, even for folders of home inside it
   n.blocked = n.action ? DM.removeProblem(n.path, n.action, ctx) : null; // e.g. a running server's node_modules: say why up front
   n.what = n.files || n.small ? null : DM.whatOf(n.path, ctx);
   for (const c of n.children) decorate(c, ctx, root);
   return n;
 }
 async function duTree(dir, depth, root) {
-  const r = await _diskHooks.du(dir, depth); // exits non-zero on unreadable folders: keep what it printed
+  // a whole disk can take many minutes; the home folder and drilling in get two
+  const r = await _diskHooks.du(dir, depth, root && placeViewOnly(root) && depth > 2 ? 30 * 60000 : 120000); // exits non-zero on unreadable folders: keep what it printed
   const tree = DM.parseDu(r.out, dir);
   return decorate(DM.prune(tree, DISK_MIN ?? Math.max(tree.size / 200, 20 * MB)), diskCtx(), root && root !== DISK_HOME ? root : null);
 }
@@ -732,9 +739,9 @@ function folderProblem(dir) {
   return st.isDirectory() ? null : "That's a file, not a folder.";
 }
 // Maps of places other than home: kept for the last few, each shared by concurrent callers.
-const PLACE_SCANS = new Map();
+const PLACE_SCANS = new Map(); let placeQueue = Promise.resolve();
 function scanPlace(dir) {
-  dir = dir.length > 1 ? dir.replace(/\/+$/, '') : dir;
+  dir = normDir(dir);
   const bad = folderProblem(dir);
   if (bad) return Promise.reject(new Error(bad));
   if (dir === DISK_HOME) return scanDisk();
@@ -743,7 +750,7 @@ function scanPlace(dir) {
   st = { view: null, running: null, startedAt: Date.now(), error: null };
   PLACE_SCANS.delete(dir); PLACE_SCANS.set(dir, st);
   while (PLACE_SCANS.size > 3) PLACE_SCANS.delete(PLACE_SCANS.keys().next().value);
-  st.running = (async () => {
+  st.running = placeQueue.then(async () => { // one place at a time: a page can't stack up du runs
     try {
       const [tree, dk] = await Promise.all([duTree(dir, 3, dir), disk(dir)]);
       const whole = dk.used && tree.size <= dk.used && (dir === '/' || dir === '/System/Volumes/Data' || /^\/(Volumes|media|run\/media|mnt)\//.test(dir)) && dir.split('/').length <= 4;
@@ -751,7 +758,8 @@ function scanPlace(dir) {
         viewOnly: !dir.startsWith(DISK_HOME + path.sep) };
       return st.view;
     } catch (e) { st.error = e.message || String(e); throw e; } finally { st.running = null; }
-  })();
+  });
+  placeQueue = st.running.catch(() => {});
   return st.running;
 }
 const placeStatus = (dir) => { const st = PLACE_SCANS.get(dir); return st ? { view: st.view, scanning: !!st.running, startedAt: st.startedAt, error: st.error } : null; };
@@ -759,6 +767,7 @@ const placeStatus = (dir) => { const st = PLACE_SCANS.get(dir); return st ? { vi
 // Folder scans (drilling in) run one at a time, and asking for a folder already being measured joins that scan.
 const FOLDER_SCANS = new Map(); let folderQueue = Promise.resolve();
 function scanDisk(dir = DISK_HOME, depth = 3, root) {
+  dir = normDir(dir); root = normDir(root);
   if (dir !== DISK_HOME || root) {
     // without a root: a folder inside home (drilling in), or another place (a drive, a typed folder)
     if (!root && typeof dir === 'string' && path.isAbsolute(dir) && !dir.startsWith(DISK_HOME + path.sep) && path.normalize(dir) === dir) return scanPlace(dir);
@@ -1470,8 +1479,8 @@ const server = http.createServer(async (req, res) => {
           const dir = root.length > 1 ? root.replace(/\/+$/, '') : root, st = placeStatus(dir);
           if (st?.view) return send(res, 200, st.view);
           if (st?.error && !st.scanning) return send(res, 200, { error: st.error, root: dir });
-          if (!st?.scanning) scanPlace(dir).catch((e) => console.error('disk scan:', e.message));
-          return send(res, 200, { scanning: true, startedAt: placeStatus(dir)?.startedAt || Date.now(), root: dir });
+          if (!st?.scanning) return send(res, 200, { idle: true, root: dir }); // starting a scan needs POST /api/disk-map/scan
+          return send(res, 200, { scanning: true, startedAt: st.startedAt, root: dir });
         }
         if (DISK_SCAN.view) return send(res, 200, DISK_SCAN.view);
         if (DISK_SCAN.error && !DISK_SCAN.running) return send(res, 200, { error: DISK_SCAN.error }); // shown with a Try again button
@@ -1522,7 +1531,8 @@ const server = http.createServer(async (req, res) => {
         },
         '/api/profile': () => applyProfile(b.id),
         '/api/disk-map/scan': async () => {
-          if (b.root && b.root !== DISK_HOME) { PLACE_SCANS.delete(b.root); scanPlace(String(b.root)).catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring…' }; }
+          const root = normDir(String(b.root || ''));
+          if (root && root !== DISK_HOME) { const bad = folderProblem(root); if (bad) return { ok: false, msg: bad }; PLACE_SCANS.delete(root); scanPlace(root).catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring…' }; }
           clearDiskView(); scanDisk().catch((e) => console.error('disk scan:', e.message)); return { ok: true, msg: 'Measuring your home folder…' }; },
         '/api/disk-map/remove': () => removeDiskItem(b.path, b.action),
         '/api/disk-map/reveal': () => revealDiskItem(b.path),
@@ -1560,6 +1570,6 @@ if (require.main === module) start();
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, promptContext, statusLineText, level, newer,
-  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem,
+  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

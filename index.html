@@ -1035,6 +1035,10 @@ async function loadDiskMap() {
     $('mBody').innerHTML = `${dmPicker()}<div class="dm-wait"><div style="font-size:15px;color:var(--tx);margin-bottom:6px">Couldn't measure ${where}</div><div>${esc(v.error || v.msg)}</div><div style="margin-top:12px"><button onclick="${r.ok ? 'dmRescan()' : 'dmGo(null)'}">${r.ok ? 'Try again' : 'Back to Home'}</button></div></div>`;
     return;
   }
+  if (v.idle) { // nothing measured there yet: starting a scan takes a POST, so other web pages can't start one
+    await fetch('/api/disk-map/scan', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify({ root: DMROOT }) });
+    v.scanning = true; v.startedAt = Date.now();
+  }
   if (v.scanning) {
     const secs = Math.max(0, Math.round((Date.now() - (v.startedAt || Date.now())) / 1000));
     const slow = dmPlace().kind === 'disk' ? 'a whole disk can take several minutes' : 'usually under a minute';
@@ -1059,6 +1063,7 @@ function dmPicker() {
 }
 function dmGo(root) {
   const home = (DMPLACES || []).find((p) => p.kind === 'home')?.path;
+  if (root && root.length > 1) root = root.replace(/\/+$/, '') || '/';
   DMROOT = !root || root === home ? null : root; DMSTACK = []; DMSEL = null; DMV = null; loadDiskMap();
 }
 function dmOther() {

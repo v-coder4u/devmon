@@ -133,6 +133,16 @@ test('devmon guard and status, for tools without hooks', { skip: !mac && 'macOS 
   assert.equal(off.status, 0);
 });
 
+test('a plain GET never starts a scan of another place', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  const dir = tempDir('http-place');
+  await startServer(path.join(ROOT, 'server.js'), { PORT: String(port), DEVMON_HOME: tempDir('http-place-state'), DEVMON_DISK_HOME: tempDir('http-place-home'), DEVMON_TRASH: tempDir('http-place-trash'), CLAUDE_SETTINGS: path.join(tempDir('http-place-cs'), 's.json') });
+  const r1 = await (await get(port, '/api/disk-map?root=' + encodeURIComponent(dir))).json();
+  assert.equal(r1.idle, true, 'it only says nothing is measured yet');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal((await (await get(port, '/api/disk-map?root=' + encodeURIComponent(dir))).json()).idle, true, 'and still nothing started');
+});
+
 test('demo serves disk map places and a view-only drive', { skip: !mac && 'macOS and Linux only' }, async () => {
   const port = await freePort();
   await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });

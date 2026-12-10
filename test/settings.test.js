@@ -118,3 +118,9 @@ test('disk map rules are validated', () => {
   assert.deepEqual(m.settingsView().diskRules, [{ path: '~/work/datasets', as: 'cache', label: 'Datasets' }, { path: '.terraform', as: 'cache', label: '' }, { path: '~/Downloads', as: 'keep', label: '' }]);
   assert.deepEqual(onDisk().diskRules.length, 3);
 });
+
+test('disk map name rules are checked like path rules', () => {
+  for (const [path, as] of [['Documents', 'cache'], ['Library', 'cache'], ['Backup', 'cache'], ['Pictures', 'files'], ['Users', 'cache'], ['Application Support', 'cache'], ['Videos', 'files']])
+    assert.match(m.saveSettings({ diskRules: [{ path, as }] }).msg, /Disk map rule/, `${path} as ${as}`);
+  assert.equal(m.saveSettings({ diskRules: [{ path: '.terraform', as: 'cache' }] }).ok, true);
+});

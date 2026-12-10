@@ -190,3 +190,31 @@ test('a folder holding one the rules leave to its app gets no button either', ()
   // but ordinary app data next to them still can go
   assert.equal(act(H('Library/Application Support/Slack')), 'trash');
 });
+
+test('a name rule only matches folders below home, never the home path itself', () => {
+  for (const name of ['Users', 'me', 'home']) {
+    const c = { ...ctx, userRules: [{ name, as: 'cache' }] };
+    for (const rel of ['Documents', 'Pictures/2024', '.config']) assert.notEqual(act(H(rel), c), 'delete', `${name} → ${rel}`);
+  }
+  for (const name of ['home', 'alice']) {
+    const c = { ...linux, home: '/home/alice', trash: '/home/alice/.local/share/Trash', own: [], userRules: [{ name, as: 'cache' }] };
+    assert.notEqual(act('/home/alice/Documents', c), 'delete', name);
+  }
+});
+
+test('user rules can never hand over top-level folders, app data roots or backups', () => {
+  for (const [rule, rel, bad] of [
+    [{ name: 'Documents', as: 'cache' }, 'Documents', 'delete'], [{ name: 'Library', as: 'cache' }, 'Library/Mail', 'delete'],
+    [{ name: 'Mobile Documents', as: 'cache' }, 'Library/Mobile Documents', 'delete'],
+    [{ name: 'Backup', as: 'cache' }, 'Library/Application Support/MobileSync/Backup/00008110-AAAA', 'delete'],
+    [{ name: 'Pictures', as: 'files' }, 'Pictures', 'trash'], [{ name: 'Movies', as: 'files' }, 'Movies', 'trash'],
+    [{ path: H('Library/Application Support/MobileSync/Backup'), as: 'cache' }, 'Library/Application Support/MobileSync/Backup/00008110-AAAA', 'delete'],
+  ]) assert.notEqual(act(H(rel), { ...ctx, userRules: [rule] }), bad, `${JSON.stringify(rule)} → ${rel}`);
+  // a sensible name rule still works
+  assert.equal(act(H('infra/.terraform'), { ...ctx, userRules: [{ name: '.terraform', as: 'cache' }] }), 'delete');
+});
+
+test('Linux keyrings and cloud logins are protected', () => {
+  for (const rel of ['.local/share/keyrings', '.local/share/keyrings/login.keyring', '.pki/nssdb', '.config/gcloud', '.config/gh', '.azure'])
+    assert.equal(act(L(rel), linux), null, rel);
+});

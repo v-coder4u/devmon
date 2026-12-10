@@ -235,3 +235,17 @@ test('user rules change kinds, actions and descriptions in a scan', async (t) =>
   assert.equal(find(v.tree, path.join(home, 'Downloads/keep-me')).action, null);
   assert.equal((await server.removeDiskItem(path.join(home, 'Downloads/keep-me'), 'trash')).ok, false);
 });
+
+test('a place that is not home (or inside it) is view-only all the way down', () => {
+  assert.equal(server.placeViewOnly(home), false);
+  assert.equal(server.placeViewOnly(path.join(home, 'code')), false);
+  assert.equal(server.placeViewOnly(path.dirname(home)), true, 'a place holding home');
+  assert.equal(server.placeViewOnly('/'), true);
+  assert.equal(server.placeViewOnly(home + '-other'), true, 'a sibling whose name starts like home');
+});
+
+test('a typed place keeps working with a trailing slash', async () => {
+  const v = await server.scanDisk(outside + '/');
+  assert.equal(v.root, outside);
+  assert.ok((await server.scanDisk(path.join(outside, 'proj'), 2, outside + '/')).tree, 'drilling in with the slashed root');
+});
