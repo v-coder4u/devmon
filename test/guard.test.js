@@ -24,7 +24,10 @@ test('holds back heavy commands when memory is low', () => {
 
 test('holds back heavy commands when memory is about to run out, even with free % left', () => {
   assert.ok(denied(decide('npm run build', fakeSnapshot({ freePct: 35, minutesLeft: 6 }))));
-  assert.equal(decide('npm run build', fakeSnapshot({ freePct: 35, minutesLeft: 30 })), null);
+  // not about to run out: never blocked (step 3 may still ask first, when the build itself would tip memory under tight)
+  const later = decide('npm run build', fakeSnapshot({ freePct: 35, minutesLeft: 30 }));
+  assert.ok(!denied(later)); assert.ok(later == null || later.hookSpecificOutput.permissionDecision === 'ask');
+  assert.equal(decide('npm run build', fakeSnapshot({ freePct: 60, minutesLeft: 30 })), null, 'plenty free: nothing at all');
 });
 
 test('DEVMON_FORCE=1 overrides the guard', () => {
