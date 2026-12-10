@@ -111,6 +111,32 @@
   .row{display:flex;gap:6px;align-items:center;justify-content:flex-end}
   .clickable{cursor:pointer}
   .blk{display:contents}.blk[hidden]{display:none}
+  /* disk map: one colour per kind of storage. Deliberately not green/amber/red, which mean status. */
+  :root{--k-cache:#22a9bd;--k-deps:#8576f2;--k-build:#b08ef0;--k-xcode:#e0679f;--k-docker:#3f86d1;--k-media:#c2875f;--k-docs:#a9a35c;--k-apps:#5fa898;--k-library:#677996;--k-other:#4f5f7a;--k-system:#33405a;--k-trash:#8a96ab}
+  #sec-disk{cursor:pointer;transition:border-color .15s}#sec-disk:hover{border-color:color-mix(in srgb,var(--acc) 55%,var(--line))}
+  #sec-disk .more{color:var(--acc);font-size:12px;margin-top:8px}
+  .dm{display:grid;grid-template-columns:minmax(0,1fr) 290px;gap:16px;align-items:start}
+  .dm-crumbs{display:flex;flex-wrap:wrap;gap:2px;align-items:center;font-size:13px;margin:0 0 8px;color:var(--mut)}
+  .dm-crumbs button{background:none;border:0;height:24px;padding:0 6px;color:var(--acc)}.dm-crumbs b{color:var(--tx);padding:0 6px;font-weight:600}
+  .dm-map{position:relative;aspect-ratio:16/10;background:var(--inset);border-radius:10px;overflow:hidden}
+  button.dm-b{position:absolute;box-sizing:border-box;height:auto;margin:0;padding:6px 7px;border:2px solid var(--card);border-radius:6px;background:var(--k);color:#fff;
+    text-align:left;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;font-size:12px;font-weight:400;white-space:normal;transition:filter .12s}
+  button.dm-b:hover{filter:brightness(1.15);border-color:var(--card);background:var(--k)}
+  button.dm-b.sel{box-shadow:inset 0 0 0 2px #fff}
+  button.dm-b b{font-weight:600;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-shadow:0 1px 2px #0006}
+  button.dm-b span{font:11px ui-monospace,"SF Mono",Menlo,monospace;opacity:.9;text-shadow:0 1px 2px #0006}
+  .dm-side{border:1px solid var(--line);border-radius:10px;padding:14px;background:var(--row);min-height:100%}
+  .dm-side h3{margin:0 0 2px;font-size:15px;word-break:break-word}
+  .dm-size{font:600 26px ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:-.03em;margin:6px 0 2px}
+  .dm-kind{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--soft-tx)}.dm-kind i{width:10px;height:10px;border-radius:3px;background:var(--k)}
+  .dm-side p{font-size:13px;color:var(--soft-tx);margin:10px 0}
+  .dm-path{font:12px ui-monospace,"SF Mono",Menlo,monospace;color:var(--mut);word-break:break-all;margin-top:4px}
+  .dm-acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+  .dm-note{font-size:12px;color:var(--warn);margin-top:10px}
+  .dm-legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--mut);margin-top:10px}.dm-legend span{display:inline-flex;align-items:center;gap:6px}.dm-legend i{width:10px;height:10px;border-radius:3px;background:var(--k)}
+  .dm-foot{display:flex;gap:10px;align-items:center;margin-top:12px;font-size:12px;color:var(--mut)}
+  .dm-wait{aspect-ratio:16/10;display:grid;place-content:center;text-align:center;background:var(--inset);border-radius:10px;color:var(--soft-tx)}
+  @media (max-width:820px){.dm{grid-template-columns:1fr}}
   nav.jump .arrange{background:none;border:1px dashed var(--btn-line);color:var(--mut);height:26px;width:30px;padding:0;margin-left:4px;font-size:14px}
   nav.jump .arrange:hover{color:var(--tx);border-color:var(--acc)}
   .lay{list-style:none;margin:0;padding:0;display:grid;gap:6px}
@@ -209,12 +235,13 @@
     </dl></details>
   </section>
 
-  <section class="card c3">
+  <section class="card c3" id="sec-disk" role="button" tabindex="0" title="See what uses your disk" onclick="openDiskMap()" onkeydown="if(event.key==='Enter'){event.preventDefault();openDiskMap()}">
     <h2>Disk</h2>
     <div class="big" id="diskBig">—</div>
     <div class="sub" id="diskSub"></div>
     <div class="bar"><i id="diskBar" style="background:var(--acc)"></i></div>
     <div class="sub"><span class="osname">macOS</span> needs free disk to swap. Below ~10 GB free, apps get killed sooner when memory runs out.</div>
+    <div class="more">See what uses it ›</div>
   </section>
   </div>
 
@@ -340,6 +367,7 @@
 </div>
 <div id="toast"></div>
 
+<script src="/treemap.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
@@ -953,8 +981,136 @@ async function saveSettings() {
   if (j.restartUrl) { setTimeout(() => (location.href = j.restartUrl), 2500); return; }
   closeModal(); tick(); loadCaches();
 }
-function closeModal() { $('modal').classList.remove('on', 'wide'); modalPid = null; }
+function closeModal() { $('modal').classList.remove('on', 'wide'); modalPid = null; delete $('mTitle').dataset.dm; clearTimeout(dmPoll); }
 addEventListener('keydown', (e) => e.key === 'Escape' && closeModal());
+
+// ---------- disk map ----------
+const DM_KIND = {
+  cache: ['Cache', 'Files that apps and tools keep to work faster. Deleting is safe: they are rebuilt or downloaded again when needed.'],
+  deps: ['Installed packages', 'Packages installed for a project. Deleting is safe: npm install (or pip install, pod install) brings them back.'],
+  build: ['Build output', 'Made by building a project. The next build makes it again, just more slowly.'],
+  xcode: ['Xcode', 'Xcode build data, iOS simulators and device support files.'],
+  docker: ['Docker', 'Docker images, containers and volumes. Free space with "docker system prune" or in Docker Desktop.'],
+  media: ['Photos, music and video', 'Your own media. Moving it to the Trash can be undone until you empty the Trash.'],
+  docs: ['Your files', 'Desktop, Documents and Downloads. Moving to the Trash can be undone until you empty the Trash.'],
+  apps: ['Apps', 'Installed apps. Uninstall apps you no longer use.'],
+  library: ['App data', 'Settings and data that apps keep. Remove only what belongs to apps you no longer use.'],
+  other: ['Other', 'Everything else in your home folder.'],
+  system: ['macOS, apps and other', 'The system, installed apps and everything outside your home folder. Not removable from here.'],
+  trash: ['Trash', 'Things you moved to the Trash. Their space only comes back once you empty it.'],
+};
+const DM_ACT = {
+  delete: ['Delete', 'danger'], trash: ['Move to Trash', ''], 'empty-trash': ['Empty Trash', 'danger'], simctl: ['Remove old simulators', ''],
+};
+// a few folders deserve their own words rather than their kind's
+const DM_PATHS = [
+  [/\/Library\/Developer\/Xcode\/DerivedData$/, 'Build data Xcode makes for your projects. Deleting is safe: the next build makes it again, just more slowly.'],
+  [/\/Library\/Developer\/CoreSimulator\/Devices$/, 'iOS simulators. "Remove old simulators" deletes the ones for iOS versions you no longer have installed; the rest stay.'],
+  [/\/Library\/Developer\/Xcode\/iOS DeviceSupport$/, 'Debug files Xcode copied from each iPhone or iPad you connected. Versions you no longer use can go.'],
+  [/\/\.Trash$|\/Trash$/, 'Things you moved to the Trash. Their space only comes back once you empty it.'],
+];
+let DMV = null, DMSTACK = [], DMSEL = null, dmPoll = null;
+const dmOpen = () => $('modal').classList.contains('on') && $('mTitle').dataset.dm === '1' && $('mTitle').textContent.startsWith('Disk');
+const dmHome = (p) => (DMV && p && p.startsWith(DMV.home) ? '~' + p.slice(DMV.home.length) : p || '');
+async function openDiskMap() {
+  modalPid = null; DMSTACK = []; DMSEL = null;
+  $('mTitle').textContent = 'Disk'; $('mTitle').dataset.dm = '1'; $('modal').classList.add('on', 'wide');
+  await loadDiskMap();
+}
+async function loadDiskMap() {
+  const v = await (await fetch('/api/disk-map')).json();
+  clearTimeout(dmPoll);
+  if (v.scanning) {
+    const secs = Math.max(0, Math.round((Date.now() - (v.startedAt || Date.now())) / 1000));
+    $('mBody').innerHTML = `<div class="dm-wait"><div style="font-size:15px;color:var(--tx);margin-bottom:6px">Measuring your home folder…</div><div>${secs} s so far · usually under a minute</div></div>`;
+    dmPoll = setTimeout(() => dmOpen() && loadDiskMap(), 1500);
+    return;
+  }
+  // keep where the user was, by path, across a refresh
+  const paths = DMSTACK.map((n) => n.path), sel = DMSEL?.path;
+  DMV = v; DMSTACK = [];
+  for (const p of paths) { const at = dmChildren().find((c) => c.path === p && c.children.length); if (!at) break; DMSTACK.push(at); }
+  DMSEL = sel ? dmChildren().find((c) => c.path === sel && !c.virtual) || null : null;
+  drawDiskMap();
+}
+const dmCurrent = () => DMSTACK[DMSTACK.length - 1] || DMV.tree;
+function dmChildren() {
+  const cur = dmCurrent();
+  const kids = cur.children.filter((c) => c.size > 0);
+  // at the top, the rest of the disk sits next to the home folder so the whole disk adds up
+  return DMSTACK.length ? kids : [...kids, { name: 'macOS, apps and other', size: DMV.outside, kind: 'system', action: null, children: [], virtual: true }].sort((a, b) => b.size - a.size);
+}
+const dmOpenable = (n) => !n.virtual && !n.files && !n.small && (n.children.length > 0 || (n.kind !== 'system' && n.size >= 256 * 2 ** 20));
+function drawDiskMap() {
+  const d = DMV.disk, kids = dmChildren(), cur = dmCurrent(), show = DMSEL || (DMSTACK.length ? cur : null);
+  $('mTitle').textContent = `Disk: ${fmt(d.avail)} free of ${fmt(d.total)}`;
+  const crumbs = [['Home', -1], ...DMSTACK.map((n, i) => [n.name, i])];
+  const kinds = [...new Set(kids.map((k) => k.kind))];
+  $('mBody').innerHTML = `<div class="dm">
+    <div>
+      <nav class="dm-crumbs" aria-label="Folder">${crumbs.map(([name, i], j) => j === crumbs.length - 1 ? `<b>${esc(name)}</b>` : `<button onclick="dmUp(${i})">${esc(name)}</button>›`).join('')}</nav>
+      <div class="dm-map" id="dmMap"></div>
+      <div class="dm-legend">${kinds.map((k) => `<span style="--k:var(--k-${k})"><i></i>${esc(DM_KIND[k]?.[0] || k)}</span>`).join('')}</div>
+    </div>
+    <aside class="dm-side" id="dmSide">${show ? dmSide(show) : `<h3>Your disk</h3><div class="dm-size">${fmt(d.used)}</div><div class="sub">used of ${fmt(d.total)} · ${fmt(d.avail)} free</div>
+      <p>Each block is a folder, sized by the space it takes. Click one to see what it is and what you can do with it; double-click (or "Open") to go inside.</p>
+      <p>Caches and installed packages can be deleted safely. Your own files can only be moved to the Trash, so nothing is lost by accident.</p>`}</aside>
+  </div>
+  <div class="dm-foot"><span>Measured ${ago(DMV.scannedAt)}</span><span class="sp"></span><button onclick="dmRescan()">Rescan</button></div>`;
+  const map = $('dmMap'), W = map.clientWidth, H = map.clientHeight;
+  const rects = Treemap.squarify(kids.map((k) => k.size), { x: 0, y: 0, w: W, h: H });
+  map.innerHTML = kids.map((n, i) => { const r = rects[i]; if (r.w < 2 || r.h < 2) return '';
+    const label = r.w >= 64 && r.h >= 30;
+    return `<button class="dm-b${DMSEL === n ? ' sel' : ''}" data-i="${i}" style="left:${r.x}px;top:${r.y}px;width:${r.w}px;height:${r.h}px;--k:var(--k-${n.kind})"
+      title="${esc(n.virtual ? n.name : dmHome(n.path) + (n.files ? ' (files directly in it)' : ''))} · ${fmt(n.size)}" aria-label="${esc(n.name)}, ${fmt(n.size)}">${label ? `<b>${esc(n.name)}</b><span>${fmt(n.size)}</span>` : ''}</button>`; }).join('');
+  map.querySelectorAll('.dm-b').forEach((b) => {
+    const n = kids[+b.dataset.i];
+    b.onclick = () => { DMSEL = n; drawDiskMap(); $('dmMap').querySelector(`[data-i="${b.dataset.i}"]`)?.focus(); };
+    b.ondblclick = () => dmOpenable(n) && dmInto(n);
+  });
+}
+function dmSide(n) {
+  const [label, what] = DM_KIND[n.kind] || [n.kind, ''];
+  const cache = (window._caches || []).find((c) => c.path === n.path);
+  const act = n.action && DM_ACT[n.action];
+  return `<h3>${esc(n.name)}</h3>
+    <div class="dm-size">${fmt(n.size)}</div>
+    <span class="dm-kind" style="--k:var(--k-${n.kind})"><i></i>${esc(label)}</span>
+    ${n.virtual ? '' : `<div class="dm-path">${esc(dmHome(n.path))}${n.files ? ' (files directly in this folder)' : ''}</div>`}
+    <p>${esc(n.small ? 'Several smaller folders and files, grouped so the map stays readable. Open the folder above in Finder to see them.' : cache ? cache.what + ' ' + (cache.after || '') : DM_PATHS.find(([re]) => re.test(n.path || ''))?.[1] || what)}</p>
+    ${n.blocked ? `<div class="dm-note">${esc(n.blocked)}</div>` : ''}
+    <div class="dm-acts">
+      ${dmOpenable(n) && n !== dmCurrent() ? `<button class="primary" onclick="dmInto(DMSEL)">Open ›</button>` : ''}
+      ${act && !n.blocked ? `<button class="${act[1]}" onclick="dmAct()">${act[0]}</button>` : ''}
+      ${!n.virtual && n.path ? `<button onclick="post('/api/disk-map/reveal',{path:${esc(JSON.stringify(n.path))}})">Show in ${IS_MAC() ? 'Finder' : 'Files'}</button>` : ''}
+    </div>`;
+}
+const IS_MAC = () => (last?.platform || 'darwin') !== 'linux';
+async function dmInto(n) {
+  if (!n.children.length) {
+    $('dmSide').innerHTML = `<h3>${esc(n.name)}</h3><p>Looking inside…</p>`;
+    const r = await fetch('/api/disk-map?path=' + encodeURIComponent(n.path));
+    if (!r.ok) { toast((await r.json()).msg, false); return; }
+    n.children = (await r.json()).tree.children || [];
+    if (!n.children.length) { DMSEL = n; drawDiskMap(); return; }
+  }
+  DMSTACK.push(n); DMSEL = null; drawDiskMap();
+}
+function dmUp(i) { DMSTACK = DMSTACK.slice(0, i + 1); DMSEL = null; drawDiskMap(); }
+async function dmAct() {
+  const n = DMSEL || dmCurrent(), where = dmHome(n.path), size = fmt(n.size);
+  const ask = {
+    delete: `Delete ${where} (${size})?\n\n${DM_PATHS.find(([re]) => re.test(n.path))?.[1] || DM_KIND[n.kind]?.[1] || ''}\n\nThis can't be undone.`,
+    trash: `Move ${where} (${size}) to the Trash?\n\nYou can put it back from the Trash until you empty it.`,
+    'empty-trash': `Empty the Trash (${size})?\n\nEverything in it is deleted for good.`,
+    simctl: 'Remove iOS simulators for versions that are no longer installed?',
+  }[n.action];
+  if (!ask || !confirm(ask)) return;
+  const j = await post('/api/disk-map/remove', { path: n.path, action: n.action });
+  if (j.ok) { DMSEL = null; await loadDiskMap(); }
+}
+async function dmRescan() { await post('/api/disk-map/scan'); DMSTACK = []; DMSEL = null; loadDiskMap(); }
+addEventListener('resize', () => { if (dmOpen() && DMV) drawDiskMap(); });
 // shortcuts: / filter processes · S settings · T theme · P pause · ? list them (ignored while typing)
 addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;

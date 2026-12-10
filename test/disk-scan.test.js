@@ -122,3 +122,14 @@ test('the map shrinks correctly when folders also hold small items', async (t) =
   assert.equal(after.size, rootBefore - 2 * MB, 'home shrank by what was freed');
   assert.equal(size(after, path.join(home, 'code')), codeBefore - 2 * MB, 'code shrank too');
 });
+
+test("a running server's node_modules is shown as blocked, with the reason", async (t) => {
+  setup();
+  server.setSnapshot({ services: [{ name: 'app', running: true, project: path.join(home, 'code/app') }], detected: [] });
+  t.after(() => server.setSnapshot(null));
+  const v = await server.scanDisk();
+  const nm = find(v.tree, path.join(home, 'code/app/node_modules'));
+  assert.equal(nm.action, 'delete');
+  assert.match(nm.blocked, /Stop the dev server/);
+  assert.equal(find(v.tree, path.join(home, 'Library/Caches/Foo')).blocked, null);
+});

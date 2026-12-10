@@ -94,6 +94,17 @@ test('demo server sends every field the page reads from a real server', { skip: 
   }
 });
 
+test('demo serves the disk map', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });
+  const v = await (await get(port, '/api/disk-map')).json();
+  assert.ok(v.tree && v.tree.children.length > 3, 'a tree with several top-level blocks');
+  assert.ok(v.disk.total > 0 && v.outside >= 0);
+  const kinds = new Set(); const walk = (n) => { kinds.add(n.kind); n.children.forEach(walk); }; walk(v.tree);
+  for (const k of ['cache', 'deps', 'xcode', 'docs', 'media', 'trash']) assert.ok(kinds.has(k), `demo has a ${k} block`);
+  assert.equal((await get(port, '/treemap.js')).status, 200);
+});
+
 test('devmon guard and status, for tools without hooks', { skip: !mac && 'macOS and Linux only' }, async () => {
   const port = await freePort(), home = tempDir('cli');
   const env = { PORT: String(port), DEVMON_HOME: home, DEVMON_SIMULATE_FREE: '8', CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') };

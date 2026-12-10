@@ -666,6 +666,7 @@ function diskCtx() {
 }
 function decorate(n, ctx) {
   n.kind = DM.kindOf(n.path, ctx); n.action = DM.actionFor(n, ctx);
+  n.blocked = n.action ? DM.removeProblem(n.path, n.action, ctx) : null; // e.g. a running server's node_modules: say why up front
   for (const c of n.children) decorate(c, ctx);
   return n;
 }
