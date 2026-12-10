@@ -22,22 +22,39 @@ const DISK_LEAVES = [ // [path under /Users/dev, GB]
   ['Documents/projects-archive', 4.4], ['Documents/taxes', 0.3], ['Desktop/screenshots', 0.6],
   ['Movies/exports', 9.8], ['Pictures/Photos Library.photoslibrary', 12.5], ['Music/Logic', 2],
   ['.Trash/old-backup.zip', 2.5], ['.Trash/node_modules', 0.8],
+  ['Library/Application Support/MobileSync/Backup/00008110-001A2B3C', 9.6], ['Library/Application Support/MobileSync/Backup/00008030-0044DD55', 6.1],
+  ['.android/avd/Pixel_8_API_35.avd', 7.4], ['Library/Application Support/Steam/steamapps/common/Hades II', 11.3], ['work/datasets', 4.8],
 ];
-function demoDiskMap() {
+// a made-up external drive, shown view-only like any place outside home
+const DRIVE = '/Volumes/Backup';
+const DRIVE_LEAVES = [['Backups.backupdb/MacBook', 310], ['Photos archive/2019', 64], ['Photos archive/2020', 81], ['Projects/old-site', 3.2], ['Projects/ml-data', 42], ['Installers', 12]];
+function duText(root, leaves) {
   const kb = new Map(), add = (p, v) => kb.set(p, (kb.get(p) || 0) + v);
-  for (const [rel, gb] of DISK_LEAVES) {
+  for (const [rel, gb] of leaves) {
     const v = Math.round(gb * 1048576);
-    for (let p = `${H}/${rel}`; p.length >= H.length; p = path.dirname(p)) { add(p, v); if (p === H) break; }
+    for (let p = `${root}/${rel}`; p.length >= root.length; p = path.dirname(p)) { add(p, v); if (p === root) break; }
   }
-  for (const p of kb.keys()) if (p !== H) add(p, Math.round(kb.get(p) * 0.02)); // a few loose files in every folder
-  const text = [...kb].map(([p, v]) => `${v}\t${p}`).join('\n');
-  const ctx = { home: H, trash: `${H}/.Trash`, safe: [`${H}/.npm/_cacache`, `${H}/.gradle/caches`], projectCaches: ['.next/cache'], running: [`${H}/code/shop/web`, `${H}/code/shop/api`], own: [`${H}/.devmon`],
-    exists: (p) => p.startsWith(`${H}/code/`) && /\/(package\.json|pyvenv\.cfg)$/.test(p) }; // the made-up projects' marker files
-  const decorate = (n) => { n.kind = DM.kindOf(n.path, ctx); n.action = DM.actionFor(n, ctx); n.blocked = n.action ? DM.removeProblem(n.path, n.action, ctx) : null; n.children.forEach(decorate); return n; };
-  const tree = decorate(DM.prune(DM.parseDu(text, H), 0.4 * GB));
-  const disk = { total: 494 * GB, used: 391 * GB, avail: 103 * GB };
-  return { tree, disk, outside: disk.used - tree.size, scannedAt: Date.now() - 4 * MIN, home: H };
+  for (const p of kb.keys()) if (p !== root) add(p, Math.round(kb.get(p) * 0.02)); // a few loose files in every folder
+  return [...kb].map(([p, v]) => `${v}\t${p}`).join('\n');
 }
+function demoDiskMap(root = H) {
+  const text = duText(root, root === H ? DISK_LEAVES : DRIVE_LEAVES);
+  const ctx = { home: H, trash: `${H}/.Trash`, safe: [`${H}/.npm/_cacache`, `${H}/.gradle/caches`], projectCaches: ['.next/cache'], running: [`${H}/code/shop/web`, `${H}/code/shop/api`], own: [`${H}/.devmon`],
+    exists: (p) => p.startsWith(`${H}/code/`) && /\/(package\.json|pyvenv\.cfg)$/.test(p), // the made-up projects' marker files
+    platform: 'darwin', userRules: [{ path: `${H}/work/datasets`, as: 'cache', label: 'Training data' }, { path: `${H}/Documents/taxes`, as: 'keep', label: '' }] };
+  const kctx = root === H ? ctx : { ...ctx, home: root, userRules: [] };
+  const decorate = (n) => {
+    n.kind = DM.kindOf(n.path, kctx); n.action = DM.actionFor(n, ctx); n.blocked = n.action ? DM.removeProblem(n.path, n.action, ctx) : null;
+    n.what = n.files || n.small ? null : DM.whatOf(n.path, ctx); n.children.forEach(decorate); return n;
+  };
+  const tree = decorate(DM.prune(DM.parseDu(text, root), 0.4 * GB));
+  if (root !== H) return { tree, disk: { total: 2000 * GB, used: 540 * GB, avail: 1460 * GB }, outside: 540 * GB - tree.size, scannedAt: Date.now() - 2 * MIN, home: H, root, viewOnly: true };
+  const disk = { total: 494 * GB, used: 391 * GB, avail: 103 * GB };
+  return { tree, disk, outside: disk.used - tree.size, scannedAt: Date.now() - 4 * MIN, home: H, root: H, viewOnly: false };
+}
+const PLACES = [{ id: 'home', name: 'Home folder', path: H, kind: 'home', total: 494 * GB, avail: 103 * GB },
+  { id: 'disk', name: "This Mac's disk", path: '/System/Volumes/Data', kind: 'disk', total: 494 * GB, avail: 103 * GB },
+  { id: 'drive:' + DRIVE, name: 'Backup', path: DRIVE, kind: 'drive', total: 2000 * GB, avail: 1460 * GB }];
 const findNode = (n, p) => (n.path === p && !n.files && !n.small ? n : n.children.map((c) => findNode(c, p)).find(Boolean));
 
 // a little deterministic noise so charts look alive
@@ -168,8 +185,11 @@ http.createServer((req, res) => {
   if (url.pathname === '/') return send(200, fs.readFileSync(PAGE, 'utf8'), 'text/html; charset=utf-8');
   if (url.pathname === '/api/stats') return send(200, stats());
   if (url.pathname === '/treemap.js') return send(200, fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'treemap.js'), 'utf8'), 'text/javascript; charset=utf-8');
+  if (url.pathname === '/api/disk-map/places') return send(200, PLACES);
   if (url.pathname === '/api/disk-map') {
-    const map = demoDiskMap(), sub = url.searchParams.get('path');
+    const root = url.searchParams.get('root');
+    if (root && root !== H && root !== DRIVE) return send(200, { error: 'Demo mode: only the home folder and the Backup drive have made-up data.', root });
+    const map = demoDiskMap(root || H), sub = url.searchParams.get('path');
     return send(200, sub ? { tree: findNode(map.tree, sub) || { name: path.basename(sub), path: sub, size: 0, children: [] } } : map);
   }
   if (url.pathname === '/api/range') return send(200, range(url.searchParams.get('r')));

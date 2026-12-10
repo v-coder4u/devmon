@@ -132,3 +132,18 @@ test('devmon guard and status, for tools without hooks', { skip: !mac && 'macOS 
   const off = spawnSync(process.execPath, [path.join(ROOT, 'bin', 'devmon.js'), 'guard', '--check', '--', 'npm', 'run', 'build'], { env: { ...process.env, ...env, PORT: String(await freePort()) }, encoding: 'utf8' });
   assert.equal(off.status, 0);
 });
+
+test('demo serves disk map places and a view-only drive', { skip: !mac && 'macOS and Linux only' }, async () => {
+  const port = await freePort();
+  await startServer(path.join(ROOT, 'docs', 'demo', 'demo-server.js'), { PORT: String(port) });
+  const places = await (await get(port, '/api/disk-map/places')).json();
+  assert.deepEqual(places.map((p) => p.kind), ['home', 'disk', 'drive']);
+  const drive = places[2];
+  const v = await (await get(port, '/api/disk-map?root=' + encodeURIComponent(drive.path))).json();
+  assert.equal(v.viewOnly, true); assert.equal(v.root, drive.path);
+  const all = []; const walk = (n) => { all.push(n); n.children.forEach(walk); }; walk(v.tree);
+  assert.ok(all.length > 3 && all.every((n) => n.action === null));
+  const home = await (await get(port, '/api/disk-map')).json();
+  const kinds = new Set(); const w2 = (n) => { kinds.add(n.kind); n.children.forEach(w2); }; w2(home.tree);
+  for (const k of ['devtools', 'backups', 'games']) assert.ok(kinds.has(k), `demo has a ${k} block`);
+});
