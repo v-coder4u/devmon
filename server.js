@@ -463,7 +463,7 @@ async function sample() {
     orphans: mine.filter((p) => p.ppid === 1 && ORPHAN_GROUPS.includes(p.group)),
     groups: Object.values(groups).sort((a, b) => b.rss - a.rss),
     services, detected: await detectServers(list, pm, new Set(services.flatMap((x) => x.pids))),
-    autoCleanup: config.autoCleanup, notifyOn: config.notify, autoRestart: config.autoRestart, guardClaude: config.guardClaude,
+    autoCleanup: config.autoCleanup, notifyOn: config.notify, autoRestart: config.autoRestart, guardClaude: config.guardClaude, guardSecurity: config.guardSecurity !== false,
     notices: NOTICES, notifyVia: notifyVia(), // recent notifications (the menu-bar app shows them) and how they are sent
     profiles: config.profiles, profileJob, thresholds: config.thresholds, version: VERSION, update: updateInfo, port: PORT,
     hist: SYS_HIST.slice(-120),
@@ -1486,6 +1486,11 @@ function securityDecision(body, agent) {
 }
 const READ_TOOLS = /^(Read|read_file|read_many_files|NotebookRead)$/;
 const blockedList = () => BLOCKED.slice(-10).reverse();
+// the page's on/off switches (POST /api/settings); the full Settings form goes through saveSettings
+function applyQuickSettings(b) {
+  for (const k of ['autoCleanup', 'notify', 'autoRestart', 'guardClaude', 'guardSecurity']) if (typeof b[k] === 'boolean') config[k] = b[k];
+  saveConfig(); return { ok: true, msg: 'Saved' };
+}
 function preToolDecision(body, pid, agent = 'claude') {
   const sec = securityDecision(body, agent); if (sec) return sec;
   const s = snap; if (!s || !config.guardClaude) return null;
@@ -1762,13 +1767,7 @@ const server = http.createServer(async (req, res) => {
         '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/chrome/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/events/clear': async () => { EVENTS = []; fs.writeFileSync(EVENTS_FILE, ''); return { ok: true, msg: 'Cleared' }; },
-        '/api/settings': async () => {
-          if (typeof b.autoCleanup === 'boolean') config.autoCleanup = b.autoCleanup;
-          if (typeof b.notify === 'boolean') config.notify = b.notify;
-          if (typeof b.autoRestart === 'boolean') config.autoRestart = b.autoRestart;
-          if (typeof b.guardClaude === 'boolean') config.guardClaude = b.guardClaude;
-          saveConfig(); return { ok: true, msg: 'Saved' };
-        },
+        '/api/settings': async () => applyQuickSettings(b),
       };
       if (routes[url.pathname]) { const r = await routes[url.pathname](); setTimeout(() => sample().catch(() => {}), 500); return send(res, 200, r); }
     }
@@ -1792,7 +1791,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
-  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, promptContext, statusLineText, level, newer,
+  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   getConfig: () => config, setSnapshot: (s) => { snap = s; },
