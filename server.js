@@ -1139,7 +1139,7 @@ function quarantineList() {
   // the id is the folder's own name (checked), never what record.json claims, so it is safe to put in the page
   return dirs.filter((q) => QID.test(q)).map((q) => { try { return { ...JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')), qid: q }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
 }
-const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 }, secrets: SECRETS_V.view || { idle: true, items: [] }, system: SYSV.view || { idle: true, items: [], toLookAt: 0 } });
+const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 }, secrets: SECRETS_V.view || { idle: true, items: [] }, system: SYSV.view || { idle: true, items: [], toLookAt: 0 }, afterLink: LINKV.view || { idle: true, items: [], toLookAt: 0 } });
 const moveFile = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(from, to); fs.unlinkSync(from); } };
 const stamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
 function newQuarantine(record) {
@@ -1217,7 +1217,7 @@ async function restoreItem(qid) {
   SECV.view = null; // what's on the list changed: the page scans again
   return { ok: true, msg: `Restored ${rec.label}.` };
 }
-const findSecItem = (id) => SECV.view?.items.find((i) => i.id === id) || PROGV.view?.items.find((i) => i.id === id) || SECRETS_V.view?.items.find((i) => i.id === id);
+const findSecItem = (id) => SECV.view?.items.find((i) => i.id === id) || PROGV.view?.items.find((i) => i.id === id) || SECRETS_V.view?.items.find((i) => i.id === id) || LINKV.view?.items.find((i) => i.id === id);
 function trustItem(id) {
   const it = findSecItem(id);
   if (!it) return { ok: false, msg: 'That item is not in the latest scan. Scan again.' };
@@ -1315,7 +1315,13 @@ async function quitProgram(id) {
   PROGV.view.items = PROGV.view.items.filter((i) => i.id !== id);
   return { ok: true, msg: `Asked ${it.label} to quit.${others.length ? ` Others run as another user: sudo kill ${others.join(' ')}` : ''}${keptMsg}` };
 }
-async function securityScanAll() { clearSecurity(); clearPrograms(); await Promise.all([securityScan(), programsScan(), systemProtection().catch(() => null)]); return securityView(); }
+// every part on its own: one that fails keeps its error on its view (the page says so) and the others still finish
+async function securityScanAll() {
+  clearSecurity(); clearPrograms();
+  const r = await Promise.allSettled([securityScan(), programsScan(), systemProtection(), afterLinkScan()]);
+  const failed = r.filter((x) => x.status === 'rejected').map((x) => String(x.reason?.message || x.reason).slice(0, 200));
+  return { ...securityView(), ...(failed.length ? { scanErrors: failed } : {}) };
+}
 
 // ---------- security, step 4: exposed secrets ----------
 // On demand: keys in files git tracks, .env files git would commit, key files other users can read, keys in shell
@@ -1493,6 +1499,151 @@ async function fixSecrets(ids) {
   for (const id of [...new Set(ids.map(String))]) { const r = await fixSecret(id); if (r.ok) ok++; else failed.push(r.msg); }
   if (!ok) return { ok: false, msg: failed[0] || 'Nothing to change.' };
   return { ok: true, msg: `Only you can read ${ok} file${ok > 1 ? 's' : ''} now.${failed.length ? ` ${failed.length} not changed: ${failed[0]}` : ''}` };
+}
+
+// ---------- security, step 6: after a bad link ----------
+// On demand with the Security scan: the traces a malicious link usually leaves (browser extensions, notification
+// permissions, recent downloads, commands in shell history, proxy/DNS/hosts, configuration profiles), judged by
+// lib/security/afterlink.js. Reads only; the actions are Trust, Show, Move to Trash (downloads) and Open Settings.
+const LINK = require('./lib/security/afterlink.js');
+const _linkHooks = {
+  platform: process.platform,
+  run: (cmd, args) => run(cmd, args, 20000),
+  hosts: () => { try { return fs.readFileSync('/etc/hosts', 'utf8'); } catch { return ''; } },
+  managed: () => { try { return fs.readdirSync('/Library/Managed Preferences').filter((f) => f.endsWith('.plist')); } catch { return []; } },
+};
+const LINK_BROWSERS = {
+  darwin: [['Google Chrome', 'Library/Application Support/Google/Chrome'], ['Brave', 'Library/Application Support/BraveSoftware/Brave-Browser'], ['Microsoft Edge', 'Library/Application Support/Microsoft Edge'],
+    ['Arc', 'Library/Application Support/Arc/User Data'], ['Vivaldi', 'Library/Application Support/Vivaldi'], ['Chromium', 'Library/Application Support/Chromium']],
+  linux: [['Google Chrome', '.config/google-chrome'], ['Brave', '.config/BraveSoftware/Brave-Browser'], ['Microsoft Edge', '.config/microsoft-edge'], ['Vivaldi', '.config/vivaldi'], ['Chromium', '.config/chromium']],
+};
+const STORE_UPDATE = /clients2\.google\.com\/service\/update2\/crx|edge\.microsoft\.com\/extensionwebstorebase/;
+const readJsonSmall = (f, max = 20 * 1024 * 1024) => { const t = readSmall(f, 'utf8', max); if (t == null) return null; try { return JSON.parse(t); } catch { return null; } };
+const verCmp = (a, b) => { const x = String(a).split(/[._]/).map(Number), y = String(b).split(/[._]/).map(Number); for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; } return 0; };
+function linkBrowsers(home, enrolled, problems) {
+  const items = [];
+  for (const [browser, rel] of LINK_BROWSERS[_linkHooks.platform === 'linux' ? 'linux' : 'darwin']) {
+    const root = path.join(home, rel);
+    let profiles; try { profiles = fs.readdirSync(root).filter((n) => n === 'Default' || /^Profile \d+$/.test(n)); } catch { continue; }
+    for (const profile of profiles) {
+      const dir = path.join(root, profile), secure = readJsonSmall(path.join(dir, 'Secure Preferences')), prefs = readJsonSmall(path.join(dir, 'Preferences'));
+      if (!secure && !prefs) { if (fs.existsSync(path.join(dir, 'Preferences'))) problems.push(`${browser} (${profile}): its settings file couldn't be read`); continue; }
+      const settings = { ...(prefs?.extensions?.settings || {}), ...(secure?.extensions?.settings || {}) };
+      const shown = prefs?.profile?.name && profile !== 'Default' ? prefs.profile.name : profile; // "Person 1", as the browser names it
+      for (const [id, s] of Object.entries(settings)) try { // one odd extension must not stop the rest
+        if (!/^[a-p]{32}$/.test(id) || !s || typeof s !== 'object') continue;
+        if (s.was_installed_by_default) continue; // the browser added it itself (Google Docs Offline): part of the browser
+        const extDir = path.join(dir, 'Extensions', id);
+        let ver; try { ver = fs.readdirSync(extDir).filter((v) => !v.startsWith('.')).sort(verCmp).pop(); } catch {} // 10.0 after 9.0
+        const vdir = ver ? path.join(extDir, ver) : s.path && path.isAbsolute(s.path) ? s.path : null;
+        const man = (vdir && readJsonSmall(path.join(vdir, 'manifest.json'), 2 * 1024 * 1024)) || s.manifest;
+        if (!man) continue;
+        let messages = null;
+        if (vdir && /^__MSG_/.test(man.name || '')) messages = readJsonSmall(path.join(vdir, '_locales', man.default_locale || 'en', 'messages.json'), 1024 * 1024);
+        const it = LINK.judgeExtension({ browser, profile: shown, id, name: LINK.extName(man, messages), version: man.version || ver || '',
+          permissions: man.permissions || [], hostPermissions: man.host_permissions || [], contentMatches: (man.content_scripts || []).flatMap((c) => c.matches || []),
+          location: s.location, fromStore: !!s.from_webstore || !!(s.creation_flags & 8) || STORE_UPDATE.test(man.update_url || ''), enabled: s.state !== 0 && !(s.disable_reasons > 0 || (Array.isArray(s.disable_reasons) && s.disable_reasons.length)), path: vdir || extDir }, { enrolled });
+        if (it) items.push(it);
+      } catch (e) { problems.push(`one ${browser} extension (${e.message})`); }
+      const n = LINK.judgeNotifications({ browser, profile: shown, sites: Object.entries(prefs?.profile?.content_settings?.exceptions?.notifications || {}) });
+      if (n) items.push(n);
+    }
+  }
+  return items;
+}
+async function linkDownloads(home, problems) {
+  const dir = path.join(home, 'Downloads'), now = Date.now(), out = [], started = Date.now();
+  let names; try { names = fs.readdirSync(dir); } catch { return out; }
+  const recent = [];
+  for (const name of names) {
+    const kind = LINK.kindOf(name); if (!kind) continue;
+    const p = path.join(dir, name);
+    let st; try { st = fs.lstatSync(p); } catch { continue; }
+    // unzipping keeps the archive's dates (and macOS moves the creation date back with them): the time it arrived
+    // here is when its entry last changed (ctime), or its modified time if that's newer
+    const at = Math.max(st.mtimeMs, st.ctimeMs || 0);
+    if (st.isSymbolicLink() || now - at > LINK.RECENT_DAYS * 86400e3) continue;
+    recent.push({ name, kind, p, at, st });
+  }
+  recent.sort((a, b) => b.at - a.at);
+  let skipped = 0;
+  for (const [i, f] of recent.entries()) {
+    let signature = null, from = [];
+    // offline checks only (spctl can ask Apple online), at most 40 files and about a minute
+    if (_linkHooks.platform !== 'linux' && f.kind !== 'script') {
+      if (i >= 40 || Date.now() - started > 60000) { skipped++; continue; }
+      if (f.kind === 'pkg') signature = LINK.signatureOf({ kind: 'pkg', pkgutil: outOf(await _linkHooks.run('pkgutil', ['--check-signature', f.p])) });
+      else {
+        const dv = outOf(await _linkHooks.run('codesign', ['-dvv', f.p]));
+        const verifyOk = /Authority=/.test(dv) ? (await _linkHooks.run('codesign', ['--verify', '--deep', '--strict', f.p])).ok : false;
+        signature = LINK.signatureOf({ kind: f.kind, dv, verifyOk });
+      }
+    }
+    if (_linkHooks.platform !== 'linux') { const wf = await _linkHooks.run('mdls', ['-raw', '-name', 'kMDItemWhereFroms', f.p]); from = [...wf.out.matchAll(/"([^"]+)"/g)].map((x) => x[1]); }
+    const it = LINK.judgeDownload({ path: f.p, name: f.name, kind: f.kind, mtime: f.at, signature, from }, now);
+    if (it) out.push({ ...it, seen: { mtime: f.st.mtimeMs, size: f.st.size, ino: f.st.ino } });
+  }
+  if (skipped) problems.push(`${skipped} more recent download${skipped > 1 ? 's' : ''} (too many to check at once)`);
+  return out;
+}
+function linkHistory(home) {
+  const out = [];
+  for (const f of ['.zsh_history', '.bash_history']) {
+    const p = path.join(home, f);
+    let st; try { st = fs.lstatSync(p); } catch { continue; }
+    if (!st.isFile()) continue;
+    const text = readChunk(p, Math.max(0, st.size - 512 * 1024), 512 * 1024); // the last part: recent commands
+    out.push(...LINK.judgeHistory(text.split('\n'), { home, file: p }));
+  }
+  return out;
+}
+async function linkMacSettings(enr) {
+  const out = [], R = _linkHooks.run;
+  const proxy = await R('scutil', ['--proxy']); const p = proxy.ok ? LINK.judgeProxy(proxy.out) : null; if (p) out.push(p);
+  const svcs = (await R('networksetup', ['-listallnetworkservices'])).out.split('\n').slice(1).map((s) => s.trim()).filter((s) => s && !s.startsWith('*'));
+  const dns = {};
+  for (const s of svcs) { const r = await R('networksetup', ['-getdnsservers', s]); if (r.ok && !/aren't any/i.test(r.out)) dns[s] = r.out.split('\n').map((x) => x.trim()).filter((x) => /^[\d.:a-f]+$/i.test(x)); }
+  const d = LINK.judgeDns(dns); if (d) out.push(d);
+  const e = enr.ok ? LINK.judgeEnrollment(enr.out) : null; if (e) out.push(e);
+  out.push(...LINK.judgeManaged(_linkHooks.managed(), !!e));
+  const prof = await R('profiles', ['list']); if (prof.ok) out.push(...LINK.judgeProfiles(prof.out));
+  return out;
+}
+let LINKV = { view: null, running: null };
+function afterLinkScan() {
+  if (LINKV.running) return LINKV.running;
+  LINKV.running = (async () => {
+    try {
+      const mac = _linkHooks.platform !== 'linux', trusted = trustedIds(), problems = [];
+      const enr = mac ? await _linkHooks.run('profiles', ['status', '-type', 'enrollment']) : { ok: false, out: '' };
+      const enrolled = !!(enr.ok && LINK.judgeEnrollment(enr.out));
+      // each part on its own: one that fails is named in "not checked", the rest still count
+      const parts = [['browser extensions and notifications', () => linkBrowsers(SEC_HOME, enrolled, problems)], ['recent downloads', () => linkDownloads(SEC_HOME, problems)],
+        ['shell history', () => linkHistory(SEC_HOME)], ['the hosts file', () => LINK.judgeHosts(_linkHooks.hosts())], ...(mac ? [['network settings and profiles', () => linkMacSettings(enr)]] : [])];
+      const got = await Promise.allSettled(parts.map(([, f]) => Promise.resolve().then(f)));
+      got.forEach((g, i) => { if (g.status === 'rejected') problems.push(`${parts[i][0]} (${g.reason?.message || g.reason})`); });
+      const order = { high: 0, medium: 1, info: 2 };
+      const items = got.flatMap((g) => (g.status === 'fulfilled' ? g.value : [])).map((i) => ({ ...i, trusted: trusted.has(i.id) })).sort((a, b) => order[a.level] - order[b.level]);
+      LINKV.view = { scannedAt: Date.now(), items, toLookAt: LINK.toLookAt(items), groups: LINK.GROUPS, failed: problems.length,
+        notChecked: [...problems.map((p) => `${p}: couldn't check`), mac ? 'Safari and Firefox extensions' : 'Firefox extensions', 'files inside folders in Downloads, and .zip archives',
+          ...(mac ? ['profiles installed for the whole Mac (listing them needs an administrator)'] : ['proxy and DNS settings'])] };
+      return LINKV.view;
+    } catch (e) {
+      LINKV.view = { ...(LINKV.view || { items: [], toLookAt: 0, notChecked: [] }), scannedAt: LINKV.view?.scannedAt || 0, error: `The check didn't finish (${e.message || e}).` };
+      throw e;
+    } finally { LINKV.running = null; }
+  })();
+  return LINKV.running;
+}
+async function trashLinkItem(id) {
+  const it = LINKV.view?.items.find((i) => i.id === id);
+  if (!it || !it.trash || !it.file) return { ok: false, msg: 'Only a download can be moved to the Trash from here.' };
+  // the same file the scan looked at, not one put there since
+  let st; try { st = fs.lstatSync(it.file); } catch { return { ok: false, msg: "It's not there any more." }; }
+  if (it.seen && (st.mtimeMs !== it.seen.mtime || st.size !== it.seen.size || st.ino !== it.seen.ino)) return { ok: false, msg: 'It changed since the scan. Scan again first.' };
+  const r = await removeDiskItem(it.file, 'trash');
+  if (r.ok) { LINKV.view.items = LINKV.view.items.filter((i) => i.id !== id); LINKV.view.toLookAt = LINK.toLookAt(LINKV.view.items); }
+  return r;
 }
 
 // ---------- security, step 5: system protection ----------
@@ -2544,6 +2695,7 @@ const server = http.createServer(async (req, res) => {
         '/api/security/restore': () => restoreItem(String(b.qid || '')),
         '/api/security/trust': () => trustItem(String(b.id || '')),
         '/api/security/reveal': () => revealSecurityItem(String(b.id || '')),
+        '/api/security/trash': () => trashLinkItem(String(b.id || '')),
         '/api/disk-map/reveal': () => revealDiskItem(b.path),
         '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/chrome/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
@@ -2581,6 +2733,7 @@ module.exports = {
   recordPatterns, patternsView, patternsSummary, safePatterns, resetPatterns, reloadPatterns, applyLimit, saveProfile,
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
   start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
+  afterLinkScan, trashLinkItem, _linkHooks,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   startService, applyProfile, startPlan, restartService, _startHooks, resetAsked,

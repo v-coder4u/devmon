@@ -38,6 +38,16 @@ test('leftover: Open Settings buttons carry the check id as data, not as code', 
   assert.match(html, /data-sys="\$\{esc\(c\.id\)\}"/);
 });
 
+test('review: "I clicked a bad link" never reports a scan that did not finish as clean', () => {
+  const fn = script.slice(script.indexOf('async function badLink'), script.indexOf('async function loadTabs'));
+  assert.match(fn, /r\.ok|\.ok\)/, 'checks the scan answered');
+  assert.match(fn, /scannedAt/, 'checks the results are from this click');
+  assert.match(fn, /didn't finish/);
+  assert.match(fn, /couldn't check/, 'unknown protection is not called on');
+  const ls = script.slice(script.indexOf('async function loadSecurity'), script.indexOf('async function loadSecurity') + 600);
+  assert.ok(ls.indexOf('window._secView = v') > -1 && ls.indexOf('window._secView = v') < ls.indexOf('return'), 'set before any early return');
+});
+
 test('project packages: idle and in-use rows are matched by path (the JSON copies are separate objects)', () => {
   const fn = script.slice(script.indexOf('async function loadPackages'), script.indexOf('async function pkgRemove('));
   assert.doesNotMatch(fn, /\.includes\(p\)|indexOf\(p\)/, 'object identity never matches after JSON');

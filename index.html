@@ -182,6 +182,10 @@
   .sys-row.off{background:color-mix(in srgb,var(--bad) 8%,transparent)}
   .sys-row .sub{font-size:13px}.sys-how{margin-top:2px;color:var(--soft-tx)}
   @media (max-width:700px){.sys-row{grid-template-columns:1fr}}
+  .bl{display:grid;gap:14px}.bl-step{display:grid;grid-template-columns:28px 1fr;gap:10px;align-items:start}
+  .bl-n{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;background:color-mix(in srgb,var(--acc) 18%,transparent);color:var(--tx);font:600 12px var(--sans)}
+  .bl-step ul{margin:6px 0;padding-left:18px}.bl-step b{display:block;margin-bottom:2px}
+  .bl-warn{margin:6px 0;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--bad) 14%,transparent);color:var(--tx)}
   .pkg-idle{display:flex;gap:14px;align-items:center;justify-content:space-between;padding:10px 12px;margin-bottom:10px;border:1px solid color-mix(in srgb,var(--acc) 35%,var(--line));border-radius:10px;background:color-mix(in srgb,var(--acc) 7%,transparent);color:var(--tx)}
   .pkg-h td{font-size:12px;color:var(--soft-tx);padding-top:12px;font-weight:600}
   .pkg-dup{display:flex;gap:14px;align-items:center;justify-content:space-between;margin-top:12px;padding-top:10px;border-top:1px solid var(--line)}
@@ -504,8 +508,8 @@
 <div class="page" data-page="security" hidden>
   <div class="blk" data-blk="security">
   <section class="card c12" id="sec-security" data-fold="security">
-    <h2>Security <span class="sp"></span><span class="sub" id="secSum" style="text-transform:none;letter-spacing:0"></span><button onclick="secScan()">Scan</button></h2>
-    <div id="security" class="sub">Checks everything set to start on its own (launch agents, scheduled jobs, shell startup files) and every program running right now, and flags what looks like something an attacker left behind. Nothing changes until you choose to, and nothing is ever deleted: "Disable" moves a startup item to a quarantine you can restore from. Click Scan.</div>
+    <h2>Security <span class="sp"></span><span class="sub" id="secSum" style="text-transform:none;letter-spacing:0"></span><button onclick="badLink()">I clicked a bad link</button><button onclick="secScan()">Scan</button></h2>
+    <div id="security" class="sub">Checks everything set to start on its own (launch agents, scheduled jobs, shell startup files), every program running right now, and what a bad link usually leaves (browser extensions, notification permissions, downloads, commands you were talked into running, proxy, DNS and profiles), and flags what looks like something an attacker left behind. Nothing changes until you choose to, and nothing is ever deleted: "Disable" moves a startup item to a quarantine you can restore from. Click Scan.</div>
   </section>
   </div>
 </div>
@@ -867,12 +871,14 @@ async function secretsScan() {
 let SEC_TOTAL = null; // findings to look at after the last scan (null: not scanned yet)
 async function loadSecurity() {
   const v = await (await fetch('/api/security')).json();
+  window._secView = v; // before any early return: "I clicked a bad link" reads it
   if (v.idle && !v.quarantine.length && (!v.secrets || v.secrets.idle)) { if (!$('security').querySelector('.sec-h')) $('security').insertAdjacentHTML('beforeend', '<h3 class="sec-h">Secrets <button style="margin-left:8px" onclick="secretsScan()">Scan for secrets</button></h3>'); return; }
   const open = v.items.filter((i) => i.level && !i.trusted), fine = v.items.filter((i) => !i.level || i.trusted);
   const P = v.programs || { idle: true, items: [], fine: 0 };
   const progOpen = P.items.filter((i) => !i.trusted), progFine = P.fine + P.items.filter((i) => i.trusted).length;
   const Y = v.system || { idle: true, items: [], toLookAt: 0 };
-  const total = open.length + progOpen.length + (Y.toLookAt || 0);
+  const A = v.afterLink || { idle: true, items: [], toLookAt: 0 };
+  const total = open.length + progOpen.length + (Y.toLookAt || 0) + (A.toLookAt || 0);
   const sysTag = { on: '<span class="tag ok">on</span>', off: '<span class="tag bad">off</span>', unknown: '<span class="tag">couldn\'t check</span>', info: '<span class="tag warn">on</span>' };
   const sysRow = (c) => `<div class="sys-row ${c.state}">
       <span>${sysTag[c.state] || ''}</span>
@@ -946,7 +952,24 @@ async function loadSecurity() {
       ${i.fix ? `<div class="sec-fix">Needs admin rights, so DevMon won't touch it. To disable it yourself, in Terminal: ${esc(i.fix)}</div>` : ''}
     </div>`;
   const who = (i) => i.own ? 'DevMon itself' : i.trusted ? 'you trusted it' : i.signature?.name ? `signed by ${esc(i.signature.name)}` : i.signature?.adhoc ? 'Homebrew' : '';
-  $('security').innerHTML = `${sysHtml}${v.idle ? '' : `<h3 class="sec-h">What starts by itself</h3>` + (open.length ? `<div class="sec-list">${open.map(row).join('')}</div>`
+  const linkRow = (i) => `<div class="sec-item">
+      <span class="sec-lv ${i.level === 'info' ? 'low' : i.level}">${i.level === 'info' ? 'note' : i.level}</span>
+      <div><b>${esc(i.label)}</b> <span class="sub">· ${esc(A.groups?.[i.group] || i.group)}</span>
+        <ul class="sec-why">${i.why.map((r) => `<li>${esc(r[0].toUpperCase() + r.slice(1))}</li>`).join('')}</ul>
+        <div class="sub sys-how">${esc(i.how)}</div></div>
+      <div class="sec-acts">
+        ${i.trash ? `<button class="danger" onclick="secAct('trash','${esc(i.id)}')">Move to Trash</button>` : ''}
+        ${i.settings ? `<button data-sys="${esc(i.settings)}">Open Settings</button>` : ''}
+        ${i.file ? `<button onclick="post('/api/security/reveal',{id:'${esc(i.id)}'})">Show in ${IS_MAC() ? 'Finder' : 'Files'}</button>` : ''}
+        ${i.level !== 'info' ? `<button onclick="secAct('trust','${esc(i.id)}')">Trust</button>` : ''}
+      </div></div>`;
+  const aOpen = A.items.filter((i) => i.level !== 'info' && !i.trusted), aInfo = A.items.filter((i) => i.level === 'info' && !i.trusted), aTrusted = A.items.filter((i) => i.trusted);
+  const linkHtml = A.idle && !A.error ? '' : `<h3 class="sec-h">After a bad link</h3>${A.error ? `<div class="dm-note" style="margin:0 0 6px">${esc(A.error)}</div>` : ''}
+    ${aOpen.length ? `<div class="sec-list">${aOpen.map(linkRow).join('')}</div>` : `<div>${A.failed ? 'Nothing found in the parts that could be checked (see "Not checked").' : 'No browser extension, download, command, network setting or profile looks like something a bad link left.'} That isn't proof: a password typed into a fake page leaves nothing to find.</div>`}
+    ${aInfo.length ? `<details><summary>Worth knowing (${aInfo.length})</summary><div class="sec-list">${aInfo.map(linkRow).join('')}</div></details>` : ''}
+    ${aTrusted.length ? `<div class="sub" style="margin-top:6px">${aTrusted.length} you trusted ${aTrusted.length === 1 ? 'is' : 'are'} not shown.</div>` : ''}
+    ${A.notChecked?.length ? `<div class="sub" style="margin-top:6px">Not checked: ${A.notChecked.map(esc).join('; ')}.</div>` : ''}`;
+  $('security').innerHTML = `${sysHtml}${linkHtml}${v.idle ? '' : `<h3 class="sec-h">What starts by itself</h3>` + (open.length ? `<div class="sec-list">${open.map(row).join('')}</div>`
       : '<div>Nothing that starts by itself looks suspicious.</div>')}
     ${v.quarantine.length ? `<details open><summary>In quarantine (${v.quarantine.length})</summary><div class="sec-fine">${v.quarantine.map((q) => `<div><b>${esc(q.label)}</b> <span class="sub">· from ${esc(q.from)} · ${ago(q.at)}</span></div>
       <div><button onclick="secAct('restore','${esc(q.qid)}')">Restore</button></div>`).join('')}</div></details>` : ''}
@@ -970,15 +993,51 @@ async function secTrustAll(ids, label) {
 }
 async function secAct(what, id) {
   const sv = what === 'restore' ? null : await (await fetch('/api/security')).json();
-  const it = sv && [...sv.items, ...(sv.programs?.items || []), ...(sv.secrets?.items || [])].find((i) => i.id === id);
+  const it = sv && [...sv.items, ...(sv.programs?.items || []), ...(sv.secrets?.items || []), ...(sv.afterLink?.items || [])].find((i) => i.id === id);
+  if (what === 'trash' && !confirm(`Move ${it?.label} to the Trash?\n\nYou can put it back from the Trash until you empty it.`)) return;
   if (what === 'ignore' && !confirm(`Add ${it?.label} to the project's .gitignore?\n\nDevMon adds one line to the .gitignore at the top of that git project.`)) return;
   if (what === 'quit' && !confirm(`Quit ${it?.label}${it?.pids?.length > 1 ? ` (${it.pids.length} copies)` : ''}?\n\nDevMon asks it to stop (like closing it), after checking it is still the same program. Anything unsaved in it may be lost.`)) return;
   if (what === 'quarantine' && !confirm(`Disable ${it?.label}?\n\n${it?.kind === 'shell' || it?.kind === 'cron' ? 'The line is commented out' : 'It is stopped and its file moved to DevMon\'s quarantine folder'}; nothing is deleted, and Restore puts it back.`)) return;
-  if (what === 'trust' && !confirm(`Trust ${it?.label}?\n\nDevMon won't flag it again unless its ${it?.kind === 'program' ? 'program is updated or rebuilt' : 'file changes'}.`)) return;
+  if (what === 'trust' && !confirm(`Trust ${it?.label}?\n\nDevMon won't flag it again unless ${it?.kind === 'program' ? 'its program is updated or rebuilt' : String(it?.id).startsWith('link:') ? 'it changes' : 'its file changes'}.`)) return;
   const j = await post(`/api/security/${what}`, what === 'restore' ? { qid: id } : { id });
   if (j.ok) { if (what === 'restore') await post('/api/security/scan'); await loadSecurity(); }
 }
 
+// ---------- "I clicked a bad link": the whole scan, then the steps in order ----------
+async function badLink() {
+  modalPid = null; $('modal').classList.add('on'); $('mTitle').textContent = 'I clicked a bad link';
+  $('mBody').innerHTML = '<p>Checking this Mac: what starts by itself, running programs, browser extensions, downloads, commands, network settings and profiles…</p>';
+  const clicked = Date.now();
+  let failed = null;
+  try { const r = await fetch('/api/security/scan', { method: 'POST', headers: { 'X-DevMon': '1' } }); const j = await r.json().catch(() => ({})); if (!r.ok) failed = j.msg || `the server answered ${r.status}`; else if (j.scanErrors?.length) failed = j.scanErrors[0]; }
+  catch (e) { failed = `DevMon didn't answer (${e.message})`; }
+  await loadSecurity().catch(() => {});
+  const v = window._secView || { items: [], idle: true }, A = v.afterLink || { items: [], idle: true }, Y = v.system || { items: [], idle: true };
+  // only results from this click count: anything older, or missing, is "couldn't check", never "nothing found"
+  const fresh = (x) => x && !x.idle && (x.scannedAt || 0) >= clicked - 1000;
+  const checked = !failed && fresh(A) && fresh(Y) && !v.idle;
+  const mac = IS_MAC();
+  const left = (v.items || []).filter((i) => i.level && !i.trusted).length + (v.programs?.items || []).filter((i) => !i.trusted).length + (A.items || []).filter((i) => i.level !== 'info' && !i.trusted).length;
+  const ran = (A.items || []).filter((i) => i.group === 'history' && i.level === 'high' && !i.trusted);
+  const scripts = (A.items || []).filter((i) => i.group === 'downloads' && i.level === 'high' && !i.trusted);
+  const off = (Y.items || []).filter((c) => c.state === 'off'), unknown = fresh(Y) ? (Y.items || []).filter((c) => c.state === 'unknown') : [];
+  const step = (n, title, body) => `<div class="bl-step"><span class="bl-n">${n}</span><div><b>${title}</b>${body}</div></div>`;
+  $('mBody').innerHTML = `<div class="bl">
+    ${checked ? '' : `<div class="bl-warn">The scan didn't finish${failed ? ` (${esc(failed)})` : ''}, so DevMon couldn't check everything. The steps below still apply; click Scan on the Security page to try again.</div>`}
+    ${step(1, 'Secure your accounts first, from another device', `<ul><li>Change the password of your email first (it can reset all the others), then banking, Apple ID, and the accounts you use most.</li>
+      <li>Turn on two-factor sign-in (a code or a passkey) where you can.</li><li>In each account's security settings, sign out all other sessions: a stolen login cookie works without your password.</li></ul>
+      <div class="sub">Use your phone or another computer: if this Mac has a password stealer, it would see the new passwords too. DevMon can't detect a password typed into a fake page; it leaves nothing on the Mac.</div>`)}
+    ${step(2, left ? `Remove what the scan found (${left})` : checked ? 'Nothing the scan recognises was found' : "DevMon couldn't check this Mac fully", left
+      ? `<div>Each item says what it is and what to do: Quarantine, Quit, Move to Trash, or Open Settings. Nothing changes until you click.</div><p><button class="primary" onclick="closeModal();unfold('sec-security');$('sec-security').scrollIntoView({behavior:'smooth'})">Show them</button></p>`
+      : checked ? `<div class="sub">That's good news, but not proof: the most common ${mac ? 'Mac ' : ''}stealers run once, take saved passwords and leave. Step 1 still matters.</div>` : '<div class="sub">Scan again; until it finishes, treat this Mac as not checked.</div>')}
+    ${step(3, 'Did you type your Mac password into a window it opened, or run a command it gave you?', `${ran.length || scripts.length ? `<div class="bl-warn">DevMon found ${ran.length ? `a command like that in your shell history (${esc(ran[0].label)})` : ''}${ran.length && scripts.length ? ' and ' : ''}${scripts.length ? `a downloaded script (${esc(scripts[0].label)})` : ''}.</div>` : ''}
+      <div>If yes, assume your saved passwords, browser logins and any crypto wallets on this computer were taken: change every saved password (from another device), move crypto to a new wallet, and consider erasing and reinstalling ${mac ? 'macOS' : 'the system'}, which is the only way to be sure.</div>`)}
+    ${step(4, off.length ? `Turn protection back on (${off.length} off)` : `Keep ${mac ? 'macOS' : 'the system'} protected`, `${off.length ? `<ul>${off.map((c) => `<li>${esc(c.name)}: ${esc(c.how)}</li>`).join('')}</ul>` : ''}
+      ${!fresh(Y) ? "<div class=\"sub\">DevMon couldn't check the protection settings this time.</div>" : unknown.length ? `<div class="sub">DevMon couldn't check: ${unknown.map((c) => esc(c.name)).join(', ')}.</div>` : ''}
+      ${fresh(Y) && !off.length && !unknown.length ? `<div class="sub">The protection DevMon checks is on.${mac ? " Install macOS updates when they come: they include Apple's malware definitions (XProtect)." : ' Install security updates when they come.'}</div>` : ''}`)}
+    ${step(5, 'Scan again in a few days', '<div class="sub">Some malware sets itself up later. Click Scan on the Security page again; new items show up there.</div>')}
+  </div>`;
+}
 async function loadTabs(app) {
   if (app) tabApp = app;
   $('tabs').textContent = 'Loading…';
