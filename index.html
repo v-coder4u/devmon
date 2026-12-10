@@ -49,6 +49,8 @@
   .side-foot button{display:flex;align-items:center;gap:11px;justify-content:flex-start;background:none;border:0;height:34px;padding:0 10px;color:var(--mut);font-size:13px}
   .side-foot button:hover{background:var(--hover);color:var(--tx)}
   .content{min-width:0}
+  #statusTop{display:none}
+  @media (max-width:960px){#statusTop{display:inline-block}}
   header h1{font-size:17px;font-weight:600;letter-spacing:-.01em}
   .page{display:contents}.page[hidden]{display:none}
   .page.enter>*{animation:pagein .18s ease-out}
@@ -254,6 +256,7 @@
 <div class="content">
 <header>
   <h1 id="pageTitle">Overview</h1>
+  <span id="statusTop" class="pill ok">—</span>
   <a id="update" class="pill warn" style="display:none;text-decoration:none" target="_blank" rel="noopener"></a>
   <span class="sp"></span>
   <label class="sw" title="When memory is critical, automatically stop leftover Playwright browsers and test workers whose parent has exited. Never touches Claude or your dev servers."><input type="checkbox" id="auto"> Auto-cleanup</label>
@@ -554,9 +557,8 @@ function render(d) {
   if (d.update) { $('update').textContent = `DevMon ${d.update.version} is out`; $('update').href = d.update.url; $('update').title = `You have ${d.version}. Click for what's new and how to update.`; }
   const m = d.mem, f = d.forecast, lv = level(m, f);
   const usedPct = Math.round(100 * m.used / m.total);
-  $('status').className = 'pill ' + lv;
-  $('status').textContent = lv === 'ok' ? 'Healthy' : lv === 'warn' ? 'Getting tight' : 'Critical';
-  document.title = (lv === 'ok' ? '' : lv === 'bad' ? '🔴 ' : '🟠 ') + `DevMon · ${usedPct}%`;
+  setStatus(lv, lv === 'ok' ? 'Healthy' : lv === 'warn' ? 'Getting tight' : 'Critical');
+  document.title = (lv === 'ok' ? '' : lv === 'bad' ? '🔴 ' : '🟠 ') + `${PAGE === 'overview' ? '' : PAGES[PAGE] + ' · '}DevMon · ${usedPct}%`;
   $('auto').checked = d.autoCleanup; $('notify').checked = d.notifyOn; $('autoRestart').checked = d.autoRestart; 
   const runningIds = d.services.filter((s) => s.running || s.starting).map((s) => s.id).sort().join(',');
   $('profileRow').style.display = d.services.length ? 'flex' : 'none';
@@ -934,26 +936,34 @@ const ICON = {
 const PAGES = { overview: 'Overview', servers: 'Servers', agents: 'Coding agents', disk: 'Disk', security: 'Security', processes: 'Apps & processes' };
 const svg = (k) => `<svg viewBox="0 0 20 20" aria-hidden="true">${ICON[k]}</svg>`;
 let PAGE = 'overview';
-const pageFromHash = () => { const m = location.hash.match(/^#\/([a-z]+)/); return m && PAGES[m[1]] ? m[1] : 'overview'; };
-const go = (p) => { if (location.hash !== '#/' + (p === 'overview' ? '' : p)) location.hash = '#/' + (p === 'overview' ? '' : p); else showPage(p); };
+const pageFromHash = () => {
+  const m = location.hash.match(/^#\/([a-z]+)/); if (m && PAGES[m[1]]) return m[1];
+  const card = /^#[\w-]+$/.test(location.hash) ? document.getElementById(location.hash.slice(1)) : null; // an old #sec-… link
+  return card?.closest('.page')?.dataset.page || 'overview';
+};
+const go = (p) => { const h = '#/' + (p === 'overview' ? '' : p); if (location.hash !== h) history.pushState(null, '', h); showPage(p); };
 const SEEN = new Set();
 function showPage(p) {
   const was = PAGE; PAGE = p;
   for (const el of document.querySelectorAll('.page')) { const on = el.dataset.page === p; el.hidden = !on; if (on && was !== p) { el.classList.remove('enter'); void el.offsetWidth; el.classList.add('enter'); } }
-  $('pageTitle').textContent = PAGES[p]; document.title = p === 'overview' ? 'DevMon' : `${PAGES[p]} · DevMon`;
+  $('pageTitle').textContent = PAGES[p];
   if (was !== p) scrollTo(0, 0);
   if (last) { renderSide(last); render(last); }
   if (p === 'overview') drawRange();
   const first = !SEEN.has(p); SEEN.add(p);
-  if (p === 'disk' && (first || !DMV)) dmStart();
+  if (p === 'disk') { if (first) dmStart(); else { if (DMV) drawDiskMap(); if (!DMV || DMV.cached) loadDiskMap(); } }
   if (p === 'security' && first) loadSecurity().catch(() => {});
 }
-addEventListener('hashchange', () => showPage(pageFromHash()));
+// show the page in the address; an old #sec-… link also scrolls to its card
+function route() { showPage(pageFromHash()); const id = location.hash.slice(1); if (/^[\w-]+$/.test(id) && $(id)?.closest('.page')) $(id).scrollIntoView({ block: 'start' }); }
+addEventListener('hashchange', route);
+addEventListener('popstate', route);
 // what each page needs from you right now: [count or text, level]
 function pageNeeds(d) {
   const servers = [...d.services, ...(d.detected || [])].filter((s) => s.running);
   const crashes = d.events.filter((e) => d.t - e.t < 24 * 3600e3 && e.likely).length;
-  const growing = servers.some((s) => (s.growth || 0) > 15) || d.leaks.length > 0;
+  const pids = new Set(servers.flatMap((s) => s.pids || (s.pid ? [s.pid] : [])));
+  const growing = servers.some((s) => (s.growth || 0) > 15) || d.leaks.some((l) => pids.has(l.pid));
   return {
     servers: [servers.length || '', growing ? 'warn' : ''],
     agents: [d.claude.length + (d.agents || []).length || (crashes ? '!' : ''), crashes ? 'bad' : '', crashes ? `${crashes} crash${crashes > 1 ? 'es' : ''} today` : ''],
@@ -962,9 +972,14 @@ function pageNeeds(d) {
   };
 }
 function renderSide(d) {
-  const need = d ? pageNeeds(d) : {};
-  $('sideLinks').innerHTML = Object.keys(PAGES).map((k, i) => { const [n, cls, why] = need[k] || ['', ''];
-    return `<a href="#/${k === 'overview' ? '' : k}" class="${PAGE === k ? 'on' : ''}" title="${esc(PAGES[k])}${why ? ': ' + esc(why) : ''} (${i + 1})"${PAGE === k ? ' aria-current="page"' : ''}>${svg(k)}<span>${esc(PAGES[k])}</span>${n !== '' ? `<b class="${cls}">${esc(String(n))}</b>` : ''}</a>`; }).join('');
+  const need = d ? pageNeeds(d) : {}, box = $('sideLinks');
+  if (!box.children.length) box.innerHTML = Object.keys(PAGES).map((k) => `<a href="#/${k === 'overview' ? '' : k}" data-p="${k}">${svg(k)}<span>${esc(PAGES[k])}</span><b></b></a>`).join('');
+  Object.keys(PAGES).forEach((k, i) => {
+    const a = box.querySelector(`a[data-p="${k}"]`), [n, cls, why] = need[k] || ['', ''], b = a.querySelector('b');
+    a.classList.toggle('on', PAGE === k); if (PAGE === k) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+    a.title = `${PAGES[k]}${why ? ': ' + why : ''} (${i + 1})`;
+    b.textContent = n === '' ? '' : String(n); b.className = cls; b.hidden = n === '';
+  });
 }
 function renderTiles(d) {
   if (PAGE !== 'overview') return;
@@ -973,13 +988,14 @@ function renderTiles(d) {
   const top = d.groups[0], guard = d.claudeHooks?.guard && d.guardSecurity !== false;
   const tile = (k, v, sub, cls = '') => `<a class="tile ${cls}" href="#/${k}"><span class="t">${svg(k)}${esc(PAGES[k])}</span><span class="v">${v}</span><span class="s">${sub}</span></a>`;
   const sum = (l) => l.reduce((a, x) => a + (x.rss || 0), 0);
-  $('tiles').innerHTML = [
+  const html = [
     tile('servers', servers.length ? `${servers.length} running` : 'none running', servers.length ? `${fmt(sum(servers))}${need.servers[1] ? ' · one keeps growing' : ''}` : 'start one from Servers', need.servers[1]),
     tile('agents', agents.length ? `${agents.length} session${agents.length > 1 ? 's' : ''}` : 'no sessions', crashes ? `${crashes} crash${crashes > 1 ? 'es' : ''} today` : `${agents.length ? fmt(sum(agents)) + ' · ' : ''}guard ${guard ? 'on' : 'off'}`, crashes ? 'bad' : ''),
     tile('disk', `${fmt(d.disk.avail)} free`, `of ${fmt(d.disk.total)} · see what uses it`, need.disk[1]),
     tile('security', SEC_TOTAL == null ? 'not scanned' : SEC_TOTAL ? `${SEC_TOTAL} to look at` : 'all clear', SEC_TOTAL == null ? 'scan what starts by itself, programs, secrets' : SEC_TOTAL ? 'open to see what and why' : 'nothing suspicious found', SEC_TOTAL ? 'warn' : ''),
     tile('processes', top ? esc(top.name.length > 18 ? top.name.slice(0, 17) + '…' : top.name) : '—', top ? `biggest: ${fmt(top.rss)} · ${d.groups.length} apps` : '', ''),
   ].join('');
+  if ($('tiles').innerHTML !== html) $('tiles').innerHTML = html; // unchanged tiles keep keyboard focus
 }
 
 // ---------- page layout: order, hidden and swapped blocks, remembered per browser ----------
@@ -1006,7 +1022,8 @@ function migrateLayout() {
   if (localStorage['devmon-layout2'] || !localStorage['devmon-layout']) return;
   try {
     const o = JSON.parse(localStorage['devmon-layout']), map = (l) => (l || []).flatMap((b) => OLD_BLOCKS[b] || []);
-    localStorage['devmon-layout2'] = JSON.stringify({ order: map(o.order), hidden: map(o.hidden), swapped: [] });
+    const order = map(o.order), v = order.indexOf('vitals'); order.splice(v < 0 ? 0 : v + 1, 0, 'tiles');
+    localStorage['devmon-layout2'] = JSON.stringify({ order, hidden: map(o.hidden), swapped: [] });
   } catch {}
 }
 function layout() {
@@ -1468,7 +1485,7 @@ addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) return;
   const k = e.key.toLowerCase();
   if (k === '/') { e.preventDefault(); go('processes'); setTimeout(() => { $('filter').focus(); $('filter').scrollIntoView({ block: 'center' }); }, 0); }
-  else if (/^[1-6]$/.test(k)) go(Object.keys(PAGES)[+k - 1]);
+  else if (/^[1-6]$/.test(k) && !$('modal').classList.contains('on')) go(Object.keys(PAGES)[+k - 1]);
   else if (k === 's' && !$('modal').classList.contains('on')) openSettings();
   else if (k === 't') cycleTheme();
   else if (k === 'p') $('pause').click();
@@ -1509,14 +1526,16 @@ async function loadDbs() {
   $('dbs').innerHTML = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px">${[pgHtml, rdHtml, dkHtml].map((x) => `<div>${x}</div>`).join('')}</div>`;
 }
 
+// the memory status, in the sidebar and in the top bar (which shows it when the sidebar is too narrow for it)
+function setStatus(lv, text) { for (const id of ['status', 'statusTop']) { $(id).className = 'pill ' + lv; $(id).textContent = text; } }
 async function tick() {
   if (paused) return;
   try { last = await (await fetch('/api/stats')).json(); render(last); }
-  catch { $('status').className = 'pill bad'; $('status').textContent = 'Server down'; }
+  catch { setStatus('bad', 'Server down'); }
 }
 if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
 applyTheme(localStorage.getItem('devmon-theme') || 'auto');
-renderSide(null); showPage(pageFromHash());
+renderSide(null); route();
 tick(); setInterval(tick, 5000);
 loadSecurity().catch(() => {}); // an earlier scan or anything in quarantine
 if (location.hash === '#settings') openSettings();
