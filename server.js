@@ -892,7 +892,7 @@ const _secHooks = {
   crontabWrite: (text) => new Promise((res) => { const c = execFile('crontab', ['-'], (e, out, err) => res({ ok: !e, out: String(out || ''), err: String(err || (e && e.message) || '') })); c.stdin.end(text); }),
 };
 let SECV = { view: null, running: null };
-const clearSecurity = () => { SECV = { view: null, running: null }; };
+const clearSecurity = () => { SECV.view = null; }; // a scan already running finishes; the next one waits for it
 const secMac = () => _secHooks.platform !== 'linux';
 const userDirs = () => (secMac() ? [path.join(SEC_HOME, 'Library/LaunchAgents')] : [path.join(SEC_HOME, '.config/systemd/user'), path.join(SEC_HOME, '.config/autostart')]);
 const systemDirs = () => _secHooks.systemDirs || (secMac() ? ['/Library/LaunchAgents', '/Library/LaunchDaemons'] : ['/etc/xdg/autostart']);
@@ -913,13 +913,14 @@ async function launchItem(file, system, signs) {
   let json;
   try { json = await _secHooks.plist(file); } catch { return { ...base, label: path.basename(file, '.plist'), command: '', level: 'low', reasons: ["couldn't read this file as a launch item"] }; }
   const label = String(json.Label || path.basename(file, '.plist')), command = SEC.commandOf(json);
-  const program = json.Program ? String(json.Program) : SEC.programOf(command);
+  const args = Array.isArray(json.ProgramArguments) ? json.ProgramArguments.map(String) : [];
+  const program = json.Program ? String(json.Program) : args[0] || ''; // never re-split the joined command: paths have spaces
   const exists = path.isAbsolute(program) ? _secHooks.exists(program) : null;
   let signature;
   if (exists && !/\.(sh|py|rb|pl|js)$/.test(program)) signature = signs.get(program) || SEC.parseCodesign(await _secHooks.codesign(program)), signs.set(program, signature);
   const daemon = file.includes('LaunchDaemons');
-  return { ...base, kind: daemon ? 'launchdaemon' : 'launchagent', label, command, program, programExists: exists, signature, ageDays: base.age,
-    fix: system ? `sudo launchctl bootout system/${label} 2>/dev/null; launchctl bootout gui/$(id -u)/${label} 2>/dev/null; sudo mv ${shq(file)} ~/Desktop/` : null };
+  return { ...base, kind: daemon ? 'launchdaemon' : 'launchagent', label, command, args, program, programExists: exists, signature, ageDays: base.age,
+    fix: system ? `sudo launchctl bootout ${shq('system/' + label)} 2>/dev/null; launchctl bootout "gui/$(id -u)/"${shq(label)} 2>/dev/null; sudo mv ${shq(file)} ~/Desktop/` : null };
 }
 function unitItem(file, system) {
   const raw = fs.readFileSync(file, 'utf8'), u = SEC.parseUnit(raw), command = String(u.exec || '').replace(/\s%[a-zA-Z]/g, '');
@@ -968,25 +969,33 @@ function newQuarantine(record) {
   const rec = { ...record, qid, at: Date.now() };
   return { dir, rec, save: () => fs.writeFileSync(path.join(dir, 'record.json'), JSON.stringify(rec, null, 2)) };
 }
-// Comment out one exact line of text (still where the scan saw it). Returns the new text, or null if it changed.
-function disableLine(text, lineNo, exact) {
-  const lines = text.split('\n');
-  if (lines[lineNo - 1]?.trim() !== exact) return null;
-  const off = `# disabled by DevMon ${stamp()}: ${exact}`;
-  lines[lineNo - 1] = off; return { text: lines.join('\n'), off };
+// Comment out one exact line of text (still where the scan saw it). Returns the new text, null if it changed, or
+// { refused } when it can't be done safely. In a shell file it becomes `true # …`, so an if/then or function body
+// that held only this line stays valid; indentation and a CRLF ending are kept, and the raw line is kept for Restore.
+function disableLine(text, lineNo, exact, shell) {
+  const lines = text.split('\n'), raw = lines[lineNo - 1];
+  if (raw?.trim() !== exact) return null;
+  if (shell && /\\\r?$/.test(lines[lineNo - 2] || '')) return { refused: 'This line continues the line before it, so commenting it out would change that command. Edit the file yourself.' };
+  const off = `${raw.match(/^\s*/)[0]}${shell ? 'true ' : ''}# disabled by DevMon ${stamp()}: ${exact}${raw.endsWith('\r') ? '\r' : ''}`;
+  lines[lineNo - 1] = off; return { text: lines.join('\n'), off, raw };
 }
+// shell files are read and written as latin1, so bytes that aren't UTF-8 go back exactly as they were
+const readShell = (f) => { try { return fs.readFileSync(f, 'latin1'); } catch { return null; } };
 async function quarantineItem(id) {
   const it = SECV.view?.items.find((i) => i.id === id);
   if (!it) return { ok: false, msg: 'That item is not in the latest scan. Scan again.' };
   if (!it.canQuarantine) return { ok: false, msg: `This one needs admin rights, so DevMon won't touch it. In Terminal: ${it.fix}` };
-  const gone = () => { SECV.view.items = SECV.view.items.filter((i) => i.id !== id); };
+  const gone = () => { if (SECV.view) SECV.view.items = SECV.view.items.filter((i) => i.id !== id); }; // a new scan may have cleared it
   if (it.kind === 'shell' || it.kind === 'cron') {
-    const cur = it.kind === 'shell' ? (() => { try { return fs.readFileSync(it.file, 'utf8'); } catch { return null; } })() : (await _secHooks.crontabRead()).out;
-    const d = cur == null ? null : disableLine(cur, it.line, it.text);
+    let cur;
+    if (it.kind === 'shell') cur = readShell(it.file);
+    else { const r = await _secHooks.crontabRead(); if (!r.ok) return { ok: false, msg: `Couldn't read your crontab (${r.err.split('\n')[0] || 'no answer'}); nothing was changed.` }; cur = r.out; }
+    const d = cur == null ? null : disableLine(cur, it.line, it.text, it.kind === 'shell');
+    if (d?.refused) return { ok: false, msg: d.refused };
     if (!d) return { ok: false, msg: `${it.kind === 'shell' ? it.shortFile : 'Your crontab'} changed since the scan. Scan again.` };
-    const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, text: it.text, off: d.off, reasons: it.reasons });
-    fs.writeFileSync(path.join(q.dir, 'original'), cur);
-    if (it.kind === 'shell') fs.writeFileSync(it.file, d.text);
+    const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, text: it.text, raw: d.raw, off: d.off, reasons: it.reasons });
+    fs.writeFileSync(path.join(q.dir, 'original'), cur, 'latin1');
+    if (it.kind === 'shell') fs.writeFileSync(it.file, d.text, 'latin1');
     else { const w = await _secHooks.crontabWrite(d.text); if (!w.ok) { fs.rmSync(q.dir, { recursive: true, force: true }); return { ok: false, msg: w.err.split('\n')[0] }; } }
     q.save(); gone();
     return { ok: true, msg: `Disabled ${it.label}. It's commented out; Restore puts it back. Open a new terminal for it to take effect.` };
@@ -1009,11 +1018,13 @@ async function restoreItem(qid) {
   if (!rec) return { ok: false, msg: 'Nothing like that in quarantine.' };
   const dir = path.join(QUARANTINE, rec.qid);
   if (rec.kind === 'shell' || rec.kind === 'cron') {
-    const cur = rec.kind === 'shell' ? (() => { try { return fs.readFileSync(rec.from, 'utf8'); } catch { return null; } })() : (await _secHooks.crontabRead()).out;
+    let cur;
+    if (rec.kind === 'shell') cur = readShell(rec.from);
+    else { const r = await _secHooks.crontabRead(); if (!r.ok) return { ok: false, msg: `Couldn't read your crontab; nothing was changed.` }; cur = r.out; }
     const lines = cur == null ? [] : cur.split('\n'), i = lines.findIndex((l) => l === rec.off);
     if (i < 0) return { ok: false, msg: `Couldn't find the disabled line in ${rec.kind === 'shell' ? rec.from : 'your crontab'} any more; nothing was changed.` };
-    lines[i] = rec.text;
-    if (rec.kind === 'shell') fs.writeFileSync(rec.from, lines.join('\n'));
+    lines[i] = rec.raw ?? rec.text;
+    if (rec.kind === 'shell') fs.writeFileSync(rec.from, lines.join('\n'), 'latin1');
     else { const w = await _secHooks.crontabWrite(lines.join('\n')); if (!w.ok) return { ok: false, msg: w.err.split('\n')[0] }; }
   } else {
     if (fs.existsSync(rec.from)) return { ok: false, msg: `Something is already at ${rec.from}; nothing was overwritten. Move it away, then restore.` };

