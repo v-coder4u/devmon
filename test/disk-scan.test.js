@@ -17,12 +17,14 @@ const MB = 2 ** 20;
 const trashed = (name) => path.join(trash, process.platform === 'linux' ? 'files' : '', name);
 const file = (rel, bytes) => { const p = path.join(home, rel); fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, Buffer.alloc(bytes, 1)); return p; };
 const find = (node, p) => (node.path === p && !node.files && !node.small ? node : node.children.map((c) => find(c, p)).find(Boolean));
+// the per-user cache folder: Library/Caches on macOS, ~/.cache on Linux
+const CACHE = process.platform === 'linux' ? '.cache/Foo' : 'Library/Caches/Foo';
 function setup() {
   fs.rmSync(home, { recursive: true, force: true }); fs.mkdirSync(trash, { recursive: true });
   file('code/app/node_modules/lib/index.js', 2 * MB);
   file('code/app/package.json', 100);
   file('Downloads/big.zip', 3 * MB);
-  file('Library/Caches/Foo/data', 1 * MB);
+  file(`${CACHE}/data`, 1 * MB);
 }
 
 test('scan returns kinds and actions', async () => {
@@ -32,7 +34,7 @@ test('scan returns kinds and actions', async () => {
   assert.equal(v.home, home);
   assert.deepEqual([at('code/app/node_modules').kind, at('code/app/node_modules').action], ['deps', 'delete']);
   assert.deepEqual([at('Downloads').kind, at('Downloads').action], ['docs', null]);
-  assert.deepEqual([at('Library/Caches/Foo').kind, at('Library/Caches/Foo').action], ['cache', 'delete']);
+  assert.deepEqual([at(CACHE).kind, at(CACHE).action], ['cache', 'delete']);
   assert.equal(at('.Trash').action, 'empty-trash');
   assert.ok(v.disk.total > 0 && v.outside >= 0);
 });
@@ -125,10 +127,12 @@ test('the map shrinks correctly when folders also hold small items', async (t) =
   const before = (await server.scanDisk()).tree;
   const size = (n, p) => find(n, p)?.size;
   const codeBefore = size(before, path.join(home, 'code')), rootBefore = before.size;
+  const freed = size(before, path.join(home, 'code/app/node_modules')); // 2 MB, plus the folders' own blocks on Linux
+  assert.ok(freed >= 2 * MB);
   await server.removeDiskItem(path.join(home, 'code/app/node_modules'), 'delete');
   const after = server.diskView().tree;
-  assert.equal(after.size, rootBefore - 2 * MB, 'home shrank by what was freed');
-  assert.equal(size(after, path.join(home, 'code')), codeBefore - 2 * MB, 'code shrank too');
+  assert.equal(after.size, rootBefore - freed, 'home shrank by what was freed');
+  assert.equal(size(after, path.join(home, 'code')), codeBefore - freed, 'code shrank too');
 });
 
 test("a running server's node_modules is shown as blocked, with the reason", async (t) => {
@@ -139,7 +143,7 @@ test("a running server's node_modules is shown as blocked, with the reason", asy
   const nm = find(v.tree, path.join(home, 'code/app/node_modules'));
   assert.equal(nm.action, 'delete');
   assert.match(nm.blocked, /Stop the dev server/);
-  assert.equal(find(v.tree, path.join(home, 'Library/Caches/Foo')).blocked, null);
+  assert.equal(find(v.tree, path.join(home, CACHE)).blocked, null);
 });
 
 test('removing something deeper than the cached map still shrinks it', async () => {
