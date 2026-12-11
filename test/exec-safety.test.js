@@ -42,3 +42,12 @@ test('kill: only a single positive pid is accepted', async () => {
     assert.match(r.msg, /protected|not a process/i, `pid ${pid}: ${r.msg}`);
   }
 });
+
+test('resume commands quote the folder so nothing in its name runs when pasted', () => {
+  const m2 = require('../server.js'); // already loaded through loadServer above
+  const evil = '/tmp/x$(echo PWNED)`id`"\'q';
+  const cmd = m2.resumeCmd(evil, 'abc-123');
+  const out = require('child_process').execFileSync('/bin/sh', ['-c', cmd.replace(/^cd /, 'printf %s ').replace(/ && claude --resume .*$/, '')], { encoding: 'utf8' });
+  assert.equal(out, evil);
+  assert.match(cmd, / && claude --resume abc-123$/);
+});

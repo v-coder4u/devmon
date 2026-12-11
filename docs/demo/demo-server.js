@@ -191,7 +191,7 @@ function stats() {
     hist,
     events: [
       { t: now - 47 * MIN, kind: 'claude', pid: 38102, title: 'Claude session ended (~/code/shop/web)', cwd: `${H}/code/shop/web`, rss: 2.1 * GB, why: { summary: 'shop-api started (+1.4 GB); Claude Code grew +1 GB (to 2.5 GB)', advice: ['Type /compact in the biggest Claude session, or start a fresh one.'], causes: [] }, growth: 41, likely: true,
-        reason: 'macOS killed it to free memory', resume: `cd "${H}/code/shop/web" && claude --resume 4f1c2a9e-7b3d-4e8a-9c51-2d7e0b6f3a18`,
+        reason: 'macOS killed it to free memory', resume: `cd '${H}/code/shop/web' && claude --resume 4f1c2a9e-7b3d-4e8a-9c51-2d7e0b6f3a18`,
         memFreePct: 6, minutesLeft: 2, running: ['shop-api (Spring Boot)', 'shop-web (Next.js)', 'admin (Next.js)'], claudeCount: 3, claudeRss: 3.9 * GB,
         top: [{ name: 'claude', group: 'Claude Code', rss: 2.1 * GB }, { name: 'java', group: 'Java / Spring', rss: 1.6 * GB }, { name: 'next-server (v15.1.0)', group: 'Next.js', rss: 1.4 * GB }] },
       { t: now - 3 * 60 * MIN, kind: 'restart', title: 'Restarted shop-web (Next.js)', likely: false, reason: 'it was at 2.9 GB (limit 2048 MB) and growing 38 MB/min' },
@@ -237,7 +237,7 @@ const fixed = {
       ['a83d0c55-1e2f-4b6a-8d7c-93e1f0a2b4c6', 55, 'code/shop/api', 'add pagination to GET /products and write tests for it', 'why is the order service test flaky?'],
       ['0b9e7d21-6c4a-4f3b-a2e8-71d5c9f0e3b7', 180, 'code/shop', 'upgrade Next.js to 15 across web and admin', 'fix the image config warning after the upgrade'],
       ['d4e6f8a0-2b3c-4d5e-9f1a-6b7c8d9e0f12', 1440, 'code/docs-site', 'write a getting-started page for the API', null],
-    ].map(([id, m, cwd, first, last]) => ({ id, mtime: now - m * MIN, size: (4 + m / 40) * MB, cwd: `${H}/${cwd}`, first, last, cmd: `cd "${H}/${cwd}" && claude --resume ${id}` }));
+    ].map(([id, m, cwd, first, last]) => ({ id, mtime: now - m * MIN, size: (4 + m / 40) * MB, cwd: `${H}/${cwd}`, first, last, cmd: `cd '${H}/${cwd}' && claude --resume ${id}` }));
   },
   '/api/databases': () => ({
     postgres: { conns: 14, shared_buffers: '128MB', work_mem: '4MB', max_connections: 100 },

@@ -1098,6 +1098,8 @@ const listDir = (d, ext) => { try { return fs.readdirSync(d).filter((f) => f.end
 const trustedIds = () => new Set((config.securityTrust || []).map((t) => t.id));
 const ageDays = (f) => { try { return (Date.now() - fs.statSync(f).mtimeMs) / 86400000; } catch { return null; } };
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+// a resume command to copy: single-quoted folder (double quotes would still run $(…) and backticks in its name)
+const resumeCmd = (cwd, id) => `cd ${shq(cwd)} && claude --resume ${String(id).replace(/[^\w-]/g, '')}`;
 function finish(item, trusted) {
   // DevMon's own login items (installed by install.sh / devmon install) are not something to warn about
   const a = item.args || [], dirs = [__dirname, path.join(STATE_DIR, 'app')];
@@ -1798,7 +1800,7 @@ function sessions(fresh = false) {
     const { cwd, first, last } = sessionInfo(f);
     if (!first && !last) continue;
     out.push({ id: f.id, mtime: f.mtime, size: f.size, cwd, first, last,
-      cmd: `cd ${JSON.stringify(cwd || HOME)} && claude --resume ${f.id}` });
+      cmd: resumeCmd(cwd || HOME, f.id) });
     if (out.length >= 20) break;
   }
   sessCache = { t: Date.now(), list: out };
@@ -2125,7 +2127,7 @@ function sessionFor(cwd, before) {
       if (m <= before + 60000 && (!best || m > best.m)) best = { id: f.slice(0, -6), m };
     }
   } catch {}
-  return best && `cd ${JSON.stringify(cwd)} && claude --resume ${best.id}`;
+  return best && resumeCmd(cwd, best.id);
 }
 function detectExits(prev, cur) {
   const now = cur.t;
@@ -2762,6 +2764,7 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
+  resumeCmd,
   packagesView, removePackages, packageDuplicates,
   historyExtras, explainView, whyAt, rangeHistory,
   recordPatterns, patternsView, patternsSummary, safePatterns, resetPatterns, reloadPatterns, applyLimit, saveProfile,
