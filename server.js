@@ -54,14 +54,30 @@ const DEFAULT_CONFIG = {
   // Postgres panel: psql is found automatically; set user/db/password only if the defaults don't connect. false = hide.
   postgres: {},
 };
+// config.json can hold the Postgres password and servers' env: only its owner may read it. Written whole (temp file +
+// rename), so a crash mid-write never leaves half a file.
+function writeConfig(c) {
+  let file = CONFIG_FILE; try { file = fs.realpathSync(CONFIG_FILE); } catch {} // a config.json linked from a dotfiles folder stays a link
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(c, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
 function loadConfig() {
+  let text = null;
+  try { text = fs.readFileSync(CONFIG_FILE, 'utf8'); } catch {}
   try {
-    const c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    const c = JSON.parse(text);
+    if (!c || typeof c !== 'object') throw new Error('not an object');
     return { ...DEFAULT_CONFIG, ...c, thresholds: { ...DEFAULT_CONFIG.thresholds, ...(c.thresholds || {}) }, postgres: c.postgres === false ? false : { ...(c.postgres || {}) } };
-  } catch { fs.writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULT_CONFIG, null, 2)); return structuredClone(DEFAULT_CONFIG); }
+  } catch {
+    // a hand-edited file with a typo is kept beside the new one, not lost
+    if (text != null) { try { fs.renameSync(CONFIG_FILE, `${CONFIG_FILE}.broken-${Date.now()}`); console.error(`config.json couldn't be read; kept it as ${CONFIG_FILE}.broken-…`); } catch {} }
+    writeConfig(DEFAULT_CONFIG); return structuredClone(DEFAULT_CONFIG);
+  }
 }
 let config = loadConfig();
-const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+try { if (fs.statSync(CONFIG_FILE).mode & 0o077) fs.chmodSync(CONFIG_FILE, 0o600); } catch {} // older installs wrote it readable by all
+const saveConfig = () => writeConfig(config);
 const PORT = +process.env.PORT || +config.port || 7777;
 const VERSION = (() => { try { return require('./package.json').version; } catch { return '0.0.0'; } })();
 
@@ -634,6 +650,8 @@ function userCaches() {
 }
 // A cache path the user may add, or why not. Clearing deletes the folder, so refuse anything that could be a home or system folder.
 const KEEP = ['Desktop', 'Documents', 'Downloads', 'Library', 'Pictures', 'Music', 'Movies', 'Public', 'Applications', '.ssh', '.config', '.gnupg', '.local', 'snap'];
+// macOS folders ignore case: ~/documents is ~/Documents
+const keptTop = (name) => KEEP.find((k) => k.toLowerCase() === String(name).toLowerCase());
 function cachePathProblem(raw, home = HOME) {
   const p = String(raw || '').trim();
   if (!p) return 'is empty';
@@ -643,7 +661,7 @@ function cachePathProblem(raw, home = HOME) {
     if (!abs.startsWith(home + path.sep)) return 'must be inside your home folder';
     const parts = path.relative(home, abs).split(path.sep);
     if (parts.length < 2) return 'must be at least two folders below your home folder, e.g. ~/.cache/my-tool';
-    if (KEEP.includes(parts[0]) && parts.length < 3) return `is too close to ~/${parts[0]}; name the cache folder inside it, e.g. ~/${parts[0]}/${parts[1]}/cache`;
+    if (keptTop(parts[0]) && parts.length < 3) return `is too close to ~/${keptTop(parts[0])}; name the cache folder inside it, e.g. ~/${keptTop(parts[0])}/${parts[1]}/cache`;
     return null;
   }
   const parts = p.replace(/\/+$/, '').split('/');
@@ -667,7 +685,7 @@ function diskRuleProblem(r, home = HOME) {
     const abs = path.resolve(p.replace(/^~(?=\/|$)/, home));
     if (!abs.startsWith(home + path.sep)) return 'must be inside your home folder';
     const parts = path.relative(home, abs).split(path.sep);
-    if (r.as === 'files' && KEEP.includes(parts[0]) && parts.length < 2) return `would hand over all of ~/${parts[0]}; name a folder inside it`;
+    if (r.as === 'files' && keptTop(parts[0]) && parts.length < 2) return `would hand over all of ~/${keptTop(parts[0])}; name a folder inside it`;
     return null;
   }
   if (p.includes('/') || ['.', '.git'].includes(p)) return 'must be ~/… or a single folder name';
@@ -710,6 +728,10 @@ async function clearCache(p) {
       return (s.running || s.starting) && (inside(d, hit.dir) || inside(hit.dir, d));
     });
     if (svc) return { ok: false, msg: `Stop ${svc.name} first; deleting its cache while it runs can break it.` };
+  }
+  if (hit.dir) { // a project's cache: no link on the way (a cloned repo can ship ".next" as a link to ../.., making ".next/dev" ~/dev)
+    let real = null; try { real = fs.realpathSync(path.dirname(p)) === path.join(fs.realpathSync(hit.dir), path.relative(hit.dir, path.dirname(p))); } catch (e) { real = e.code === 'ENOENT'; } // gone: nothing to delete
+    if (!real) return { ok: false, msg: `${hit.kind} (${hit.project}) goes through a link to another folder, so DevMon won't delete it.` };
   }
   fs.rmSync(p, { recursive: true, force: true });
   cacheCache.t = 0;
@@ -2739,7 +2761,7 @@ module.exports = {
   historyExtras, explainView, whyAt, rangeHistory,
   recordPatterns, patternsView, patternsSummary, safePatterns, resetPatterns, reloadPatterns, applyLimit, saveProfile,
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
-  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
+  start, clearCache, saveConfig, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   afterLinkScan, trashLinkItem, _linkHooks,
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
