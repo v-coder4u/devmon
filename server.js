@@ -2583,7 +2583,8 @@ function checkForUpdate() {
 
 // ---------- http ----------
 function send(res, code, body, type = 'application/json') {
-  res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+  // nosniff: a page elsewhere can't run an answer as a script; frame-ancestors/DENY: nor frame the dashboard (clickjacking)
+  res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "frame-ancestors 'none'" });
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 function readBody(req) {
@@ -2595,6 +2596,12 @@ const server = http.createServer(async (req, res) => {
     // DNS-rebinding guard: a hostile site that points its own domain at 127.0.0.1 still sends its domain as Host.
     const host = String(req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
     if (!['localhost', '127.0.0.1', '::1'].includes(host)) return send(res, 403, { ok: false, msg: 'forbidden host' });
+    // Another site (or another localhost port, which is "same-site") can't read our answers, but its <img>/<script>/no-cors
+    // GETs still run: rerouting notifications (?client=bar), starting du scans or osascript. Browsers say who is asking;
+    // only following a link to the dashboard itself is let through. curl, the hooks and the menu bar send no Sec-Fetch-Site.
+    const fetchSite = req.headers['sec-fetch-site'];
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none' &&
+      !(req.method === 'GET' && url.pathname === '/' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document')) return send(res, 403, { ok: false, msg: 'forbidden: cross-site request' });
     if (req.method === 'GET') {
       if (url.pathname === '/') return send(res, 200, fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'), 'text/html; charset=utf-8');
       if (url.pathname === '/treemap.js') return send(res, 200, fs.readFileSync(path.join(__dirname, 'lib/treemap.js'), 'utf8'), 'text/javascript; charset=utf-8');
@@ -2737,5 +2744,5 @@ module.exports = {
   settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   startService, applyProfile, startPlan, restartService, _startHooks, resetAsked,
-  getConfig: () => config, setSnapshot: (s) => { snap = s; },
+  server, getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };
