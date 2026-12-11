@@ -2305,11 +2305,13 @@ function forAgent(agent, kind, d) {
 // the shell command in a hook's input: tool_input.command for Claude/Codex; Gemini's field isn't documented, so fall back to any text field
 function commandOf(body) {
   const ti = (body && body.tool_input) || {};
-  if (typeof ti.command === 'string') return ti.command;
-  if (typeof ti.cmd === 'string') return ti.cmd;
+  if (typeof ti.command === 'string' || Array.isArray(ti.command) || typeof ti.cmd === 'string') return shellLine(ti);
   return Object.values(ti).filter((v) => typeof v === 'string').join(' ');
 }
 const ESC = (n) => `\x1b[${n}m`;
+// a folder or server name as one short plain line: a name on disk can hold terminal codes (which the status line would
+// pass to the terminal) or new lines (which would read as instructions in the agent's context)
+const plain = (s, n = 60) => String(s ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
 function statusLineText(pid) {
   const s = snap; if (!s) return 'DevMon starting…';
   const lv = level(s), col = lv === 'ok' ? 32 : lv === 'warn' ? 33 : 31;
@@ -2320,7 +2322,7 @@ function statusLineText(pid) {
   if (me) out += `${ESC(2)} · this chat ${ESC(0)}${me.rss > 1.5 * GB ? ESC(31) : me.rss > GB ? ESC(33) : ''}${mbOrGb(me.rss)}${ESC(0)}${me.growth > 15 ? `${ESC(33)} ↑${Math.round(me.growth)}MB/min${ESC(0)}` : ''}`;
   if (s.claude.length > 1) out += `${ESC(2)} · ${s.claude.length} chats ${mbOrGb(s.claude.reduce((a, c) => a + c.rss, 0))}${ESC(0)}`;
   const run = [...s.services, ...s.detected].filter((x) => x.running);
-  if (run.length) out += `${ESC(2)} · ${run.map((x) => x.label).join('+')} ${mbOrGb(run.reduce((a, x) => a + x.rss, 0))}${ESC(0)}`;
+  if (run.length) out += `${ESC(2)} · ${run.map((x) => plain(x.label, 30)).join('+')} ${mbOrGb(run.reduce((a, x) => a + x.rss, 0))}${ESC(0)}`;
   return out;
 }
 const HEAVY = [
@@ -2354,8 +2356,8 @@ const HEAVY = [
 ];
 function suggestions(s, pid) {
   const out = [];
-  for (const x of [...s.services, ...s.detected].filter((v) => v.running)) out.push(`stop ${x.name} (${mbOrGb(x.rss)}) if not needed: curl -s -XPOST -H 'X-DevMon: 1' -H 'Content-Type: application/json' localhost:${PORT}/api/service/stop -d '{"id":"${x.id}"}'`);
-  for (const c of s.claude.filter((c) => c.pid !== pid && c.idleMin >= 20)) out.push(`ask the user to close the idle Claude session in ${short(c.cwd)} (${mbOrGb(c.rss)}, idle ${c.idleMin} min)`);
+  for (const x of [...s.services, ...s.detected].filter((v) => v.running)) out.push(`stop ${plain(x.name)} (${mbOrGb(x.rss)}) if not needed: curl -s -XPOST -H 'X-DevMon: 1' -H 'Content-Type: application/json' localhost:${PORT}/api/service/stop -d '{"id":"${String(x.id).replace(/[^\w.-]/g, '')}"}'`);
+  for (const c of s.claude.filter((c) => c.pid !== pid && c.idleMin >= 20)) out.push(`ask the user to close the idle Claude session in ${plain(short(c.cwd), 80)} (${mbOrGb(c.rss)}, idle ${c.idleMin} min)`);
   if (s.orphans.length) out.push(`stop ${s.orphans.length} leftover browser/test processes: curl -s -XPOST -H 'X-DevMon: 1' localhost:${PORT}/api/free-memory`);
   const browser = s.groups.filter((g) => BROWSERS.some(([, n]) => n === g.name)).sort((a, b) => b.rss - a.rss)[0];
   if (browser && browser.rss > 1.5 * GB) out.push(`ask the user to close ${browser.name} tabs (${browser.name} is using ${mbOrGb(browser.rss)})`);
@@ -2369,12 +2371,24 @@ function customHeavy() {
 // Security step 2: risky actions (lib/security/agent.js). Claude Code can ask the person; Codex, Gemini CLI and the
 // terminal can only refuse, so they are told to leave it to the person. DEVMON_FORCE=1 doesn't skip this: a tricked
 // agent would add it itself. Only the command or the path is kept, never a file's contents.
+// a shell tool's command line; Codex may send it as a list of words (["bash", "-lc", "…"])
+const shellLine = (ti) => (typeof ti.command === 'string' ? ti.command : Array.isArray(ti.command) ? ti.command.filter((x) => typeof x === 'string').join(' ') : typeof ti.cmd === 'string' ? ti.cmd : '');
+// where a path really leads (a project can hold a link to ~/.ssh/id_rsa), written with SEC_HOME as the home folder;
+// for a file that doesn't exist yet, where its folder leads
+function realInHome(p) {
+  const real = (x) => { try { return fs.realpathSync.native(x); } catch { return null; } };
+  const rh = real(SEC_HOME) || SEC_HOME;
+  const r = real(p) || (real(path.dirname(p)) && path.join(real(path.dirname(p)), path.basename(p)));
+  if (!r) return p;
+  return r === rh ? SEC_HOME : r.startsWith(rh + '/') ? SEC_HOME + r.slice(rh.length) : r;
+}
 function securityDecision(body, agent) {
   if (config.guardSecurity === false || !body || typeof body.tool_input !== 'object' || !body.tool_input) return null;
   const ti = body.tool_input, tool = body.tool_name, paths = AGENT_SEC.pathsOf(ti, tool);
   // only a shell tool's command is a command line; Codex puts apply_patch's whole patch in `command` too
-  const command = isShellTool(tool) ? (typeof ti.command === 'string' ? ti.command : typeof ti.cmd === 'string' ? ti.cmd : '') : '';
-  const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, home: SEC_HOME, port: PORT, stateDir: STATE_DIR, cwd: typeof body.cwd === 'string' ? body.cwd : null });
+  const command = isShellTool(tool) ? shellLine(ti) : '';
+  const search = /^(Grep|search_file_content)$/.test(tool || '') && typeof ti.pattern === 'string' ? ti.pattern : null;
+  const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, search, real: realInHome, home: SEC_HOME, port: PORT, stateDir: STATE_DIR, cwd: typeof body.cwd === 'string' ? body.cwd : null });
   if (!r) return null;
   const ask = agent === 'claude';
   const what = command ? 'this command' : `this ${READ_TOOLS.test(body.tool_name || '') ? 'read' : 'change'} of ${paths[0]}`;
