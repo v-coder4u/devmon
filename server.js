@@ -587,7 +587,9 @@ function notify(msg) {
 const PROTECTED = new Set([0, 1, process.pid]);
 async function kill(pid, force) {
   pid = +pid;
-  if (!pid || PROTECTED.has(pid)) return { ok: false, msg: 'That process is protected.' };
+  // one process only: 0 and negative pids signal whole process groups (-1: every process you own)
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 2 ** 31 - 1) return { ok: false, msg: 'Not a process id.' };
+  if (PROTECTED.has(pid)) return { ok: false, msg: 'That process is protected.' };
   recentKills.set(pid, Date.now());
   try { process.kill(pid, force ? 'SIGKILL' : 'SIGTERM'); return { ok: true, msg: `Sent ${force ? 'SIGKILL' : 'SIGTERM'} to ${pid}` }; }
   catch (e) { return { ok: false, msg: e.code === 'EPERM' ? 'Not your process (needs sudo).' : e.message }; }
@@ -1358,13 +1360,16 @@ let SECRETS_V = { view: null, running: null };
 const _secretHooks = { myEmail: async () => (await run('git', ['config', '--global', 'user.email'])).out.trim() };
 // git present? (on macOS without the Command Line Tools, /usr/bin/git is a stub that opens an install dialog)
 const defaultHasGit = async () => (process.platform !== 'darwin' || (await run('xcode-select', ['-p'])).ok) && (await run('git', ['--version'])).ok;
+// git inside a project under home: the project's own .git/config (an unpacked zip or template brings one) must not get
+// git to run a program, so the settings that do so for these commands are switched off
+const repoGit = (repo, args, timeout) => run('git', ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', '-C', repo, ...args], timeout);
 async function ownedRepo(repo, globalEmail) {
   // the project's own email counts too (set in the repo, or through includeIf for work folders)
-  const emails = [...new Set([globalEmail, (await run('git', ['-C', repo, 'config', 'user.email'])).out.trim()].filter(Boolean))];
+  const emails = [...new Set([globalEmail, (await repoGit(repo, ['config', 'user.email'])).out.trim()].filter(Boolean))];
   if (!emails.length) return true;
-  const any = await run('git', ['-C', repo, 'log', '-1', '--format=%H'], 30000);
+  const any = await repoGit(repo, ['log', '-1', '--format=%H'], 30000);
   if (!any.ok || !any.out.trim()) return true;
-  for (const e of emails) if ((await run('git', ['-C', repo, 'log', '-1', '--format=%H', '--fixed-strings', `--author=${e}`], 30000)).out.trim()) return true;
+  for (const e of emails) if ((await repoGit(repo, ['log', '-1', '--format=%H', '--fixed-strings', `--author=${e}`], 30000)).out.trim()) return true;
   return false;
 }
 // read a small regular file (never a pipe, socket or device, which could block forever)
@@ -1386,7 +1391,7 @@ function findRepos(root) {
   walk(root, 0);
   return out;
 }
-const gitList = async (repo, extra = []) => { const r = await run('git', ['-C', repo, 'ls-files', '-z', ...extra], 30000); return r.ok ? r.out.split('\0').filter(Boolean) : []; };
+const gitList = async (repo, extra = []) => { const r = await repoGit(repo, ['ls-files', '-z', ...extra], 30000); return r.ok ? r.out.split('\0').filter(Boolean) : []; };
 const keysOf = (fs_) => fs_.map(({ name, masked, line, rotate }) => ({ name, masked, line, rotate }));
 function secretItem(type, file, extra) {
   const detail = extra.keys ? extra.keys.map((k) => k.masked).join(',') : extra.mode != null ? extra.mode.toString(8) : '';
@@ -2763,7 +2768,7 @@ module.exports = {
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
   start, clearCache, saveConfig, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   afterLinkScan, trashLinkItem, _linkHooks,
-  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
+  kill, settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   startService, applyProfile, startPlan, restartService, _startHooks, resetAsked,
   server, getConfig: () => config, setSnapshot: (s) => { snap = s; },
