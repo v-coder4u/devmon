@@ -56,6 +56,26 @@ const PLACES = [{ id: 'home', name: 'Home folder', path: H, kind: 'home', total:
   { id: 'disk', name: "This Mac's disk", path: '/System/Volumes/Data', kind: 'disk', total: 494 * GB, avail: 103 * GB },
   { id: 'drive:' + DRIVE, name: 'Backup', path: DRIVE, kind: 'drive', total: 2000 * GB, avail: 1460 * GB }];
 // a made-up security scan: one of each level, a few that look fine, and one item already in quarantine
+// the file scanner: a quick scan that found a fake installer script and a fake Chrome in Downloads
+const FS_ENGINE = { version: '2026.12.12+3fa9c1d2', rules: 15, hashes: 1 };
+function demoFileScan() {
+  const t = Date.now() - 6 * MIN;
+  const found = [
+    { incident: 'inc-5d1e0a7c22b9', path: `${H}/Downloads/Install Player.command`, rule: 'Password_Prompt_Phishing', severity: 'high', confidence: 'medium', sha256: 'a3f1c9e07d6b52e48a1f0c3b9d27e6f5408b1c2d3e4f5a6b7c8d9e0f1a2b3c4d',
+      title: 'Shows a fake macOS password box (an AppleScript dialog with a hidden answer). Mac password stealers do this to get your login password.',
+      evidence: ['matched "display dialog" at byte 112', 'matched "hidden answer" at byte 171', 'matched "osascript" at byte 98'], falsePositives: 'admin scripts that ask for a password this way; rare' },
+    { incident: 'inc-8b40f3e1a6d7', path: `${H}/Downloads/Google Chrome.app`, rule: 'Impersonates_Known_App', severity: 'high', confidence: 'high', signature: 'not signed',
+      title: "Named like Google's app, but not signed by Google", evidence: ['the real Google Chrome.app is signed by team EQHXZ8M8AV (Google)', 'this one: not signed', 'downloaded by Safari on ' + new Date(t - 86400e3).toISOString().slice(0, 10)] },
+  ];
+  return { engine: FS_ENGINE, job: { id: '7c1d2e3f', kind: 'quick', roots: ['~/Downloads', '~/Desktop', '~/Library/LaunchAgents', '/Library/LaunchAgents', '/Library/LaunchDaemons', '/Users/Shared', '/tmp'], status: 'done',
+    startedAt: t, endedAt: t + 41000, files: 2318, scanned: 412, skipped: 1874, cached: 32, skippedDirs: 6, current: null, found, errors: [], errorCount: 0, rules: FS_ENGINE.version, notChecked: null } };
+}
+function demoIncidents() {
+  const f = demoFileScan().job.found.map((x, i) => ({ type: 'incident', id: x.incident, at: Date.now() - (6 + i) * MIN, category: x.rule === 'Impersonates_Known_App' ? 'application' : 'malware', severity: x.severity, confidence: x.confidence, title: x.title, path: x.path, rule: x.rule, evidence: x.evidence, status: 'open', history: [], source: 'file-scan' }));
+  const g = { type: 'incident', id: 'inc-0a9b8c7d6e5f', at: Date.now() - 26 * 3600e3, category: 'agent', severity: 'high', confidence: 'medium', title: 'Reading your SSH private key', rule: 'secrets', evidence: ['Claude tried: cat ~/.ssh/id_ed25519'], status: 'reviewed', history: [{ at: Date.now() - 25 * 3600e3, status: 'reviewed' }], source: 'agent-guard', action: 'asked you first' };
+  const items = [...f, g];
+  return { items, total: items.length, open: items.filter((i) => i.status === 'open').length, chain: { ok: true, entries: items.length + 1 } };
+}
 function demoSecurity() {
   const A = `${H}/Library/LaunchAgents`, day = 86400000;
   const it = (o) => ({ system: false, canQuarantine: true, trusted: false, fix: null, reasons: [], level: null, shortFile: o.file.replace(H, '~'), ...o });
@@ -275,7 +295,9 @@ http.createServer((req, res) => {
   if (url.pathname === '/api/stats') return send(200, stats());
   if (url.pathname === '/treemap.js') return send(200, fs.readFileSync(path.join(__dirname, '..', '..', 'lib', 'treemap.js'), 'utf8'), 'text/javascript; charset=utf-8');
   if (url.pathname === '/api/disk-map/places') return send(200, PLACES);
-  if (url.pathname === '/api/security') return send(200, demoSecurity());
+  if (url.pathname === '/api/security') return send(200, { ...demoSecurity(), files: demoFileScan(), incidents: (({ open, total, chain }) => ({ open, total, chainOk: chain.ok }))(demoIncidents()) });
+  if (url.pathname === '/api/security/scan-files') return send(200, demoFileScan());
+  if (url.pathname === '/api/security/incidents') return send(200, demoIncidents());
   if (url.pathname === '/api/packages') {
     const P = (label, size, days, manager, extra = {}) => ({ dir: `${H}/${label.slice(2)}`, path: `${H}/${label.slice(2)}/node_modules`, label, size, idleDays: days, lastUsed: Date.now() - days * 86400e3, manager, locks: manager ? [{ npm: 'package-lock.json', pnpm: 'pnpm-lock.yaml', yarn: 'yarn.lock' }[manager]] : [], restore: { npm: 'npm ci', pnpm: 'pnpm install', yarn: 'yarn install' }[manager] || 'npm install', restoreIn: null, hint: manager === 'npm' ? 'If npm ci says the lockfile is out of sync with package.json, run npm install instead.' : '', twoLocks: false, blocked: null, ...extra });
     const projects = [P('~/code/shop/web', 820 * MB, 0, 'npm', { blocked: 'Stop the dev server in ~/code/shop/web first; deleting its files while it runs can break it.' }), P('~/code/old-landing', 610 * MB, 210, 'npm'), P('~/code/shop/admin', 540 * MB, 3, 'pnpm'), P('~/Downloads/react-course', 470 * MB, 1300, 'npm', { twoLocks: true, locks: ['package-lock.json', 'yarn.lock'] }), P('~/code/blog', 260 * MB, 120, 'yarn')];
