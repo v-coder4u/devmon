@@ -12,11 +12,14 @@ const mac = process.platform === 'darwin' || process.platform === 'linux'; // De
 const freePort = () => new Promise((res) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = [];
+// a real DevMon locks its API (lib/auth.js): these tests send its key, read from the server's own settings folder
+const KEY = {};
+const keyFor = (port) => (KEY[port] ? { 'X-DevMon-Token': KEY[port] } : {});
 async function startServer(script, env) {
   const child = spawn(process.execPath, [script], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
   for (let i = 0; i < 100; i++) {
-    try { await fetch(`http://127.0.0.1:${env.PORT}/`); return child; } catch { await sleep(100); }
+    try { await fetch(`http://127.0.0.1:${env.PORT}/`); if (env.DEVMON_HOME) { try { KEY[env.PORT] = fs.readFileSync(path.join(env.DEVMON_HOME, 'token'), 'utf8').trim(); } catch {} } return child; } catch { await sleep(100); }
   }
   throw new Error(`${script} did not start`);
 }
@@ -24,12 +27,12 @@ test.after(() => { for (const c of children) c.kill(); });
 
 // fetch() drops a custom Host header, so the DNS-rebinding test uses the http module directly
 const rawStatus = (port, p, method, headers) => new Promise((res, rej) => {
-  const r = require('http').request({ host: '127.0.0.1', port, path: p, method, headers }, (x) => { x.resume(); res(x.statusCode); });
+  const r = require('http').request({ host: '127.0.0.1', port, path: p, method, headers: { ...keyFor(port), ...headers } }, (x) => { x.resume(); res(x.statusCode); });
   r.on('error', rej); r.end(method === 'POST' ? '{}' : undefined);
 });
-const get = (port, p, headers) => fetch(`http://127.0.0.1:${port}${p}`, { headers });
+const get = (port, p, headers) => fetch(`http://127.0.0.1:${port}${p}`, { headers: { ...keyFor(port), ...headers } });
 const post = (port, p, body, headers = { 'X-DevMon': '1' }) =>
-  fetch(`http://127.0.0.1:${port}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body || {}) });
+  fetch(`http://127.0.0.1:${port}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...keyFor(port), ...headers }, body: JSON.stringify(body || {}) });
 
 test('the page script parses', () => {
   const html = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
@@ -184,6 +187,6 @@ test('leftover: a restarted copy waits for the old one to let go of the port', {
     CLAUDE_SETTINGS: path.join(home, 'claude.json'), CODEX_HOOKS: path.join(home, 'codex.json'), GEMINI_SETTINGS: path.join(home, 'gemini.json') }, stdio: 'ignore' });
   children.push(child);
   let up = false;
-  for (let i = 0; i < 60 && !up; i++) { await sleep(100); try { up = (await fetch(`http://127.0.0.1:${port}/api/stats`, { signal: AbortSignal.timeout(500) })).ok; } catch {} }
+  for (let i = 0; i < 60 && !up; i++) { await sleep(100); try { up = (await fetch(`http://127.0.0.1:${port}/api/stats`, { signal: AbortSignal.timeout(500), headers: { 'X-DevMon-Token': fs.readFileSync(path.join(home, 'token'), 'utf8').trim() } })).ok; } catch {} }
   assert.equal(child.exitCode, null, 'still running'); assert.ok(up, 'answers once the port is free');
 });

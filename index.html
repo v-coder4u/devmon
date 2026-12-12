@@ -164,7 +164,7 @@
   .scroll{max-height:520px;overflow:auto}
   *{scrollbar-width:thin;scrollbar-color:var(--line) transparent}
   ::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:var(--line);border-radius:10px;border:3px solid transparent;background-clip:padding-box}::-webkit-scrollbar-thumb:hover{background-color:var(--muted-fill)}
-  input[type=search],input[type=number]{background:color-mix(in srgb,var(--inset) 70%,var(--card));border:1px solid var(--line);color:var(--tx);border-radius:var(--r-sm);padding:0 10px;height:30px;font:inherit;font-size:12.5px;transition:border-color .12s,box-shadow .12s}
+  input[type=search],input[type=number],input[type=password]{background:color-mix(in srgb,var(--inset) 70%,var(--card));border:1px solid var(--line);color:var(--tx);border-radius:var(--r-sm);padding:0 10px;height:30px;font:inherit;font-size:12.5px;transition:border-color .12s,box-shadow .12s}
   input[type=number]{font-family:var(--mono);font-variant-numeric:tabular-nums}
   input:focus,select:focus,textarea:focus{outline:none;border-color:var(--acc);box-shadow:0 0 0 3px color-mix(in srgb,var(--acc) 22%,transparent)}
   select{background:color-mix(in srgb,var(--inset) 70%,var(--card));color:var(--tx);border:1px solid var(--line);border-radius:var(--r-sm);height:30px;padding:0 8px;font:inherit;font-size:12.5px}
@@ -280,6 +280,10 @@
   .lay .pin{color:var(--mut);font-size:12px}
   @media (max-width:600px){.lay li{flex-wrap:wrap}.lay .nm{flex-basis:calc(100% - 40px)}}
   .modal{position:fixed;inset:0;background:var(--scrim);display:none;align-items:center;justify-content:center;z-index:20}
+  .lockscreen{position:fixed;inset:0;background:var(--scrim);display:flex;align-items:center;justify-content:center;z-index:50;-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+  .lock-box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:22px 24px;max-width:480px;width:calc(100% - 32px)}
+  .lock-box h2{margin:0 0 10px;font-size:17px}.lock-box p{margin:0 0 12px;line-height:1.5}
+  .lock-form{display:flex;gap:8px;margin:4px 0 8px}.lock-form input{flex:1;min-width:0}
   .modal.on{display:flex}
   .modal .card{width:min(820px,92vw);max-height:86vh;overflow:auto;border-radius:16px;box-shadow:0 24px 64px -12px color-mix(in srgb,#000 55%,transparent)}
   .modal{-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
@@ -563,6 +567,37 @@
 
 <script src="/treemap.js"></script>
 <script>
+// ---------- only you can open DevMon (lib/auth.js) ----------
+// devmon and the menu bar open the page with a one-time code (#login=…), traded here for a private cookie, then wiped
+// from the address. Without the cookie the API answers 401 and the page shows how to get in, or takes the pasted key.
+const LOGIN = /^#login=([0-9a-f]{32})$/.exec(location.hash);
+if (LOGIN) history.replaceState(null, '', location.pathname + location.search);
+const rawFetch = window.fetch.bind(window);
+const session = (body) => rawFetch('/api/session', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify(body) });
+const UNLOCKING = LOGIN ? session({ code: LOGIN[1] }).catch(() => {}) : Promise.resolve();
+let LOCKED_SHOWN = false;
+// a locked answer goes no further: nothing tries to draw it as data, and the lock screen says what to do
+window.fetch = async (u, o) => { await UNLOCKING; const r = await rawFetch(u, o); if (r.status === 401) { showLocked(); return new Promise(() => {}); } return r; };
+// a sign-in link opened where the page already is only changes the #: use the code and start afresh
+addEventListener('hashchange', () => { const m = /^#login=([0-9a-f]{32})$/.exec(location.hash); if (!m) return; history.replaceState(null, '', location.pathname + location.search); session({ code: m[1] }).finally(() => location.reload()); });
+function showLocked() {
+  if (LOCKED_SHOWN) return; LOCKED_SHOWN = true;
+  const d = document.createElement('div');
+  d.className = 'lockscreen';
+  d.innerHTML = `<div class="lock-box" role="dialog" aria-modal="true" aria-labelledby="lockTitle">
+    <h2 id="lockTitle">DevMon is locked</h2>
+    <p>Only the account that runs DevMon can open it. Click <b>Open DevMon</b> in the menu bar, or run <code>devmon</code> in a terminal: this browser is then let in for a year.</p>
+    <p class="sub">Or paste DevMon's key, from the file <code>token</code> in its settings folder (usually <code>~/.devmon/token</code>):</p>
+    <form class="lock-form"><input id="lockKey" type="password" autocomplete="off" spellcheck="false" placeholder="64-character key" aria-label="DevMon's key"><button class="primary">Unlock</button></form>
+    <div id="lockMsg" class="sub" role="status"></div></div>`;
+  document.body.appendChild(d);
+  d.querySelector('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const r = await session({ token: $('lockKey').value.trim() }), j = await r.json().catch(() => ({}));
+    if (r.ok) location.reload(); else $('lockMsg').textContent = j.msg || "That didn't work.";
+  });
+  $('lockKey').focus();
+}
 const $ = (id) => document.getElementById(id);
 const cssVar = (n) => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 // theme: auto (follow the system) → light → dark, remembered in this browser

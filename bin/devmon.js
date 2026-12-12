@@ -61,16 +61,23 @@ function persistentApp() {
 }
 
 // ---------- devmon status / devmon guard: the dashboard's data for terminals, scripts and any tool without hooks ----------
+// every call is signed with DevMon's key and its answer checked for DevMon's proof (lib/auth.js), so a program that took
+// the port while DevMon was down can't answer for it
+const call = require(path.join(APP, 'lib', 'auth.js')).client(STATE, PORT);
 const api = async (p, body) => {
-  const r = await fetch(`http://127.0.0.1:${PORT}${p}`, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify(body) });
+  const r = await call(p, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify(body) });
+  if (r.status === 401) { const e = new Error('locked'); e.code = 'locked'; throw e; }
   const t = await r.text();
   return t ? JSON.parse(t) : null;
 };
+const why = (e) => (e.code === 'not-devmon' ? `Something other than DevMon is answering on port ${PORT}. Find it with: lsof -nP -iTCP:${PORT} -sTCP:LISTEN`
+  : e.code === 'locked' ? `DevMon refused this terminal's key (${path.join(STATE, 'token')}). Was it started with another DEVMON_HOME? Restart it.`
+  : `DevMon isn't running (${URL}). Start it with: devmon`);
 const size = (b) => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(1) + ' GB' : Math.round(b / 2 ** 20) + ' MB';
 
 async function status(json) {
   let s;
-  try { s = await api('/api/stats'); } catch { console.error(`DevMon isn't running (${URL}). Start it with: devmon`); process.exit(1); }
+  try { s = await api('/api/stats'); } catch (e) { console.error(why(e)); process.exit(1); }
   const th = s.thresholds, f = s.forecast || {}, m = s.mem;
   const lvl = m.freePct < th.criticalFreePct || (f.minutesLeft != null && f.minutesLeft < th.criticalMinutes) ? 'critical'
     : m.freePct < th.warnFreePct || (f.minutesLeft != null && f.minutesLeft < th.warnMinutes) ? 'tight' : 'ok';
@@ -98,7 +105,7 @@ async function guard(args) {
   const command = argv.join(' ');
   if (!opts.includes('--force')) {
     let d = null;
-    try { d = await api('/api/claude/pretool?agent=cli', { tool_input: { command } }); } catch { /* DevMon not running: don't block */ }
+    try { d = await api('/api/claude/pretool?agent=cli', { tool_input: { command } }); } catch { /* DevMon not running, or not really DevMon: don't block */ }
     const reason = d && d.hookSpecificOutput && d.hookSpecificOutput.permissionDecision === 'deny' && d.hookSpecificOutput.permissionDecisionReason;
     if (reason) { console.error(reason); process.exit(2); }
   }
@@ -118,7 +125,7 @@ const SEV_ORDER = ['critical', 'high', 'medium', 'low', 'info'];
 async function security(args) {
   const [sub, ...rest] = args, json = rest.includes('--json');
   const usage = (msg) => { if (msg) console.error(msg); console.error('Usage: devmon security status | scan (--file PATH | --folder PATH | --downloads | --apps | --quick | --full) [--json] | incidents [--all] [--json] | incident ID ACTION [reason] | quarantine list | quarantine add INCIDENT | quarantine restore ID'); process.exit(2); };
-  let ping; try { ping = await api('/api/security/scan-files'); } catch { console.error(`DevMon isn't running (${URL}). Start it with: devmon`); process.exit(2); }
+  let ping; try { ping = await api('/api/security/scan-files'); } catch (e) { console.error(why(e)); process.exit(2); }
   if (sub === 'scan') {
     const flags = { '--file': 'file', '--folder': 'folder', '--downloads': 'downloads', '--apps': 'apps', '--quick': 'quick', '--full': 'full' };
     const flag = rest.find((a) => flags[a]); if (!flag) usage('Say what to scan.');
@@ -205,8 +212,11 @@ async function main() {
         spawn(process.execPath, [path.join(APP, 'server.js')], { detached: true, stdio: ['ignore', out, out] }).unref();
         for (let i = 0; i < 30 && !(await listening()); i++) await new Promise((r) => setTimeout(r, 200));
       }
+      // a one-time code signs this browser in (the key itself never goes in a URL or a process list)
+      let link = URL;
+      try { const c = await api('/api/login-code', {}); if (c && c.code) link = `${URL}/#login=${c.code}`; } catch (e) { if (e.code === 'not-devmon') { console.error(why(e)); process.exit(1); } }
       console.log(`DevMon → ${URL}`);
-      spawn(LINUX ? 'xdg-open' : 'open', [URL], { stdio: 'ignore' }).on('error', () => {});
+      spawn(LINUX ? 'xdg-open' : 'open', [link], { stdio: 'ignore' }).on('error', () => {});
       break;
     }
     case 'run': require(path.join(APP, 'server.js')).start(); break;

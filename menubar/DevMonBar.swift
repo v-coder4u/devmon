@@ -1,6 +1,8 @@
 // DevMon menu-bar icon: shows memory % in colour, polls DevMon's /api/stats every 5 s.
 // Build: ./install.sh (compiles with swiftc, no Xcode project needed)
 import Cocoa
+import CryptoKit
+import Security
 import UserNotifications
 
 // DevMon's settings folder comes as the first argument (install.sh passes it); the port is read from its config.json
@@ -11,6 +13,30 @@ var base: String {
        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
        let p = json["port"] as? Int { return "http://localhost:\(p)" }
     return "http://localhost:7777"
+}
+
+// DevMon only answers its owner (lib/auth.js): every request is signed with the token in the settings folder, and an
+// answer counts only when it carries DevMon's proof, so a program that took the port while DevMon was down is ignored.
+func devmonKey() -> String? {
+    guard let s = try? String(contentsOfFile: stateDir + "/token", encoding: .utf8) else { return nil }
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    return t.count == 64 ? t : nil
+}
+func hmacHex(_ key: String, _ msg: String) -> String {
+    HMAC<SHA256>.authenticationCode(for: Data(msg.utf8), using: SymmetricKey(data: Data(key.utf8))).map { String(format: "%02x", $0) }.joined()
+}
+func signed(_ path: String, _ method: String = "GET") -> (URLRequest, String?) {
+    var req = URLRequest(url: URL(string: base + path)!); req.httpMethod = method
+    guard let key = devmonKey() else { return (req, nil) }
+    var b = [UInt8](repeating: 0, count: 16)
+    guard SecRandomCopyBytes(kSecRandomDefault, b.count, &b) == errSecSuccess else { return (req, nil) }
+    let ts = Int(Date().timeIntervalSince1970), n = b.map { String(format: "%02x", $0) }.joined()
+    req.setValue("v1.\(ts).\(n).\(hmacHex(key, "\(ts).\(n).\(method).\(path)"))", forHTTPHeaderField: "X-DevMon-Auth")
+    return (req, n)
+}
+func proven(_ resp: URLResponse?, _ nonce: String?) -> Bool {
+    guard let n = nonce, let key = devmonKey(), let h = resp as? HTTPURLResponse, let p = h.value(forHTTPHeaderField: "X-DevMon-Proof") else { return false }
+    return p == hmacHex(key, "proof.\(n)")
 }
 
 final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
@@ -45,9 +71,9 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     func fmt(_ b: Double) -> String { b >= 1073741824 ? String(format: "%.1f GB", b / 1073741824) : String(format: "%.0f MB", b / 1048576) }
 
     func refresh() {
-        guard let url = URL(string: base + "/api/stats?client=bar&notify=\(notifyState)") else { return }
-        URLSession.shared.dataTask(with: url) { data, _, _ in
-            let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let (req, nonce) = signed("/api/stats?client=bar&notify=\(notifyState)")
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let json = proven(resp, nonce) ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } : nil
             DispatchQueue.main.async { self.render(json) }
         }.resume()
     }
@@ -156,21 +182,30 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         post("/api/profile", body: ["id": id])
     }
     func post(_ path: String, body: [String: Any]) {
-        var req = URLRequest(url: URL(string: base + path)!)
-        req.httpMethod = "POST"; req.setValue("1", forHTTPHeaderField: "X-DevMon"); req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var (req, nonce) = signed(path, "POST")
+        req.setValue("1", forHTTPHeaderField: "X-DevMon"); req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            let msg = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["msg"] as? String ?? "Done"
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let msg = !proven(resp, nonce) ? "DevMon didn't answer (or something else is on its port)." : data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["msg"] as? String ?? "Done"
             DispatchQueue.main.async { let a = NSAlert(); a.messageText = "DevMon"; a.informativeText = msg; a.runModal(); self.refresh() }
         }.resume()
     }
-    @objc func openPage() { NSWorkspace.shared.open(URL(string: base)!) }
+    // a one-time code signs the browser in; the key itself never goes into a URL
+    @objc func openPage() {
+        var (req, nonce) = signed("/api/login-code", "POST")
+        req.setValue("1", forHTTPHeaderField: "X-DevMon"); req.setValue("application/json", forHTTPHeaderField: "Content-Type"); req.httpBody = "{}".data(using: .utf8)
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let code = proven(resp, nonce) ? data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["code"] as? String : nil
+            let link = code.map { base + "/#login=" + $0 } ?? base
+            DispatchQueue.main.async { NSWorkspace.shared.open(URL(string: link)!) }
+        }.resume()
+    }
     @objc func quit() { NSApp.terminate(nil) }
     @objc func freeMemory() {
-        var req = URLRequest(url: URL(string: base + "/api/free-memory")!)
-        req.httpMethod = "POST"; req.setValue("1", forHTTPHeaderField: "X-DevMon")
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            let msg = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["msg"] as? String ?? "Done"
+        var (req, nonce) = signed("/api/free-memory", "POST")
+        req.setValue("1", forHTTPHeaderField: "X-DevMon")
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let msg = !proven(resp, nonce) ? "DevMon didn't answer (or something else is on its port)." : data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["msg"] as? String ?? "Done"
             DispatchQueue.main.async {
                 let a = NSAlert(); a.messageText = "DevMon"; a.informativeText = msg; a.runModal()
                 self.refresh()

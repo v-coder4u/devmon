@@ -27,6 +27,9 @@ fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
 const lockDir = (d) => { try { fs.mkdirSync(d, { recursive: true, mode: 0o700 }); if (fs.statSync(d).mode & 0o077) fs.chmodSync(d, 0o700); } catch {} };
 if (STATE_DIR !== __dirname) lockDir(STATE_DIR);
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
+// Only you may talk to DevMon (lib/auth.js): the token and the hook key live here, private to you
+const AUTH = require('./lib/auth.js');
+const KEYS = AUTH.ensureKeys(STATE_DIR);
 const LOG_DIR = path.join(STATE_DIR, 'logs');
 lockDir(LOG_DIR);
 // Optional folder holding your projects: only used to look for .next caches. Without it, DevMon scans the folders of your dev servers.
@@ -2979,6 +2982,45 @@ function checkForUpdate() {
 }
 
 // ---------- http ----------
+// ---------- who may ask (lib/auth.js) ----------
+// Every route but the page shell needs proof that the caller is you: a request signed with the token or (for the three
+// hook routes only) the hook key, the raw token, or the browser cookie. Signed requests get a proof in the answer.
+const OPEN_ROUTES = new Set(['GET /', 'GET /treemap.js', 'GET /favicon.ico', 'POST /api/session']);
+const HOOK_ROUTES = new Set(['GET /api/claude/statusline', 'POST /api/claude/pretool', 'POST /api/claude/prompt']);
+const AUTHS = { nonces: new Map(), codes: new Map(), fails: [] };
+const cookieOf = (req, name) => { for (const part of String(req.headers.cookie || '').split(';')) { const i = part.indexOf('='); if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim(); } return null; };
+function authOf(req, route) {
+  const sig = req.headers['x-devmon-auth'], now = Date.now();
+  if (sig) {
+    const nonce = AUTH.nonceOf(sig);
+    if (AUTH.verify(KEYS.token, sig, req.method, req.url, now, AUTHS.nonces)) return { proof: AUTH.proof(KEYS.token, nonce) };
+    if (HOOK_ROUTES.has(route) && AUTH.verify(KEYS.hookKey, sig, req.method, req.url, now, AUTHS.nonces)) return { proof: AUTH.proof(KEYS.hookKey, nonce) };
+    return null;
+  }
+  if (req.headers['x-devmon-token']) return AUTH.equal(String(req.headers['x-devmon-token']), KEYS.token) ? {} : null;
+  const c = cookieOf(req, AUTH.cookieName(PORT));
+  return c && AUTH.equal(c, AUTH.browserCookie(KEYS.token, PORT)) ? {} : null;
+}
+const LOCKED = { ok: false, locked: true, msg: "DevMon is locked: only its owner can use it. Open it from the menu bar or run devmon in a terminal." };
+// a browser signs in with a one-time code from an opener (devmon, the menu bar) or the pasted token; 10 misses a minute and it waits
+function sessionLogin(res, b) {
+  const now = Date.now();
+  AUTHS.fails = AUTHS.fails.filter((t) => now - t < 60_000);
+  if (AUTHS.fails.length >= 10) return send(res, 429, { ok: false, msg: 'Too many tries. Wait a minute.' });
+  for (const [c, t] of AUTHS.codes) if (now - t > 60_000) AUTHS.codes.delete(c);
+  const code = typeof b.code === 'string' ? b.code : '', token = typeof b.token === 'string' ? b.token.trim() : '';
+  const ok = (code && AUTHS.codes.has(code) && AUTHS.codes.delete(code)) || (token && AUTH.equal(token, KEYS.token));
+  if (!ok) { AUTHS.fails.push(now); return send(res, 401, { ok: false, msg: code ? 'That link has expired. Open DevMon again.' : "That isn't DevMon's key." }); }
+  res.setHeader('Set-Cookie', `${AUTH.cookieName(PORT)}=${AUTH.browserCookie(KEYS.token, PORT)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000`);
+  return send(res, 200, { ok: true, msg: 'Unlocked.' });
+}
+function loginCode() {
+  const code = crypto.randomBytes(16).toString('hex');
+  AUTHS.codes.set(code, Date.now());
+  if (AUTHS.codes.size > 100) AUTHS.codes.delete(AUTHS.codes.keys().next().value);
+  return { ok: true, code };
+}
+
 function send(res, code, body, type = 'application/json') {
   // nosniff: a page elsewhere can't run an answer as a script; frame-ancestors/DENY: nor frame the dashboard (clickjacking)
   res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "frame-ancestors 'none'" });
@@ -2999,6 +3041,12 @@ const server = http.createServer(async (req, res) => {
     const fetchSite = req.headers['sec-fetch-site'];
     if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none' &&
       !(req.method === 'GET' && url.pathname === '/' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document')) return send(res, 403, { ok: false, msg: 'forbidden: cross-site request' });
+    const route = `${req.method} ${url.pathname}`;
+    if (!OPEN_ROUTES.has(route)) {
+      const who = authOf(req, route);
+      if (!who) return send(res, 401, LOCKED);
+      if (who.proof) res.setHeader('X-DevMon-Proof', who.proof);
+    }
     if (req.method === 'GET') {
       if (url.pathname === '/') return send(res, 200, fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'), 'text/html; charset=utf-8');
       if (url.pathname === '/treemap.js') return send(res, 200, fs.readFileSync(path.join(__dirname, 'lib/treemap.js'), 'utf8'), 'text/javascript; charset=utf-8');
@@ -3054,6 +3102,8 @@ const server = http.createServer(async (req, res) => {
       // Custom header => cross-origin requests need a preflight we never answer. Blocks other websites.
       if (req.headers['x-devmon'] !== '1') return send(res, 403, { ok: false, msg: 'forbidden' });
       const b = await readBody(req);
+      if (url.pathname === '/api/session') return sessionLogin(res, b);
+      if (url.pathname === '/api/login-code') return send(res, 200, loginCode());
       if (url.pathname === '/api/claude/pretool') { HOOK_CALLS.pretool++; HOOK_CALLS.lastPretool = Date.now(); const ag = url.searchParams.get('agent') || 'claude'; return send(res, 200, forAgent(ag, 'guard', preToolDecision(b, +url.searchParams.get('pid'), ag)), 'application/json'); }
       if (url.pathname === '/api/claude/prompt') { HOOK_CALLS.prompt++; HOOK_CALLS.lastPrompt = Date.now(); const ag = url.searchParams.get('agent') || 'claude'; return send(res, 200, forAgent(ag, 'prompt', promptContext(+url.searchParams.get('pid'))), 'application/json'); }
       const routes = {
@@ -3150,5 +3200,6 @@ module.exports = {
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   startService, applyProfile, startPlan, restartService, _startHooks, resetAsked,
   startFileScan, waitFileScan, cancelFileScan, fileScanView, incidentsView, incidentAction, quarantineFile, trashScanItem, forgetScanCache, _scanHooks, scanRoots,
+  _authReset: () => { AUTHS.fails = []; AUTHS.codes.clear(); }, KEYS,
   server, getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

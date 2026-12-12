@@ -41,9 +41,10 @@ test('following a link to the dashboard from another site still opens it', async
 });
 
 test('the page itself, typed URLs and non-browser clients still work', async () => {
-  assert.equal((await req('/api/stats', site('same-origin', 'empty', 'cors'))).statusCode, 200);
-  assert.equal((await req('/api/config', site('none', 'document', 'navigate'))).statusCode, 200);
-  assert.equal((await req('/api/stats?client=bar&notify=granted')).statusCode, 200); // menu bar, curl, hooks: no Sec-Fetch headers
+  const key = { 'X-DevMon-Token': S.KEYS.token }; // past the origin checks, the API also wants DevMon's key (test/http-auth.test.js)
+  assert.equal((await req('/api/stats', { ...site('same-origin', 'empty', 'cors'), ...key })).statusCode, 200);
+  assert.equal((await req('/api/config', { ...site('none', 'document', 'navigate'), ...key })).statusCode, 200);
+  assert.equal((await req('/api/stats?client=bar&notify=granted', key)).statusCode, 200); // menu bar, curl, hooks: no Sec-Fetch headers
   assert.equal((await req('/treemap.js', site('same-origin', 'script'))).statusCode, 200);
 });
 
