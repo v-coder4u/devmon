@@ -1,0 +1,7 @@
+{
+  "version": "2026.12.12",
+  "note": "SHA-256 values of known bad files. Only public, verifiable entries. Real malware hashes come with signed updates (security roadmap, Phase 5).",
+  "entries": [
+    { "sha256": "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f", "name": "EICAR test file", "severity": "high", "source": "eicar.org" }
+  ]
+}

@@ -204,7 +204,11 @@
   .sec-h{font-size:14px;font-weight:600;color:var(--tx);margin:16px 0 4px}.sec-h:first-child{margin-top:4px}
   .sec-item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:4px 12px;align-items:start;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--row)}
   .sec-lv{font:600 11px ui-monospace,"SF Mono",Menlo,monospace;padding:2px 8px;border-radius:999px;margin-top:2px;border:1px solid currentColor}
-  .sec-lv.high{color:var(--bad)}.sec-lv.medium{color:var(--warn)}.sec-lv.low{color:var(--mut)}
+  .sec-lv.high,.sec-lv.critical{color:var(--bad)}.sec-lv.medium{color:var(--warn)}.sec-lv.low,.sec-lv.info{color:var(--mut)}
+  .fs-bar{display:flex;gap:8px;flex-wrap:wrap;margin:2px 0 10px}
+  .fs-prog{height:4px;border-radius:2px;background:var(--inset);overflow:hidden;margin:8px 0 4px}.fs-prog i{display:block;height:100%;width:30%;background:var(--acc);animation:fsSlide 1.4s ease-in-out infinite}
+  @keyframes fsSlide{0%{margin-left:-30%}100%{margin-left:100%}}@media (prefers-reduced-motion:reduce){.fs-prog i{animation:none;width:100%;opacity:.5}}
+  #fileScan details{margin-top:12px}#fileScan summary{cursor:pointer;color:var(--soft-tx)}
   .sec-item b{color:var(--tx);font-weight:600;word-break:break-word}.sec-item .sub{word-break:break-all}
   .sec-cmd{font:12px ui-monospace,"SF Mono",Menlo,monospace;color:var(--soft-tx);word-break:break-all;margin-top:2px}
   .sec-why{margin:4px 0 0;padding-left:16px;font-size:13px;color:var(--soft-tx)}
@@ -510,6 +514,13 @@
   <section class="card c12" id="sec-security" data-fold="security">
     <h2>Security <span class="sp"></span><span class="sub" id="secSum" style="text-transform:none;letter-spacing:0"></span><button onclick="badLink()">I clicked a bad link</button><button onclick="secScan()">Scan</button></h2>
     <div id="security" class="sub">Checks everything set to start on its own (launch agents, scheduled jobs, shell startup files), every program running right now, and what a bad link usually leaves (browser extensions, notification permissions, downloads, commands you were talked into running, proxy, DNS and profiles), and flags what looks like something an attacker left behind. Nothing changes until you choose to, and nothing is ever deleted: "Disable" moves a startup item to a quarantine you can restore from. Click Scan.</div>
+  </section>
+  </div>
+  <div class="blk" data-blk="filescan">
+  <section class="card c12" id="sec-files" data-fold="filescan">
+    <h2>Scan files <span class="sp"></span><span class="sub" id="fsSum" style="text-transform:none;letter-spacing:0"></span></h2>
+    <div class="fs-bar"><button class="primary" onclick="fileScan('quick')" title="Downloads, Desktop, startup folders and temporary folders: where malware usually lands">Quick scan</button><button onclick="fileScan('downloads')">Downloads</button><button onclick="fileScan('apps')">Applications</button><button onclick="fileScan('full')" title="Your home folder and the apps and startup folders outside it. Can take a while.">Full scan</button><button onclick="fileScan('path')">A folder or file…</button></div>
+    <div id="fileScan" class="sub">Looks inside files for known malware, fake installers and apps, password-stealing scripts and booby-trapped archives. Nothing is run, changed or deleted until you choose to; Quarantine moves a file somewhere it can't run, and Restore puts it back.</div>
   </section>
   </div>
 </div>
@@ -976,7 +987,76 @@ async function loadSecurity() {
     ${fine.length ? `<details><summary>Looks fine (${fine.length})</summary><div class="sec-fine">${fine.map((i) => `<div>${esc(i.label)} <span class="sub">· ${esc(SEC_KIND[i.kind] || i.kind)}</span></div><div class="sub">${who(i)}</div>`).join('')}</div></details>` : ''}
     ${progHtml}
     ${secretsHtml}
-    ${v.idle ? '' : `<div class="sub" style="margin-top:10px">Checked ${ago(v.scannedAt)}. Login items in System Settings → General → Login Items aren't checked yet. This is not an antivirus: macOS's own protection (XProtect) still does that.</div>`}`;
+    ${v.idle ? '' : `<div class="sub" style="margin-top:10px">Checked ${ago(v.scannedAt)}. Login items in System Settings → General → Login Items aren't checked yet. Files themselves are checked in "Scan files" below; macOS's own malware check (XProtect) runs too.</div>`}`;
+}
+
+// ---------- security: scanning files ----------
+let FS_TIMER = null;
+const FS_KIND = { file: 'a file', folder: 'a folder', downloads: 'Downloads', apps: 'Applications', quick: 'quick scan', full: 'full scan' };
+async function loadFileScan() {
+  const [v, inc] = await Promise.all([fetch('/api/security/scan-files').then((r) => r.json()), fetch('/api/security/incidents').then((r) => r.json())]);
+  drawFileScan(v, inc);
+  clearTimeout(FS_TIMER);
+  if (v.job?.status === 'running') FS_TIMER = setTimeout(() => loadFileScan().catch(() => {}), 800);
+}
+async function fileScan(kind) {
+  let p;
+  if (kind === 'path') {
+    p = prompt('The full path of a folder or file to scan (~ works for your home folder):', '~/Downloads');
+    if (!p) return;
+    let j = await post('/api/security/scan-files', { kind: 'folder', path: p });
+    if (!j.ok && /not a folder/.test(j.msg)) j = await post('/api/security/scan-files', { kind: 'file', path: p });
+    if (j.ok) loadFileScan();
+    return;
+  }
+  if (kind === 'full' && !confirm('Scan your whole home folder, plus the apps and startup folders outside it?\n\nThis can take a while; DevMon keeps working and you can cancel it. Next time only changed files are read again.')) return;
+  const j = await post('/api/security/scan-files', { kind });
+  if (j.ok) loadFileScan();
+}
+async function fsAct(what, id, label) {
+  if (what === 'quarantine' && !confirm(`Quarantine ${label}?\n\nIt is moved into DevMon's quarantine folder, where it can't run. Nothing is deleted, and Restore puts it back.`)) return;
+  if (what === 'false-positive' && !confirm(`Mark this as a false positive?\n\nThis rule won't flag this exact file again. If the file changes, it is checked again. Other checks still apply.`)) return;
+  if (what === 'trash' && !confirm(`Move ${label} to the Trash?\n\nYou can put it back from the Trash until you empty it.`)) return;
+  const j = what === 'quarantine' ? await post('/api/security/quarantine-file', { id }) : what === 'trash' ? await post('/api/security/trash-file', { id }) : await post('/api/security/incident', { id, action: what });
+  if (j.ok) { await loadFileScan(); loadSecurity().catch(() => {}); }
+}
+function drawFileScan(v, inc) {
+  const j = v.job, e = v.engine, short = (p) => String(p || '').replace(/^\/(Users|home)\/[^/]+/, '~');
+  const running = j?.status === 'running';
+  document.querySelectorAll('.fs-bar button').forEach((b) => { b.disabled = running; });
+  const openInc = new Map((inc.items || []).filter((i) => i.status === 'open').map((i) => [i.id, i]));
+  const found = (j?.found || []).filter((f) => !f.incident || openInc.has(f.incident));
+  $('fsSum').textContent = running ? 'scanning…' : j ? (found.length ? `${found.length} to look at` : 'nothing found') : '';
+  const row = (f) => `<div class="sec-item">
+      <span class="sec-lv ${esc(f.severity)}">${esc(f.severity)}</span>
+      <div><b>${esc(f.title || f.rule)}</b> <span class="sub">· ${esc(f.rule)}${f.confidence ? ` · ${esc(f.confidence)} confidence` : ''}</span>
+        <div class="sec-cmd">${esc(short(f.path))}${f.member ? ` ▸ ${esc(f.member)}` : ''}</div>
+        <ul class="sec-why">${(f.evidence || []).slice(0, 4).map((x) => `<li>${esc(x)}</li>`).join('')}${f.signature && !/Unsigned|Signature|Impersonates/.test(f.rule) ? `<li>Signed by: ${esc(f.signature)}</li>` : ''}${f.changed ? '<li>The file changed while it was read: scan again before acting on it.</li>' : ''}</ul>
+        ${f.falsePositives ? `<div class="sub">Can be harmless: ${esc(f.falsePositives)}</div>` : ''}</div>
+      <div class="sec-acts">
+        ${f.incident && f.sha256 && !f.changed ? `<button class="danger" onclick="fsAct('quarantine','${nq(f.incident)}','${nq(short(f.path).split('/').pop())}')">Quarantine</button>` : ''}
+        ${f.incident && !f.sha256 && /^\/(Users|home)\//.test(f.path) ? `<button class="danger" onclick="fsAct('trash','${nq(f.incident)}','${nq(short(f.path).split('/').pop())}')">Move to Trash</button>` : ''}
+        ${f.incident && f.sha256 ? `<button onclick="fsAct('false-positive','${nq(f.incident)}')">Not a problem</button>` : ''}
+        ${f.incident ? `<button onclick="fsAct('reviewed','${nq(f.incident)}')">Reviewed</button>` : ''}
+      </div>
+    </div>`;
+  const head = running
+    ? `<div>Scanning ${esc(j.roots.join(', '))}: ${j.scanned} checked of ${j.files} seen${j.cached ? ` (${j.cached} unchanged since last time)` : ''}.</div><div class="fs-prog"><i></i></div>
+       <div class="sec-cmd">${esc(j.current || '')}</div><p><button onclick="post('/api/security/scan-files/cancel').then(loadFileScan)">Cancel</button></p>`
+    : j ? `<div>${j.status === 'cancelled' ? 'Cancelled' : j.status === 'error' ? 'Stopped by an error' : 'Done'}: ${esc(FS_KIND[j.kind] || j.kind)} ${ago(j.endedAt || j.startedAt)}. Checked ${j.scanned} file${j.scanned === 1 ? '' : 's'}${j.skipped ? `, skipped ${j.skipped} that can't run (photos, documents, big data files)` : ''}${j.cached ? `, ${j.cached} unchanged since last time` : ''}.</div>`
+    : '';
+  const notes = j && !running ? [
+    j.notChecked ? `Not checked: ${esc(j.notChecked)}.` : '',
+    j.errorCount ? `${j.errorCount} couldn't be read (for example ${esc(short(j.errors[0].path))}: ${esc(j.errors[0].error)}).` : '',
+  ].filter(Boolean).map((x) => `<div class="sub" style="margin-top:6px">${x}</div>`).join('') : '';
+  const hist = (inc.items || []).slice(0, 30);
+  $('fileScan').innerHTML = `${head}
+    ${found.length ? `<div class="sec-list">${found.map(row).join('')}</div>` : j && !running ? '<div style="margin-top:8px">Nothing suspicious found in what was checked.</div>' : ''}
+    ${j?.foundMore ? `<div class="sub" style="margin-top:6px">And ${j.foundMore} more, not listed here; they are all in the incident history.</div>` : ''}
+    ${notes}
+    ${hist.length ? `<details><summary>Incident history (${inc.total}${inc.open ? `, ${inc.open} open` : ''})</summary><div class="sec-fine">${hist.map((i) => `<div><span class="sec-lv ${esc(i.severity)}">${esc(i.severity)}</span> ${esc(i.title || i.rule || i.category)} <span class="sub">· ${esc(short(i.path) || i.source || '')} · ${ago(i.at)}</span></div><div class="sub">${esc(i.status)}</div>`).join('')}</div>
+      ${inc.chain && !inc.chain.ok ? `<div class="dm-note">The incident log was changed outside DevMon (line ${inc.chain.brokenAt}). Something may be covering its tracks.</div>` : ''}</details>` : ''}
+    <div class="sub" style="margin-top:10px">Rules ${esc(e.version)}: ${e.rules} rules, ${e.hashes} known-bad file${e.hashes === 1 ? '' : 's'}, bundled with DevMon (no internet). It checks files when you ask: it doesn't watch new files as they arrive, and no scanner catches every new piece of malware.</div>`;
 }
 // the "all" buttons: one confirmation, then the server checks each file again before changing it
 document.addEventListener('click', (e) => { const b = e.target.closest('button[data-sys]'); if (b) post('/api/security/open-settings', { id: b.dataset.sys }); });
@@ -1189,7 +1269,7 @@ function showPage(p) {
   if (p === 'caches' && !window._pkg) loadPackages().catch(() => {});
   const first = !SEEN.has(p); SEEN.add(p);
   if (p === 'disk') { if (first) dmStart(); else { if (DMV) drawDiskMap(); if (!DMV || DMV.cached) loadDiskMap(); } }
-  if (p === 'security' && first) loadSecurity().catch(() => {});
+  if (p === 'security' && first) { loadSecurity().catch(() => {}); loadFileScan().catch(() => {}); }
   if (p === 'servers') loadSuggestions().catch(() => {});
 }
 // show the page in the address; an old #sec-… link also scrolls to its card
@@ -1255,6 +1335,7 @@ const BLOCKS = { // [name, what it holds, page]
   caches: ['Caches you can clear', 'Disk space taken by caches', 'caches'],
   packages: ['Project packages', 'node_modules in your projects: idle ones, and copies you could share', 'caches'],
   security: ['Security', 'System protection, what starts by itself, programs, secrets', 'security'],
+  filescan: ['Scan files', 'Check downloads, apps or any folder for malware', 'security'],
   procs: ['Top processes', 'Every process by memory', 'processes'],
   apps: ['By app and browser tabs', 'Memory per app, next to browser tabs', 'processes'],
 };

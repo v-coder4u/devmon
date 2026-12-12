@@ -6,6 +6,11 @@ data/
 disk-home.json
 disk-home.json.tmp
 quarantine/
+# the security incident log and the file scanner's cache
+incidents.jsonl
+incidents.head
+scan-cache.json
+scan-cache.json.tmp
 *.bak
 # built by install.sh
 menubar/DevMonBar.app/

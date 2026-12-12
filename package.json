@@ -1,6 +1,6 @@
 {
   "name": "devmon-mac",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Memory guard for Macs running dev servers and AI coding agents: live memory forecast, dev-server manager with memory limits, crash explanations, and Claude Code hooks that hold back builds before they freeze your Mac.",
   "homepage": "https://github.com/v-coder4u/devmon#readme",
   "repository": {
@@ -17,7 +17,7 @@
   "scripts": {
     "start": "node server.js",
     "test": "node --test",
-    "check": "node --check server.js && node --check bin/devmon.js && node --check lib/linux.js && node --check lib/doctor.js && node --check lib/cache-info.js && node --check lib/disk-map.js && node --check lib/treemap.js && node --check lib/patterns.js && node --check lib/explain.js && node --check lib/forecast.js && node --check lib/packages.js && node --check lib/security/afterlink.js && node --check lib/security/persistence.js && node --check lib/security/agent.js && node --check lib/security/programs.js && node --check lib/security/secrets.js && node --check lib/security/system.js && node --check claude/install-hooks.js && node --check docs/demo/demo-server.js && sh -n install.sh && sh -n uninstall.sh"
+    "check": "node --check server.js && node --check bin/devmon.js && node --check lib/linux.js && node --check lib/doctor.js && node --check lib/cache-info.js && node --check lib/disk-map.js && node --check lib/treemap.js && node --check lib/patterns.js && node --check lib/explain.js && node --check lib/forecast.js && node --check lib/packages.js && node --check lib/security/afterlink.js && node --check lib/security/persistence.js && node --check lib/security/agent.js && node --check lib/security/programs.js && node --check lib/security/secrets.js && node --check lib/security/system.js && node --check lib/security/incidents.js && node --check lib/scan/engine.js && node --check lib/scan/yara.js && node --check lib/scan/archive.js && node --check lib/scan/filetype.js && node --check lib/scan/reader.js && node --check lib/scan/worker.js && node --check claude/install-hooks.js && node --check docs/demo/demo-server.js && sh -n install.sh && sh -n uninstall.sh"
   },
   "files": [
     "server.js",

@@ -7,6 +7,9 @@
 // devmon status [--json]            memory, dev servers and agent sessions in the terminal
 // devmon guard [--check] -- <cmd>   run <cmd> only if memory allows (exit 2 if held back; --force skips the check)
 // devmon doctor [--json]            check the setup and say what to fix
+// devmon security status | scan (--file P | --folder P | --downloads | --apps | --quick | --full) [--json]
+//                 | incidents [--all] [--json] | incident <id> reviewed|false-positive|ignored|resolved [reason]
+//                 | quarantine list | quarantine add <incident-id> | quarantine restore <id>
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -106,6 +109,92 @@ async function guard(args) {
   child.on('exit', (code, sig) => process.exit(sig ? 128 + (os.constants.signals[sig] || 1) : code));
 }
 
+// ---------- devmon security: the file scanner, incidents and quarantine from a terminal ----------
+// names come from scanned files and archives: control characters would let them drive the terminal (erase lines, set the clipboard)
+const plain = (s) => String(s ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
+const home = os.homedir(), short = (p) => plain(p && p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
+const when = (t) => (t ? new Date(t).toLocaleString() : 'never');
+const SEV_ORDER = ['critical', 'high', 'medium', 'low', 'info'];
+async function security(args) {
+  const [sub, ...rest] = args, json = rest.includes('--json');
+  const usage = (msg) => { if (msg) console.error(msg); console.error('Usage: devmon security status | scan (--file PATH | --folder PATH | --downloads | --apps | --quick | --full) [--json] | incidents [--all] [--json] | incident ID ACTION [reason] | quarantine list | quarantine add INCIDENT | quarantine restore ID'); process.exit(2); };
+  let ping; try { ping = await api('/api/security/scan-files'); } catch { console.error(`DevMon isn't running (${URL}). Start it with: devmon`); process.exit(2); }
+  if (sub === 'scan') {
+    const flags = { '--file': 'file', '--folder': 'folder', '--downloads': 'downloads', '--apps': 'apps', '--quick': 'quick', '--full': 'full' };
+    const flag = rest.find((a) => flags[a]); if (!flag) usage('Say what to scan.');
+    const kind = flags[flag], p = ['file', 'folder'].includes(kind) ? rest[rest.indexOf(flag) + 1] : undefined;
+    if (['file', 'folder'].includes(kind) && (!p || p.startsWith('--'))) usage(`${flag} needs a path.`);
+    const r = await api('/api/security/scan-files', { kind, path: p ? path.resolve(p) : undefined });
+    if (!r.ok) { console.error(plain(r.msg)); process.exit(2); }
+    let v;
+    for (;;) {
+      await new Promise((res) => setTimeout(res, 400));
+      v = (await api('/api/security/scan-files')).job;
+      if (v && v.id === r.job && v.status !== 'running') break;
+      if (!json && process.stderr.isTTY && v) process.stderr.write(`\r\x1b[KScanned ${v.scanned} of ${v.files} files${v.current ? `: ${v.current.slice(-60)}` : ''}`);
+    }
+    if (!json && process.stderr.isTTY) process.stderr.write('\r\x1b[K');
+    if (json) console.log(JSON.stringify(v, null, 2));
+    else {
+      const found = [...v.found].sort((a, b) => SEV_ORDER.indexOf(a.severity) - SEV_ORDER.indexOf(b.severity));
+      for (const f of found) {
+        console.log(`${f.severity.toUpperCase().padEnd(8)} ${short(f.path)}${f.member ? ` ▸ ${plain(f.member)}` : ''}  ${plain(f.rule)}`);
+        console.log(`         ${plain(f.title)}`);
+        for (const e of f.evidence.slice(0, 3)) console.log(`         · ${plain(e)}`);
+        if (f.incident) console.log(`         incident ${f.incident}: devmon security quarantine add ${f.incident}`);
+      }
+      const secs = ((v.endedAt - v.startedAt) / 1000).toFixed(1);
+      console.log(`${found.length ? `Found ${found.length} thing${found.length > 1 ? 's' : ''} to look at.` : 'Nothing found.'} Scanned ${v.scanned} file${v.scanned === 1 ? '' : 's'} (${v.skipped} skipped, ${v.cached} unchanged since the last scan) in ${secs} s${v.status === 'cancelled' ? '; the scan was cancelled' : ''}.`);
+      if (v.errorCount) console.log(`${v.errorCount} couldn't be read, e.g. ${short(v.errors[0].path)}: ${plain(v.errors[0].error)}`);
+      if (v.notChecked) console.log(`Not checked: ${v.notChecked}.`);
+    }
+    process.exit(v.found.length ? 1 : 0);
+  }
+  if (sub === 'incidents') {
+    const v = await api('/api/security/incidents'), items = rest.includes('--all') ? v.items : v.items.filter((i) => i.status === 'open');
+    if (json) { console.log(JSON.stringify({ ...v, items }, null, 2)); return; }
+    if (!items.length) console.log(rest.includes('--all') ? 'No incidents yet.' : 'No open incidents. (--all shows reviewed and closed ones too.)');
+    for (const i of items) console.log(`${i.id}  ${when(i.at)}  ${i.severity.padEnd(8)} ${i.status.padEnd(14)} ${plain(i.rule || i.category)}  ${short(i.path) || ''}`);
+    if (!v.chain.ok) console.log(`Warning: the incident log was changed outside DevMon (line ${v.chain.brokenAt}).`);
+    return;
+  }
+  if (sub === 'incident') {
+    const [id, action, ...why] = rest.filter((a) => a !== '--json'); if (!id || !action) usage();
+    const r = await api('/api/security/incident', { id, action, reason: why.join(' ') }); console.log(plain(r.msg)); process.exit(r.ok ? 0 : 1);
+  }
+  if (sub === 'quarantine') {
+    const [what, id] = rest;
+    if (what === 'list' || !what) {
+      const q = (await api('/api/security')).quarantine;
+      if (json) { console.log(JSON.stringify(q, null, 2)); return; }
+      if (!q.length) console.log('Quarantine is empty.');
+      for (const r of q) console.log(`${r.qid}  ${when(r.at)}  ${short(r.from)}${r.rule ? `  (${plain(r.rule)})` : ''}`);
+      return;
+    }
+    if (what === 'add' && id) { const r = await api('/api/security/quarantine-file', { id }); console.log(plain(r.msg)); process.exit(r.ok ? 0 : 1); }
+    if (what === 'restore' && id) { const r = await api('/api/security/restore', { qid: id }); console.log(plain(r.msg)); process.exit(r.ok ? 0 : 1); }
+    usage();
+  }
+  if (sub === 'status' || !sub) {
+    const [inc, sec, cfg] = await Promise.all([api('/api/security/incidents'), api('/api/security'), api('/api/config')]);
+    const j = ping.job, e = ping.engine;
+    const rows = [
+      ['On-demand file scanning', `active (rules ${e.version}: ${e.rules} rules, ${e.hashes} known-bad hash${e.hashes === 1 ? '' : 'es'})`],
+      ['Real-time file protection', 'not available (needs the optional helper planned for a later release)'],
+      ['Coding-agent guard', cfg.guardSecurity === false ? 'off' : 'on'],
+      ['Rule updates', 'off: bundled rules only, no internet'],
+      ['Last file scan', j ? `${j.kind}, ${when(j.endedAt || j.startedAt)}, ${j.status}, ${j.found.length} found` : 'never'],
+      ['Open incidents', `${inc.open} (of ${inc.total})`],
+      ['Incident log', inc.chain.ok ? 'intact' : `changed outside DevMon at line ${inc.chain.brokenAt}`],
+      ['Quarantine', `${sec.quarantine.length} item${sec.quarantine.length === 1 ? '' : 's'}`],
+    ];
+    if (json) console.log(JSON.stringify(Object.fromEntries(rows), null, 2));
+    else for (const [k, v] of rows) console.log(`${k.padEnd(27)} ${v}`);
+    return;
+  }
+  usage();
+}
+
 async function main() {
   const [cmd = 'start', ...args] = process.argv.slice(2);
   switch (cmd) {
@@ -131,6 +220,7 @@ async function main() {
     }
     case 'status': return status(args.includes('--json'));
     case 'guard': return guard(args);
+    case 'security': return security(args);
     case 'doctor': {
       const doc = require(path.join(APP, 'lib', 'doctor.js'));
       const list = await doc.checks({ stateDir: STATE, port: PORT, appDir: APP, hooksStatus: require(path.join(APP, 'claude', 'install-hooks.js')).status() });
@@ -138,7 +228,7 @@ async function main() {
       process.exit(list.some((x) => x.level === 'fail') ? 1 : 0);
     }
     default:
-      console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 9).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
+      console.log(fs.readFileSync(__filename, 'utf8').split('\n').slice(1, 12).map((l) => l.replace(/^\/\/ ?/, '')).join('\n'));
   }
 }
 main().catch((e) => { console.error(e.message); process.exit(1); });
