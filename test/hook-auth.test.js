@@ -48,3 +48,19 @@ test('without the hook key the hooks act as if DevMon were off, never blocking t
   const r = await run('pretool.sh', risky, env);
   assert.equal(r.code, 0); assert.equal(r.out, '');
 });
+
+test("the hook key never appears in a program's arguments (other accounts can list them)", async () => {
+  const fsx = require('fs'), shim = require('./helpers').tempDir('shim'), log = path.join(shim, 'args.log');
+  for (const prog of ['perl', 'openssl', 'curl', 'od']) {
+    const real = require('child_process').execSync(`command -v ${prog} || true`, { shell: '/bin/sh' }).toString().trim();
+    if (!real) continue;
+    fsx.writeFileSync(path.join(shim, prog), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  }
+  const env = { ...real(), PATH: `${shim}:${process.env.PATH}` };
+  assert.match((await run('pretool.sh', risky, env)).out, /permissionDecision/);
+  await run('statusline.sh', '{}', env);
+  const key = fsx.readFileSync(path.join(S.STATE_DIR, 'hook-key'), 'utf8').trim();
+  const args = fsx.readFileSync(log, 'utf8');
+  assert.ok(args.length > 0, 'the shims ran');
+  assert.ok(!args.includes(key), 'the key was passed on a command line');
+});

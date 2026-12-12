@@ -86,13 +86,14 @@ DevMon is a local macOS memory/CPU monitor and dev-server manager for an 8 GB Ma
   - Every route but `GET /`, `/treemap.js`, `/favicon.ico` and `POST /api/session` needs one of:
     - a signed `X-DevMon-Auth: v1.<ts>.<nonce>.<hmac>` (token: anything; hook key: the three `HOOK_ROUTES` only);
     - `X-DevMon-Token`;
-    - the `devmon_<port>` HttpOnly cookie.
+    - `X-DevMon-Session` (a browser's own session, kept in `localStorage`; DevMon stores only its hash in `sessions.json`; never a cookie, since cookies reach every localhost port).
   - Signed answers carry `X-DevMon-Proof`; clients ignore answers without it (an impostor on the port).
   - Clients:
     - the CLI and doctor use `AUTH.client(stateDir, port)`;
-    - the hooks use `devmon_call` in `claude/common.sh` (`openssl`; no key or no proof = act as if DevMon were off);
+    - the hooks use `devmon_call` in `claude/common.sh` (HMACs in `perl`, which reads the key file itself so the key is never on a command line; no key or no proof = act as if DevMon were off; `install-hooks.js` adds `DEVMON_HOOK_KEY_FILE=` when `DEVMON_HOME` is set);
     - the menu bar signs with CryptoKit;
-    - the page trades a one-time `#login=<code>` (from `POST /api/login-code`) or a pasted key for the cookie, and shows a lock screen on 401.
+    - the page trades a one-time `#login=<code>` (from `POST /api/login-code`) or a pasted key for a session, and shows a lock screen on 401;
+    - `devmon` passes the code through a private redirect file, never on a command line.
   - Tests send `X-DevMon-Token` (read from the temp state dir) or sign with `lib/auth.js`. A new client must sign too. Browsers' `Sec-Fetch-Site: cross-site|same-site` is refused too (another site, or a page on another localhost port, can't make DevMon run scans or silence alerts with simple GETs; only following a link to `/` is allowed), and every answer forbids framing and type sniffing. Settings can change the commands DevMon runs, so keep all of these. Commands DevMon offers to copy quote paths with `shq()` (single quotes), never `JSON.stringify` (double quotes still run `$(…)`).
 - **Update check**: `checkForUpdate()` asks the GitHub releases API once a day, for the repo named in `package.json`. The result is `snap.update`, shown as a pill in the header. It is DevMon's only outbound request; `checkUpdates: false` turns it off.
 - **Postgres panel**: `findPsql()` looks in PATH and the usual install locations. The panel only queries when something is listening on the Postgres port. user/db/password in config are optional overrides.

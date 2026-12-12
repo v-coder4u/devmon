@@ -46,11 +46,10 @@ test('the nonce memory forgets old entries, so it cannot grow without limit', ()
   assert.ok(seen.size <= 2, `${seen.size}`);
 });
 
-test('proofs and the browser cookie depend on the key', () => {
+test('proofs depend on the key and the nonce', () => {
   const k1 = 'ab'.repeat(32), k2 = 'cd'.repeat(32);
   assert.notEqual(A.proof(k1, 'n1'), A.proof(k2, 'n1'));
   assert.notEqual(A.proof(k1, 'n1'), A.proof(k1, 'n2'));
-  assert.notEqual(A.browserCookie(k1, 7777), A.browserCookie(k1, 7778));
   assert.equal(A.nonceOf(A.sign(k1, 'GET', '/', Date.now())).length, 32);
 });
 

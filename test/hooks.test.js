@@ -163,3 +163,19 @@ test('minor: Claude also watches Grep; a hand-widened matcher counts as current 
   const u = read(); u.hooks.PreToolUse[0].matcher = 'Bash'; fs.writeFileSync(file, JSON.stringify(u));
   assert.equal(install.status().claude.files, false);
 });
+
+test('with a settings folder of its own (DEVMON_HOME), the hooks are told where the key is', () => {
+  fs.rmSync(file, { force: true });
+  const home = path.join(dir, 'state dir');
+  process.env.DEVMON_HOME = home;
+  try {
+    install(false, 7777);
+    const cmds = commands(read()).concat(read().statusLine.command);
+    for (const c of cmds) assert.ok(c.startsWith(`DEVMON_HOOK_KEY_FILE=${JSON.stringify(path.join(home, 'hook-key'))} `), c);
+    const once = fs.readFileSync(file, 'utf8');
+    install(false, 7777);
+    assert.equal(fs.readFileSync(file, 'utf8'), once, 'still recognised as ours: nothing added twice');
+  } finally { delete process.env.DEVMON_HOME; }
+  install(false, 7777);
+  assert.ok(commands(read()).every((c) => !c.includes('DEVMON_HOOK_KEY_FILE')), 'the usual folder needs no prefix');
+});

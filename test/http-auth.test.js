@@ -56,38 +56,49 @@ test('the hook key opens only the three hook routes', async () => {
   assert.equal((await req('/api/kill', { method: 'POST', headers: signed(hookKey, '/api/kill', 'POST'), body: { pid: 1 } })).statusCode, 401);
 });
 
-test('a browser signs in with a one-time code and gets a private cookie', async () => {
+test('a browser signs in with a one-time code and gets its own session, kept per port (no cookie)', async () => {
   const c = await req('/api/login-code', { method: 'POST', headers: signed(token, '/api/login-code', 'POST') });
   assert.equal(c.statusCode, 200);
   const code = c.json.code;
   assert.match(code, /^[0-9a-f]{32}$/);
   const s = await req('/api/session', { method: 'POST', body: { code } });
   assert.equal(s.statusCode, 200);
-  const cookie = String(s.headers['set-cookie']);
-  assert.match(cookie, /^devmon_\d+=[0-9a-f]{64};/); // named after DevMon's configured port
-  for (const attr of ['HttpOnly', 'SameSite=Strict', 'Path=/']) assert.ok(cookie.includes(attr), attr);
-  const jar = cookie.split(';')[0];
-  assert.equal((await req('/api/stats', { headers: { Cookie: jar } })).statusCode, 200);
+  assert.equal(s.headers['set-cookie'], undefined, 'cookies reach every localhost port, so none is used');
+  assert.match(s.json.session, /^[0-9a-f]{64}$/);
+  assert.equal((await req('/api/stats', { headers: { 'X-DevMon-Session': s.json.session } })).statusCode, 200);
   assert.equal((await req('/api/session', { method: 'POST', body: { code } })).statusCode, 401, 'a code works once');
-  assert.equal((await req('/api/stats', { headers: { Cookie: `${jar.split('=')[0]}=${'0'.repeat(64)}` } })).statusCode, 401);
+  assert.equal((await req('/api/stats', { headers: { 'X-DevMon-Session': 'a'.repeat(64) } })).statusCode, 401);
+  const s2 = await req('/api/session', { method: 'POST', body: { token } });
+  assert.notEqual(s2.json.session, s.json.session, 'each browser gets its own');
+  const saved = fs.readFileSync(path.join(S.STATE_DIR, 'sessions.json'), 'utf8');
+  assert.ok(!saved.includes(s.json.session), 'only a hash of a session is stored');
+  assert.equal(fs.statSync(path.join(S.STATE_DIR, 'sessions.json')).mode & 0o777, 0o600);
 });
 
-test('pasting the key also signs a browser in', async () => {
-  const s = await req('/api/session', { method: 'POST', body: { token } });
-  assert.equal(s.statusCode, 200);
-  assert.match(String(s.headers['set-cookie']), /^devmon_\d+=/);
+test('sessions survive a restart of the session list and can all be revoked', async () => {
+  const s = (await req('/api/session', { method: 'POST', body: { token } })).json.session;
+  S._reloadSessions();
+  assert.equal((await req('/api/stats', { headers: { 'X-DevMon-Session': s } })).statusCode, 200);
+  const r = await req('/api/sessions/revoke', { method: 'POST', headers: { 'X-DevMon-Token': token } });
+  assert.equal(r.statusCode, 200);
+  assert.equal((await req('/api/stats', { headers: { 'X-DevMon-Session': s } })).statusCode, 401);
 });
 
 test('getting a login code itself needs proof', async () => {
   assert.equal((await req('/api/login-code', { method: 'POST' })).statusCode, 401);
 });
 
-test('guessing at the session door is slowed down', async () => {
+test('wrong guesses are slowed down, but never lock the owner out', async () => {
   let last;
   for (let i = 0; i < 12; i++) last = await req('/api/session', { method: 'POST', body: { token: 'e'.repeat(64) } });
   assert.equal(last.statusCode, 429);
-  assert.equal((await req('/api/session', { method: 'POST', body: { token } })).statusCode, 429, 'even the right key waits a minute');
+  assert.equal((await req('/api/session', { method: 'POST', body: { token } })).statusCode, 200, 'the right key still works');
   S._authReset();
+});
+
+test('the sign-in door reads at most a few kilobytes before anyone has proved anything', async () => {
+  const r = await req('/api/session', { method: 'POST', body: { token: 'x'.repeat(100000) } });
+  assert.equal(r.statusCode, 413);
 });
 
 test('Host and cross-site checks still come first', async () => {

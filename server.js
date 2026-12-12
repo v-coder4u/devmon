@@ -2984,11 +2984,26 @@ function checkForUpdate() {
 // ---------- http ----------
 // ---------- who may ask (lib/auth.js) ----------
 // Every route but the page shell needs proof that the caller is you: a request signed with the token or (for the three
-// hook routes only) the hook key, the raw token, or the browser cookie. Signed requests get a proof in the answer.
+// hook routes only) the hook key, the raw token, or a browser session. Signed requests get a proof in the answer.
+// Browsers get a session of their own (kept in the page's localStorage, which belongs to this port alone), never a
+// cookie: cookies are sent to every localhost port, where another account's server could pick them up.
 const OPEN_ROUTES = new Set(['GET /', 'GET /treemap.js', 'GET /favicon.ico', 'POST /api/session']);
 const HOOK_ROUTES = new Set(['GET /api/claude/statusline', 'POST /api/claude/pretool', 'POST /api/claude/prompt']);
 const AUTHS = { nonces: new Map(), codes: new Map(), fails: [] };
-const cookieOf = (req, name) => { for (const part of String(req.headers.cookie || '').split(';')) { const i = part.indexOf('='); if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim(); } return null; };
+// sessions.json keeps only a hash of each session, so the file can't be used to sign in; at most 20, least used dropped
+const SESSIONS_FILE = path.join(STATE_DIR, 'sessions.json');
+const sessionHash = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+let SESSIONS = null, SESSIONS_SAVED = 0;
+function browserSessions() {
+  if (SESSIONS) return SESSIONS;
+  let o = {}; try { o = JSON.parse(fs.readFileSync(SESSIONS_FILE, 'utf8')); } catch {}
+  const now = Date.now();
+  SESSIONS = new Map(Object.entries(o).filter(([h, v]) => /^[0-9a-f]{64}$/.test(h) && v && now - (v.used || 0) < 180 * 864e5));
+  return SESSIONS;
+}
+function saveSessions() {
+  try { const tmp = `${SESSIONS_FILE}.${process.pid}.tmp`; fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(browserSessions())), { mode: 0o600 }); fs.renameSync(tmp, SESSIONS_FILE); SESSIONS_SAVED = Date.now(); } catch {}
+}
 function authOf(req, route) {
   const sig = req.headers['x-devmon-auth'], now = Date.now();
   if (sig) {
@@ -2998,22 +3013,34 @@ function authOf(req, route) {
     return null;
   }
   if (req.headers['x-devmon-token']) return AUTH.equal(String(req.headers['x-devmon-token']), KEYS.token) ? {} : null;
-  const c = cookieOf(req, AUTH.cookieName(PORT));
-  return c && AUTH.equal(c, AUTH.browserCookie(KEYS.token, PORT)) ? {} : null;
+  const ses = req.headers['x-devmon-session'];
+  if (typeof ses === 'string' && /^[0-9a-f]{64}$/.test(ses)) {
+    const v = browserSessions().get(sessionHash(ses)); if (!v) return null;
+    v.used = now; if (now - SESSIONS_SAVED > 600_000) saveSessions(); // remember use now and then, not on every poll
+    return {};
+  }
+  return null;
 }
 const LOCKED = { ok: false, locked: true, msg: "DevMon is locked: only its owner can use it. Open it from the menu bar or run devmon in a terminal." };
-// a browser signs in with a one-time code from an opener (devmon, the menu bar) or the pasted token; 10 misses a minute and it waits
+// A browser signs in with a one-time code from an opener (devmon, the menu bar) or the pasted token, and gets a session.
+// A right answer always works; past 10 wrong ones a minute, wrong ones are answered 429 (so nobody can lock the owner out).
 function sessionLogin(res, b) {
   const now = Date.now();
   AUTHS.fails = AUTHS.fails.filter((t) => now - t < 60_000);
-  if (AUTHS.fails.length >= 10) return send(res, 429, { ok: false, msg: 'Too many tries. Wait a minute.' });
   for (const [c, t] of AUTHS.codes) if (now - t > 60_000) AUTHS.codes.delete(c);
   const code = typeof b.code === 'string' ? b.code : '', token = typeof b.token === 'string' ? b.token.trim() : '';
   const ok = (code && AUTHS.codes.has(code) && AUTHS.codes.delete(code)) || (token && AUTH.equal(token, KEYS.token));
-  if (!ok) { AUTHS.fails.push(now); return send(res, 401, { ok: false, msg: code ? 'That link has expired. Open DevMon again.' : "That isn't DevMon's key." }); }
-  res.setHeader('Set-Cookie', `${AUTH.cookieName(PORT)}=${AUTH.browserCookie(KEYS.token, PORT)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000`);
-  return send(res, 200, { ok: true, msg: 'Unlocked.' });
+  if (!ok) {
+    AUTHS.fails.push(now);
+    return send(res, AUTHS.fails.length > 10 ? 429 : 401, { ok: false, msg: AUTHS.fails.length > 10 ? 'Too many wrong tries. Wait a minute.' : code ? 'That link has expired. Open DevMon again.' : "That isn't DevMon's key." });
+  }
+  const session = crypto.randomBytes(32).toString('hex'), all = browserSessions();
+  all.set(sessionHash(session), { created: now, used: now });
+  while (all.size > 20) { let oldest = null; for (const [h, v] of all) if (!oldest || v.used < all.get(oldest).used) oldest = h; all.delete(oldest); }
+  saveSessions();
+  return send(res, 200, { ok: true, session, msg: 'Unlocked.' });
 }
+function revokeSessions() { SESSIONS = new Map(); saveSessions(); return { ok: true, msg: 'Every browser is signed out. Open DevMon again from the menu bar or with devmon.' }; }
 function loginCode() {
   const code = crypto.randomBytes(16).toString('hex');
   AUTHS.codes.set(code, Date.now());
@@ -3026,8 +3053,13 @@ function send(res, code, body, type = 'application/json') {
   res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "frame-ancestors 'none'" });
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
-function readBody(req) {
-  return new Promise((r) => { let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => { try { r(JSON.parse(b || '{}')); } catch { r({}); } }); });
+// at most `max` bytes (1 MB; 4 KB before anyone has proved who they are), so nobody can fill DevMon's memory
+function readBody(req, max = 1 << 20) {
+  return new Promise((r) => {
+    let b = '', over = false;
+    req.on('data', (c) => { if (over) return; b += c; if (b.length > max) { over = true; b = ''; r({ tooBig: true }); req.resume(); } });
+    req.on('end', () => { if (over) return; try { r(JSON.parse(b || '{}')); } catch { r({}); } });
+  });
 }
 const server = http.createServer(async (req, res) => {
   try {
@@ -3101,8 +3133,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'POST') {
       // Custom header => cross-origin requests need a preflight we never answer. Blocks other websites.
       if (req.headers['x-devmon'] !== '1') return send(res, 403, { ok: false, msg: 'forbidden' });
-      const b = await readBody(req);
+      const b = await readBody(req, url.pathname === '/api/session' ? 4096 : undefined);
+      if (b.tooBig) return send(res, 413, { ok: false, msg: 'Too much data.' });
       if (url.pathname === '/api/session') return sessionLogin(res, b);
+      if (url.pathname === '/api/sessions/revoke') return send(res, 200, revokeSessions());
       if (url.pathname === '/api/login-code') return send(res, 200, loginCode());
       if (url.pathname === '/api/claude/pretool') { HOOK_CALLS.pretool++; HOOK_CALLS.lastPretool = Date.now(); const ag = url.searchParams.get('agent') || 'claude'; return send(res, 200, forAgent(ag, 'guard', preToolDecision(b, +url.searchParams.get('pid'), ag)), 'application/json'); }
       if (url.pathname === '/api/claude/prompt') { HOOK_CALLS.prompt++; HOOK_CALLS.lastPrompt = Date.now(); const ag = url.searchParams.get('agent') || 'claude'; return send(res, 200, forAgent(ag, 'prompt', promptContext(+url.searchParams.get('pid'))), 'application/json'); }
@@ -3200,6 +3234,6 @@ module.exports = {
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   startService, applyProfile, startPlan, restartService, _startHooks, resetAsked,
   startFileScan, waitFileScan, cancelFileScan, fileScanView, incidentsView, incidentAction, quarantineFile, trashScanItem, forgetScanCache, _scanHooks, scanRoots,
-  _authReset: () => { AUTHS.fails = []; AUTHS.codes.clear(); }, KEYS,
+  _authReset: () => { AUTHS.fails = []; AUTHS.codes.clear(); }, _reloadSessions: () => { SESSIONS = null; }, KEYS,
   server, getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

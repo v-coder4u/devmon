@@ -66,11 +66,11 @@ function persistentApp() {
 const call = require(path.join(APP, 'lib', 'auth.js')).client(STATE, PORT);
 const api = async (p, body) => {
   const r = await call(p, body === undefined ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DevMon': '1' }, body: JSON.stringify(body) });
-  if (r.status === 401) { const e = new Error('locked'); e.code = 'locked'; throw e; }
   const t = await r.text();
   return t ? JSON.parse(t) : null;
 };
-const why = (e) => (e.code === 'not-devmon' ? `Something other than DevMon is answering on port ${PORT}. Find it with: lsof -nP -iTCP:${PORT} -sTCP:LISTEN`
+const why = (e) => (e.code === 'no-key' ? `DevMon's key isn't in ${path.join(STATE, 'token')}: start DevMon (it makes one), or set DEVMON_HOME to the folder it runs with.`
+  : e.code === 'not-devmon' ? `Something other than DevMon is answering on port ${PORT}. Find it with: lsof -nP -iTCP:${PORT} -sTCP:LISTEN`
   : e.code === 'locked' ? `DevMon refused this terminal's key (${path.join(STATE, 'token')}). Was it started with another DEVMON_HOME? Restart it.`
   : `DevMon isn't running (${URL}). Start it with: devmon`);
 const size = (b) => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(1) + ' GB' : Math.round(b / 2 ** 20) + ' MB';
@@ -212,11 +212,22 @@ async function main() {
         spawn(process.execPath, [path.join(APP, 'server.js')], { detached: true, stdio: ['ignore', out, out] }).unref();
         for (let i = 0; i < 30 && !(await listening()); i++) await new Promise((r) => setTimeout(r, 200));
       }
-      // a one-time code signs this browser in (the key itself never goes in a URL or a process list)
-      let link = URL;
-      try { const c = await api('/api/login-code', {}); if (c && c.code) link = `${URL}/#login=${c.code}`; } catch (e) { if (e.code === 'not-devmon') { console.error(why(e)); process.exit(1); } }
+      // A one-time code signs this browser in. It goes into a private page that forwards to the dashboard, and only that
+      // file's name is passed to the browser: a code on the command line could be read and used first by another account.
+      let target = URL, page = null;
+      try {
+        const c = await api('/api/login-code', {});
+        if (c && /^[0-9a-f]{32}$/.test(c.code)) {
+          page = path.join(STATE, `open-${process.pid}-${Date.now()}.html`);
+          const to = `${URL}/#login=${c.code}`;
+          fs.writeFileSync(page, `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${to}"><title>DevMon</title><script>location.replace(${JSON.stringify(to)})</script>`, { mode: 0o600, flag: 'wx' });
+          target = page;
+        }
+      } catch (e) { if (e.code === 'not-devmon') { console.error(why(e)); process.exit(1); } }
       console.log(`DevMon → ${URL}`);
-      spawn(LINUX ? 'xdg-open' : 'open', [link], { stdio: 'ignore' }).on('error', () => {});
+      const opener = spawn(process.env.DEVMON_OPENER || (LINUX ? 'xdg-open' : 'open'), [target], { stdio: 'ignore' });
+      opener.on('error', () => {});
+      if (page) { await new Promise((r) => { opener.on('exit', r); opener.on('error', r); }); await new Promise((r) => setTimeout(r, 3000)); try { fs.unlinkSync(page); } catch {} } // the browser has read it by now
       break;
     }
     case 'run': require(path.join(APP, 'server.js')).start(); break;
