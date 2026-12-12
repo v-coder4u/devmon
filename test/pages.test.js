@@ -28,7 +28,7 @@ test('every block sits on the page its BLOCKS entry names, once', () => {
 
 test('every card the code looks up by id still exists once', () => {
   for (const id of ['runway', 'tiles', 'sec-disk', 'sec-servers', 'sec-growing', 'sec-dbs', 'sec-agents', 'sec-guard', 'sec-crashes', 'sec-sessions',
-    'sec-diskmap', 'sec-caches', 'sec-security', 'sec-procs', 'sec-apps', 'tabsCard', 'sec-history', 'dBody', 'dTitle', 'sideLinks', 'pageTitle'])
+    'sec-diskmap', 'sec-caches', 'sec-security', 'sec-files', 'sec-procs', 'sec-apps', 'tabsCard', 'sec-history', 'dBody', 'dTitle', 'sideLinks', 'pageTitle'])
     assert.equal(html.split(`id="${id}"`).length - 1, 1, id);
   assert.ok(!/id="jump"/.test(html), 'the old section bar is gone');
 });
