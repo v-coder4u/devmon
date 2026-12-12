@@ -189,7 +189,8 @@ test('an app pretending to be another can be moved to the Trash, and its inciden
   const r = await S.trashScanItem(inc.id);
   assert.ok(r.ok, r.msg);
   assert.ok(!fs.existsSync(path.join(DL, 'Google Chrome.app')));
-  assert.ok(fs.readdirSync(process.env.DEVMON_TRASH).some((n) => n.startsWith('Google Chrome')));
+  const trashFiles = process.platform === 'linux' ? path.join(process.env.DEVMON_TRASH, 'files') : process.env.DEVMON_TRASH; // Linux keeps them under files/
+  assert.ok(fs.readdirSync(trashFiles).some((n) => n.startsWith('Google Chrome')));
   assert.strictEqual(S.incidentsView().items.find((i) => i.id === inc.id).status, 'resolved');
   assert.ok(!(await S.trashScanItem(inc.id)).ok, 'only open incidents');
 });
