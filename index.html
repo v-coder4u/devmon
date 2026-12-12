@@ -958,10 +958,10 @@ async function loadSecurity() {
         <ul class="sec-why">${i.why.map((r) => `<li>${esc(r[0].toUpperCase() + r.slice(1))}</li>`).join('')}</ul>
         <div class="sub sys-how">${esc(i.how)}</div></div>
       <div class="sec-acts">
-        ${i.trash ? `<button class="danger" onclick="secAct('trash','${esc(i.id)}')">Move to Trash</button>` : ''}
+        ${i.trash ? `<button class="danger" onclick="secAct('trash','${nq(i.id)}')">Move to Trash</button>` : ''}
         ${i.settings ? `<button data-sys="${esc(i.settings)}">Open Settings</button>` : ''}
-        ${i.file ? `<button onclick="post('/api/security/reveal',{id:'${esc(i.id)}'})">Show in ${IS_MAC() ? 'Finder' : 'Files'}</button>` : ''}
-        ${i.level !== 'info' ? `<button onclick="secAct('trust','${esc(i.id)}')">Trust</button>` : ''}
+        ${i.file ? `<button onclick="post('/api/security/reveal',{id:'${nq(i.id)}'})">Show in ${IS_MAC() ? 'Finder' : 'Files'}</button>` : ''}
+        ${i.level !== 'info' ? `<button onclick="secAct('trust','${nq(i.id)}')">Trust</button>` : ''}
       </div></div>`;
   const aOpen = A.items.filter((i) => i.level !== 'info' && !i.trusted), aInfo = A.items.filter((i) => i.level === 'info' && !i.trusted), aTrusted = A.items.filter((i) => i.trusted);
   const linkHtml = A.idle && !A.error ? '' : `<h3 class="sec-h">After a bad link</h3>${A.error ? `<div class="dm-note" style="margin:0 0 6px">${esc(A.error)}</div>` : ''}
@@ -972,7 +972,7 @@ async function loadSecurity() {
   $('security').innerHTML = `${sysHtml}${linkHtml}${v.idle ? '' : `<h3 class="sec-h">What starts by itself</h3>` + (open.length ? `<div class="sec-list">${open.map(row).join('')}</div>`
       : '<div>Nothing that starts by itself looks suspicious.</div>')}
     ${v.quarantine.length ? `<details open><summary>In quarantine (${v.quarantine.length})</summary><div class="sec-fine">${v.quarantine.map((q) => `<div><b>${esc(q.label)}</b> <span class="sub">· from ${esc(q.from)} · ${ago(q.at)}</span></div>
-      <div><button onclick="secAct('restore','${esc(q.qid)}')">Restore</button></div>`).join('')}</div></details>` : ''}
+      <div><button onclick="secAct('restore','${nq(q.qid)}')">Restore</button></div>`).join('')}</div></details>` : ''}
     ${fine.length ? `<details><summary>Looks fine (${fine.length})</summary><div class="sec-fine">${fine.map((i) => `<div>${esc(i.label)} <span class="sub">· ${esc(SEC_KIND[i.kind] || i.kind)}</span></div><div class="sub">${who(i)}</div>`).join('')}</div></details>` : ''}
     ${progHtml}
     ${secretsHtml}

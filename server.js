@@ -54,14 +54,30 @@ const DEFAULT_CONFIG = {
   // Postgres panel: psql is found automatically; set user/db/password only if the defaults don't connect. false = hide.
   postgres: {},
 };
+// config.json can hold the Postgres password and servers' env: only its owner may read it. Written whole (temp file +
+// rename), so a crash mid-write never leaves half a file.
+function writeConfig(c) {
+  let file = CONFIG_FILE; try { file = fs.realpathSync(CONFIG_FILE); } catch {} // a config.json linked from a dotfiles folder stays a link
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(c, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
 function loadConfig() {
+  let text = null;
+  try { text = fs.readFileSync(CONFIG_FILE, 'utf8'); } catch {}
   try {
-    const c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    const c = JSON.parse(text);
+    if (!c || typeof c !== 'object') throw new Error('not an object');
     return { ...DEFAULT_CONFIG, ...c, thresholds: { ...DEFAULT_CONFIG.thresholds, ...(c.thresholds || {}) }, postgres: c.postgres === false ? false : { ...(c.postgres || {}) } };
-  } catch { fs.writeFileSync(CONFIG_FILE, JSON.stringify(DEFAULT_CONFIG, null, 2)); return structuredClone(DEFAULT_CONFIG); }
+  } catch {
+    // a hand-edited file with a typo is kept beside the new one, not lost
+    if (text != null) { try { fs.renameSync(CONFIG_FILE, `${CONFIG_FILE}.broken-${Date.now()}`); console.error(`config.json couldn't be read; kept it as ${CONFIG_FILE}.broken-…`); } catch {} }
+    writeConfig(DEFAULT_CONFIG); return structuredClone(DEFAULT_CONFIG);
+  }
 }
 let config = loadConfig();
-const saveConfig = () => fs.writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2));
+try { if (fs.statSync(CONFIG_FILE).mode & 0o077) fs.chmodSync(CONFIG_FILE, 0o600); } catch {} // older installs wrote it readable by all
+const saveConfig = () => writeConfig(config);
 const PORT = +process.env.PORT || +config.port || 7777;
 const VERSION = (() => { try { return require('./package.json').version; } catch { return '0.0.0'; } })();
 
@@ -571,7 +587,9 @@ function notify(msg) {
 const PROTECTED = new Set([0, 1, process.pid]);
 async function kill(pid, force) {
   pid = +pid;
-  if (!pid || PROTECTED.has(pid)) return { ok: false, msg: 'That process is protected.' };
+  // one process only: 0 and negative pids signal whole process groups (-1: every process you own)
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 2 ** 31 - 1) return { ok: false, msg: 'Not a process id.' };
+  if (PROTECTED.has(pid)) return { ok: false, msg: 'That process is protected.' };
   recentKills.set(pid, Date.now());
   try { process.kill(pid, force ? 'SIGKILL' : 'SIGTERM'); return { ok: true, msg: `Sent ${force ? 'SIGKILL' : 'SIGTERM'} to ${pid}` }; }
   catch (e) { return { ok: false, msg: e.code === 'EPERM' ? 'Not your process (needs sudo).' : e.message }; }
@@ -634,6 +652,8 @@ function userCaches() {
 }
 // A cache path the user may add, or why not. Clearing deletes the folder, so refuse anything that could be a home or system folder.
 const KEEP = ['Desktop', 'Documents', 'Downloads', 'Library', 'Pictures', 'Music', 'Movies', 'Public', 'Applications', '.ssh', '.config', '.gnupg', '.local', 'snap'];
+// macOS folders ignore case: ~/documents is ~/Documents
+const keptTop = (name) => KEEP.find((k) => k.toLowerCase() === String(name).toLowerCase());
 function cachePathProblem(raw, home = HOME) {
   const p = String(raw || '').trim();
   if (!p) return 'is empty';
@@ -643,7 +663,7 @@ function cachePathProblem(raw, home = HOME) {
     if (!abs.startsWith(home + path.sep)) return 'must be inside your home folder';
     const parts = path.relative(home, abs).split(path.sep);
     if (parts.length < 2) return 'must be at least two folders below your home folder, e.g. ~/.cache/my-tool';
-    if (KEEP.includes(parts[0]) && parts.length < 3) return `is too close to ~/${parts[0]}; name the cache folder inside it, e.g. ~/${parts[0]}/${parts[1]}/cache`;
+    if (keptTop(parts[0]) && parts.length < 3) return `is too close to ~/${keptTop(parts[0])}; name the cache folder inside it, e.g. ~/${keptTop(parts[0])}/${parts[1]}/cache`;
     return null;
   }
   const parts = p.replace(/\/+$/, '').split('/');
@@ -667,7 +687,7 @@ function diskRuleProblem(r, home = HOME) {
     const abs = path.resolve(p.replace(/^~(?=\/|$)/, home));
     if (!abs.startsWith(home + path.sep)) return 'must be inside your home folder';
     const parts = path.relative(home, abs).split(path.sep);
-    if (r.as === 'files' && KEEP.includes(parts[0]) && parts.length < 2) return `would hand over all of ~/${parts[0]}; name a folder inside it`;
+    if (r.as === 'files' && keptTop(parts[0]) && parts.length < 2) return `would hand over all of ~/${keptTop(parts[0])}; name a folder inside it`;
     return null;
   }
   if (p.includes('/') || ['.', '.git'].includes(p)) return 'must be ~/… or a single folder name';
@@ -710,6 +730,10 @@ async function clearCache(p) {
       return (s.running || s.starting) && (inside(d, hit.dir) || inside(hit.dir, d));
     });
     if (svc) return { ok: false, msg: `Stop ${svc.name} first; deleting its cache while it runs can break it.` };
+  }
+  if (hit.dir) { // a project's cache: no link on the way (a cloned repo can ship ".next" as a link to ../.., making ".next/dev" ~/dev)
+    let real = null; try { real = fs.realpathSync(path.dirname(p)) === path.join(fs.realpathSync(hit.dir), path.relative(hit.dir, path.dirname(p))); } catch (e) { real = e.code === 'ENOENT'; } // gone: nothing to delete
+    if (!real) return { ok: false, msg: `${hit.kind} (${hit.project}) goes through a link to another folder, so DevMon won't delete it.` };
   }
   fs.rmSync(p, { recursive: true, force: true });
   cacheCache.t = 0;
@@ -1074,6 +1098,8 @@ const listDir = (d, ext) => { try { return fs.readdirSync(d).filter((f) => f.end
 const trustedIds = () => new Set((config.securityTrust || []).map((t) => t.id));
 const ageDays = (f) => { try { return (Date.now() - fs.statSync(f).mtimeMs) / 86400000; } catch { return null; } };
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+// a resume command to copy: single-quoted folder (double quotes would still run $(…) and backticks in its name)
+const resumeCmd = (cwd, id) => `cd ${shq(cwd)} && claude --resume ${String(id).replace(/[^\w-]/g, '')}`;
 function finish(item, trusted) {
   // DevMon's own login items (installed by install.sh / devmon install) are not something to warn about
   const a = item.args || [], dirs = [__dirname, path.join(STATE_DIR, 'app')];
@@ -1336,13 +1362,16 @@ let SECRETS_V = { view: null, running: null };
 const _secretHooks = { myEmail: async () => (await run('git', ['config', '--global', 'user.email'])).out.trim() };
 // git present? (on macOS without the Command Line Tools, /usr/bin/git is a stub that opens an install dialog)
 const defaultHasGit = async () => (process.platform !== 'darwin' || (await run('xcode-select', ['-p'])).ok) && (await run('git', ['--version'])).ok;
+// git inside a project under home: the project's own .git/config (an unpacked zip or template brings one) must not get
+// git to run a program, so the settings that do so for these commands are switched off
+const repoGit = (repo, args, timeout) => run('git', ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', '-C', repo, ...args], timeout);
 async function ownedRepo(repo, globalEmail) {
   // the project's own email counts too (set in the repo, or through includeIf for work folders)
-  const emails = [...new Set([globalEmail, (await run('git', ['-C', repo, 'config', 'user.email'])).out.trim()].filter(Boolean))];
+  const emails = [...new Set([globalEmail, (await repoGit(repo, ['config', 'user.email'])).out.trim()].filter(Boolean))];
   if (!emails.length) return true;
-  const any = await run('git', ['-C', repo, 'log', '-1', '--format=%H'], 30000);
+  const any = await repoGit(repo, ['log', '-1', '--format=%H'], 30000);
   if (!any.ok || !any.out.trim()) return true;
-  for (const e of emails) if ((await run('git', ['-C', repo, 'log', '-1', '--format=%H', '--fixed-strings', `--author=${e}`], 30000)).out.trim()) return true;
+  for (const e of emails) if ((await repoGit(repo, ['log', '-1', '--format=%H', '--fixed-strings', `--author=${e}`], 30000)).out.trim()) return true;
   return false;
 }
 // read a small regular file (never a pipe, socket or device, which could block forever)
@@ -1364,7 +1393,7 @@ function findRepos(root) {
   walk(root, 0);
   return out;
 }
-const gitList = async (repo, extra = []) => { const r = await run('git', ['-C', repo, 'ls-files', '-z', ...extra], 30000); return r.ok ? r.out.split('\0').filter(Boolean) : []; };
+const gitList = async (repo, extra = []) => { const r = await repoGit(repo, ['ls-files', '-z', ...extra], 30000); return r.ok ? r.out.split('\0').filter(Boolean) : []; };
 const keysOf = (fs_) => fs_.map(({ name, masked, line, rotate }) => ({ name, masked, line, rotate }));
 function secretItem(type, file, extra) {
   const detail = extra.keys ? extra.keys.map((k) => k.masked).join(',') : extra.mode != null ? extra.mode.toString(8) : '';
@@ -1771,7 +1800,7 @@ function sessions(fresh = false) {
     const { cwd, first, last } = sessionInfo(f);
     if (!first && !last) continue;
     out.push({ id: f.id, mtime: f.mtime, size: f.size, cwd, first, last,
-      cmd: `cd ${JSON.stringify(cwd || HOME)} && claude --resume ${f.id}` });
+      cmd: resumeCmd(cwd || HOME, f.id) });
     if (out.length >= 20) break;
   }
   sessCache = { t: Date.now(), list: out };
@@ -2098,7 +2127,7 @@ function sessionFor(cwd, before) {
       if (m <= before + 60000 && (!best || m > best.m)) best = { id: f.slice(0, -6), m };
     }
   } catch {}
-  return best && `cd ${JSON.stringify(cwd)} && claude --resume ${best.id}`;
+  return best && resumeCmd(cwd, best.id);
 }
 function detectExits(prev, cur) {
   const now = cur.t;
@@ -2276,11 +2305,13 @@ function forAgent(agent, kind, d) {
 // the shell command in a hook's input: tool_input.command for Claude/Codex; Gemini's field isn't documented, so fall back to any text field
 function commandOf(body) {
   const ti = (body && body.tool_input) || {};
-  if (typeof ti.command === 'string') return ti.command;
-  if (typeof ti.cmd === 'string') return ti.cmd;
+  if (typeof ti.command === 'string' || Array.isArray(ti.command) || typeof ti.cmd === 'string') return shellLine(ti);
   return Object.values(ti).filter((v) => typeof v === 'string').join(' ');
 }
 const ESC = (n) => `\x1b[${n}m`;
+// a folder or server name as one short plain line: a name on disk can hold terminal codes (which the status line would
+// pass to the terminal) or new lines (which would read as instructions in the agent's context)
+const plain = (s, n = 60) => String(s ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, n);
 function statusLineText(pid) {
   const s = snap; if (!s) return 'DevMon starting…';
   const lv = level(s), col = lv === 'ok' ? 32 : lv === 'warn' ? 33 : 31;
@@ -2291,7 +2322,7 @@ function statusLineText(pid) {
   if (me) out += `${ESC(2)} · this chat ${ESC(0)}${me.rss > 1.5 * GB ? ESC(31) : me.rss > GB ? ESC(33) : ''}${mbOrGb(me.rss)}${ESC(0)}${me.growth > 15 ? `${ESC(33)} ↑${Math.round(me.growth)}MB/min${ESC(0)}` : ''}`;
   if (s.claude.length > 1) out += `${ESC(2)} · ${s.claude.length} chats ${mbOrGb(s.claude.reduce((a, c) => a + c.rss, 0))}${ESC(0)}`;
   const run = [...s.services, ...s.detected].filter((x) => x.running);
-  if (run.length) out += `${ESC(2)} · ${run.map((x) => x.label).join('+')} ${mbOrGb(run.reduce((a, x) => a + x.rss, 0))}${ESC(0)}`;
+  if (run.length) out += `${ESC(2)} · ${run.map((x) => plain(x.label, 30)).join('+')} ${mbOrGb(run.reduce((a, x) => a + x.rss, 0))}${ESC(0)}`;
   return out;
 }
 const HEAVY = [
@@ -2325,8 +2356,8 @@ const HEAVY = [
 ];
 function suggestions(s, pid) {
   const out = [];
-  for (const x of [...s.services, ...s.detected].filter((v) => v.running)) out.push(`stop ${x.name} (${mbOrGb(x.rss)}) if not needed: curl -s -XPOST -H 'X-DevMon: 1' -H 'Content-Type: application/json' localhost:${PORT}/api/service/stop -d '{"id":"${x.id}"}'`);
-  for (const c of s.claude.filter((c) => c.pid !== pid && c.idleMin >= 20)) out.push(`ask the user to close the idle Claude session in ${short(c.cwd)} (${mbOrGb(c.rss)}, idle ${c.idleMin} min)`);
+  for (const x of [...s.services, ...s.detected].filter((v) => v.running)) out.push(`stop ${plain(x.name)} (${mbOrGb(x.rss)}) if not needed: curl -s -XPOST -H 'X-DevMon: 1' -H 'Content-Type: application/json' localhost:${PORT}/api/service/stop -d '{"id":"${String(x.id).replace(/[^\w.-]/g, '')}"}'`);
+  for (const c of s.claude.filter((c) => c.pid !== pid && c.idleMin >= 20)) out.push(`ask the user to close the idle Claude session in ${plain(short(c.cwd), 80)} (${mbOrGb(c.rss)}, idle ${c.idleMin} min)`);
   if (s.orphans.length) out.push(`stop ${s.orphans.length} leftover browser/test processes: curl -s -XPOST -H 'X-DevMon: 1' localhost:${PORT}/api/free-memory`);
   const browser = s.groups.filter((g) => BROWSERS.some(([, n]) => n === g.name)).sort((a, b) => b.rss - a.rss)[0];
   if (browser && browser.rss > 1.5 * GB) out.push(`ask the user to close ${browser.name} tabs (${browser.name} is using ${mbOrGb(browser.rss)})`);
@@ -2340,12 +2371,24 @@ function customHeavy() {
 // Security step 2: risky actions (lib/security/agent.js). Claude Code can ask the person; Codex, Gemini CLI and the
 // terminal can only refuse, so they are told to leave it to the person. DEVMON_FORCE=1 doesn't skip this: a tricked
 // agent would add it itself. Only the command or the path is kept, never a file's contents.
+// a shell tool's command line; Codex may send it as a list of words (["bash", "-lc", "…"])
+const shellLine = (ti) => (typeof ti.command === 'string' ? ti.command : Array.isArray(ti.command) ? ti.command.filter((x) => typeof x === 'string').join(' ') : typeof ti.cmd === 'string' ? ti.cmd : '');
+// where a path really leads (a project can hold a link to ~/.ssh/id_rsa), written with SEC_HOME as the home folder;
+// for a file that doesn't exist yet, where its folder leads
+function realInHome(p) {
+  const real = (x) => { try { return fs.realpathSync.native(x); } catch { return null; } };
+  const rh = real(SEC_HOME) || SEC_HOME;
+  const r = real(p) || (real(path.dirname(p)) && path.join(real(path.dirname(p)), path.basename(p)));
+  if (!r) return p;
+  return r === rh ? SEC_HOME : r.startsWith(rh + '/') ? SEC_HOME + r.slice(rh.length) : r;
+}
 function securityDecision(body, agent) {
   if (config.guardSecurity === false || !body || typeof body.tool_input !== 'object' || !body.tool_input) return null;
   const ti = body.tool_input, tool = body.tool_name, paths = AGENT_SEC.pathsOf(ti, tool);
   // only a shell tool's command is a command line; Codex puts apply_patch's whole patch in `command` too
-  const command = isShellTool(tool) ? (typeof ti.command === 'string' ? ti.command : typeof ti.cmd === 'string' ? ti.cmd : '') : '';
-  const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, home: SEC_HOME, port: PORT, stateDir: STATE_DIR, cwd: typeof body.cwd === 'string' ? body.cwd : null });
+  const command = isShellTool(tool) ? shellLine(ti) : '';
+  const search = /^(Grep|search_file_content)$/.test(tool || '') && typeof ti.pattern === 'string' ? ti.pattern : null;
+  const r = AGENT_SEC.checkAction({ tool: body.tool_name, command, paths, search, real: realInHome, home: SEC_HOME, port: PORT, stateDir: STATE_DIR, cwd: typeof body.cwd === 'string' ? body.cwd : null });
   if (!r) return null;
   const ask = agent === 'claude';
   const what = command ? 'this command' : `this ${READ_TOOLS.test(body.tool_name || '') ? 'read' : 'change'} of ${paths[0]}`;
@@ -2583,7 +2626,8 @@ function checkForUpdate() {
 
 // ---------- http ----------
 function send(res, code, body, type = 'application/json') {
-  res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+  // nosniff: a page elsewhere can't run an answer as a script; frame-ancestors/DENY: nor frame the dashboard (clickjacking)
+  res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Content-Security-Policy': "frame-ancestors 'none'" });
   res.end(typeof body === 'string' ? body : JSON.stringify(body));
 }
 function readBody(req) {
@@ -2595,6 +2639,12 @@ const server = http.createServer(async (req, res) => {
     // DNS-rebinding guard: a hostile site that points its own domain at 127.0.0.1 still sends its domain as Host.
     const host = String(req.headers.host || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
     if (!['localhost', '127.0.0.1', '::1'].includes(host)) return send(res, 403, { ok: false, msg: 'forbidden host' });
+    // Another site (or another localhost port, which is "same-site") can't read our answers, but its <img>/<script>/no-cors
+    // GETs still run: rerouting notifications (?client=bar), starting du scans or osascript. Browsers say who is asking;
+    // only following a link to the dashboard itself is let through. curl, the hooks and the menu bar send no Sec-Fetch-Site.
+    const fetchSite = req.headers['sec-fetch-site'];
+    if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none' &&
+      !(req.method === 'GET' && url.pathname === '/' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document')) return send(res, 403, { ok: false, msg: 'forbidden: cross-site request' });
     if (req.method === 'GET') {
       if (url.pathname === '/') return send(res, 200, fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8'), 'text/html; charset=utf-8');
       if (url.pathname === '/treemap.js') return send(res, 200, fs.readFileSync(path.join(__dirname, 'lib/treemap.js'), 'utf8'), 'text/javascript; charset=utf-8');
@@ -2728,14 +2778,15 @@ if (require.main === module) start();
 
 // for tests (test/*.test.js); requiring this file does not start the server
 module.exports = {
+  resumeCmd,
   packagesView, removePackages, packageDuplicates,
   historyExtras, explainView, whyAt, rangeHistory,
   recordPatterns, patternsView, patternsSummary, safePatterns, resetPatterns, reloadPatterns, applyLimit, saveProfile,
   diskHomeState, loadDiskCache, forgetDiskScan: () => { DISK_SCAN.view = null; DISK_SCAN.error = null; DISK_SCAN.running = null; }, diskAccess,
-  start, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
+  start, clearCache, saveConfig, classify, cachePathProblem, userCaches, projectLabel, caches, parsePs, frameworkOf, forAgent, commandOf, kindOf, projectRoot, HEAVY, customHeavy, preToolDecision, blockedList, applyQuickSettings, promptContext, statusLineText, level, newer,
   afterLinkScan, trashLinkItem, _linkHooks,
-  settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
+  kill, settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   startService, applyProfile, startPlan, restartService, _startHooks, resetAsked,
-  getConfig: () => config, setSnapshot: (s) => { snap = s; },
+  server, getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

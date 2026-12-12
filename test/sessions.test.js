@@ -23,7 +23,7 @@ test('reads the folder, first and last typed prompt, and builds a resume command
   assert.equal(s.cwd, '/Users/me/code/shop');
   assert.equal(s.first, 'add a checkout page');
   assert.equal(s.last, 'now write tests for it');
-  assert.equal(s.cmd, 'cd "/Users/me/code/shop" && claude --resume abc-123');
+  assert.equal(s.cmd, "cd '/Users/me/code/shop' && claude --resume abc-123"); // single quotes: nothing in a folder name runs
 });
 
 test('a file that grew is searched only in its new part, skipping huge tool output', () => {

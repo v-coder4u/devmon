@@ -63,3 +63,16 @@ test('review: copied shell commands quote folder names so nothing in them runs',
   const fn = script.slice(script.indexOf('async function pkgDuplicates'), script.indexOf('async function loadSessions'));
   assert.doesNotMatch(fn, /cd "\$\{/, 'no double-quoted paths');
 });
+
+test('xss: a value inside a quoted JS string in an inline handler goes through nq(), not esc()', () => {
+  // esc() turns ' into &#39;, which the HTML parser turns back into ' before the handler's code runs,
+  // so a value like  x');alert(1);('  would end the string. nq() drops quotes and backslashes instead.
+  const helpers = script.slice(script.indexOf('const esc = '), script.indexOf('const home = '));
+  const { esc, nq } = new Function(`${helpers}; return { esc, nq };`)();
+  const evil = "x');alert(1);('\\";
+  const decode = (s) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  assert.ok(decode(esc(evil)).includes("'"), 'esc is no protection inside a JS string');
+  assert.ok(!/['"\\]/.test(decode(nq(evil))), 'nq leaves nothing that can end the string');
+  const bad = [...html.matchAll(/ on\w+="[^"]*'\$\{esc\(/g)].map((m) => m[0]);
+  assert.deepEqual(bad, [], 'use nq() for values inside quoted strings in on…= handlers');
+});
