@@ -60,3 +60,17 @@ test('names from scanned files cannot send terminal control codes', async () => 
   assert.match(r.out, /EICAR_Test_File/);
   assert.ok(!/[\x1b\x07]/.test(r.out), JSON.stringify(r.out));
 });
+
+test('devmon opens the dashboard through a private file, so the sign-in code never shows in a process list', async () => {
+  const dir = H.tempDir('opener'), log = path.join(dir, 'args'), copy = path.join(dir, 'page');
+  const opener = path.join(dir, 'opener.sh');
+  fs.writeFileSync(opener, `#!/bin/sh\nprintf '%s' "$*" > '${log}'\ncp "$1" '${copy}'\nstat -f %Lp "$1" > '${copy}.mode' 2>/dev/null || stat -c %a "$1" > '${copy}.mode'\n`, { mode: 0o755 });
+  const r = await new Promise((res) => execFile(process.execPath, [path.join(H.ROOT, 'bin/devmon.js'), 'start'],
+    { env: { ...process.env, PORT: String(port), DEVMON_HOME: S.STATE_DIR, DEVMON_OPENER: opener } }, (e, out, err) => res({ code: e ? e.code : 0, out, err })));
+  assert.equal(r.code, 0, r.err);
+  const args = fs.readFileSync(log, 'utf8');
+  assert.ok(!/[0-9a-f]{32}/.test(args), `the code was on the command line: ${args}`);
+  assert.match(fs.readFileSync(copy, 'utf8'), /#login=[0-9a-f]{32}/);
+  assert.equal(fs.readFileSync(`${copy}.mode`, 'utf8').trim(), '600');
+  assert.ok(!fs.existsSync(args), 'the file is removed afterwards');
+});

@@ -231,6 +231,13 @@ Environment variables: `PORT` (overrides `port`), `DEVMON_HOME`, `DEVMON_ROOT`, 
 
 ## Good to know
 
+- **Only you can use DevMon.** It listens on your own computer only, and every request must also prove it comes from your account:
+  - **The dashboard:** `devmon` and the menu bar's "Open DevMon" sign your browser in once, and it stays in for a year. Elsewhere it shows a lock screen, where you can paste the key from `~/.devmon/token`.
+  - **Agent hooks, CLI and menu bar:** they sign every request, and they ignore an answer that doesn't prove it came from DevMon. So a program that grabs DevMon's port while it's off can't fake answers to your agents.
+  - **From `curl`:** add `-H "X-DevMon-Token: $(cat ~/.devmon/token)"`.
+  - **If the key leaks:** delete `~/.devmon/token` and restart DevMon to get a new one.
+  - **After updating from 0.6 or earlier:** run `devmon install` again, so the menu-bar icon is rebuilt with the key.
+
 - "Purge cached memory" runs `sudo -n purge`, which only works if you've allowed that without a password. DevMon never asks for your password.
 - The disk map measures your home folder with `du`, several folders at once, when you first open it (usually well under a minute; a whole disk can take several minutes). It keeps the last result, also across restarts, and shows it at once while a fresh one runs. On macOS, folders the system protects (Desktop, Documents, Downloads, iCloud Drive, and every app's own data) each need permission, and for app data macOS asks once per app. Rather than set off those prompts, DevMon leaves them out until you give its Node **Full Disk Access** once: the map shows the steps (System Settings → Privacy & Security → Full Disk Access, add `/usr/local/bin/node` or wherever your Node is, restart DevMon), and `devmon doctor` says whether it's granted. "Move to Trash" moves the item into your Trash, where you can drag it back out (Finder's "Put Back" isn't available for it). "Delete" and "Empty Trash" can't be undone, and both ask first. Installed packages are only offered for deletion inside a project (next to its `package.json`, `Podfile` or Python venv), never inside apps, editors or Node version managers.
 - The browser tabs panel (macOS) uses AppleScript. macOS asks for Automation permission the first time, once per browser.

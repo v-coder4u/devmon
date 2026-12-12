@@ -44,8 +44,11 @@ const AGENTS = {
 
 let PORT = 7777;
 // Claude keeps its original commands (no argument); other agents pass their name so DevMon answers in their format.
-// A port other than 7777 adds a DEVMON=... prefix so the scripts reach the right server.
-const q = (f, agent) => (PORT !== 7777 ? `DEVMON=http://127.0.0.1:${PORT} ` : '') + JSON.stringify(path.join(DIR, f)) + (agent && agent !== 'claude' ? ` ${agent}` : '');
+// A port other than 7777 adds a DEVMON=... prefix so the scripts reach the right server; a settings folder of its own
+// (DEVMON_HOME) adds DEVMON_HOOK_KEY_FILE=..., because the agent doesn't have DevMon's environment and the hooks need
+// the key in that folder to be believed (lib/auth.js).
+const q = (f, agent) => (process.env.DEVMON_HOME ? `DEVMON_HOOK_KEY_FILE=${JSON.stringify(path.join(process.env.DEVMON_HOME, 'hook-key'))} ` : '')
+  + (PORT !== 7777 ? `DEVMON=http://127.0.0.1:${PORT} ` : '') + JSON.stringify(path.join(DIR, f)) + (agent && agent !== 'claude' ? ` ${agent}` : '');
 // ours = this folder's scripts, or DevMon's scripts from any other install (a clone named devmon*, ~/.devmon/app, an npm/npx copy)
 const ours = (cmd) => typeof cmd === 'string' && /claude\/(statusline|pretool|prompt)\.sh"?( \w+)?$/.test(cmd) &&
   (cmd.includes(DIR) || /devmon[^/"]*\/(app\/)?claude\/(statusline|pretool|prompt)\.sh/.test(cmd));

@@ -56,16 +56,26 @@ test('an agent whose guard only watches shell commands is told to reconnect', as
   assert.equal(c.level, 'warn'); assert.match(c.detail, /only watches shell commands/); assert.equal(c.fix, 'devmon hooks claude');
 });
 
-test('says when DevMon has no Full Disk Access, as reported by the running server', async () => {
-  const srv = http.createServer((req, res) => {
+// a stand-in for the running server: it holds a key in the test's settings folder and proves its answers, like DevMon
+const A = require('../lib/auth.js');
+function fakeDevMon(stateDir, answer) {
+  require('fs').mkdirSync(stateDir, { recursive: true });
+  const { token } = A.ensureKeys(stateDir);
+  return http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/api/stats') return res.end(JSON.stringify({ version: '0.3.0', mem: { freePct: 40 } }));
-    if (req.url === '/api/disk-map/access') return res.end(JSON.stringify({ needed: true, node: '/usr/local/bin/node' }));
-    res.statusCode = 404; res.end('{}');
+    const sig = req.headers['x-devmon-auth'];
+    if (sig) res.setHeader('X-DevMon-Proof', A.proof(token, A.nonceOf(sig)));
+    const body = answer(req.url);
+    if (body == null) { res.statusCode = 404; return res.end('{}'); }
+    res.end(JSON.stringify(body));
   }).listen(0, '127.0.0.1');
+}
+
+test('says when DevMon has no Full Disk Access, as reported by the running server', async () => {
+  const home = tempDir('doc-fda');
+  const srv = fakeDevMon(path.join(home, '.devmon'), (u) => (u === '/api/stats' ? { version: '0.3.0', mem: { freePct: 40 } } : u === '/api/disk-map/access' ? { needed: true, node: '/usr/local/bin/node' } : null));
   await new Promise((r) => srv.on('listening', r));
   try {
-    const home = tempDir('doc-fda');
     const list = await doctor.checks({ home, stateDir: path.join(home, '.devmon'), port: srv.address().port, appDir: ROOT, hooksStatus: {}, platform: 'darwin' });
     const c = find(list, 'Full Disk Access');
     assert.equal(c.level, 'warn'); assert.match(c.detail, /Desktop, Documents/); assert.match(c.fix, /\/usr\/local\/bin\/node/);
@@ -73,16 +83,29 @@ test('says when DevMon has no Full Disk Access, as reported by the running serve
 });
 
 test("says it couldn't check Full Disk Access instead of claiming it's granted", async () => {
-  const srv = http.createServer((req, res) => {
-    res.setHeader('Content-Type', 'application/json');
-    if (req.url === '/api/stats') return res.end(JSON.stringify({ version: '0.3.0', mem: { freePct: 40 } }));
-    if (req.url === '/api/disk-map/access') return res.end(JSON.stringify({ needed: false, granted: null, node: '/usr/local/bin/node' }));
-    res.statusCode = 404; res.end('{}');
-  }).listen(0, '127.0.0.1');
+  const home = tempDir('doc-fda2');
+  const srv = fakeDevMon(path.join(home, '.devmon'), (u) => (u === '/api/stats' ? { version: '0.3.0', mem: { freePct: 40 } } : u === '/api/disk-map/access' ? { needed: false, granted: null, node: '/usr/local/bin/node' } : null));
   await new Promise((r) => srv.on('listening', r));
   try {
-    const home = tempDir('doc-fda2');
     const c = find(await doctor.checks({ home, stateDir: path.join(home, '.devmon'), port: srv.address().port, appDir: ROOT, hooksStatus: {}, platform: 'darwin' }), 'Full Disk Access');
     assert.match(c.detail, /couldn't check/);
   } finally { srv.close(); }
+});
+
+test("with no key file, an answer on DevMon's port is not trusted, and doctor says the key is missing", async () => {
+  const home = tempDir('doc-nokey');
+  // a program that answers like DevMon but proves nothing is not believed: "another program"
+  const srv = http.createServer((req, res) => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ version: '0.3.0', mem: { freePct: 99 } })); }).listen(0, '127.0.0.1');
+  await new Promise((r) => srv.on('listening', r));
+  try {
+    const c = find(await doctor.checks({ home, stateDir: path.join(home, '.devmon'), port: srv.address().port, appDir: ROOT, hooksStatus: {}, platform: 'darwin' }), 'Server');
+    assert.equal(c.level, 'fail'); assert.match(c.detail, /another program/);
+  } finally { srv.close(); }
+  // a real DevMon (it answers "locked") whose key isn't where this terminal looks
+  const locked = http.createServer((req, res) => { res.statusCode = 401; res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ ok: false, locked: true })); }).listen(0, '127.0.0.1');
+  await new Promise((r) => locked.on('listening', r));
+  try {
+    const c = find(await doctor.checks({ home, stateDir: path.join(home, '.devmon'), port: locked.address().port, appDir: ROOT, hooksStatus: {}, platform: 'darwin' }), 'Server');
+    assert.equal(c.level, 'fail'); assert.match(c.detail, /key isn't in/);
+  } finally { locked.close(); }
 });

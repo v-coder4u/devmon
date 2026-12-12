@@ -6,7 +6,10 @@ data/
 disk-home.json
 disk-home.json.tmp
 quarantine/
-# the security incident log and the file scanner's cache
+# DevMon's keys (only its owner may use it) and the security incident log and the file scanner's cache
+token
+hook-key
+*.tmp
 incidents.jsonl
 incidents.head
 scan-cache.json
