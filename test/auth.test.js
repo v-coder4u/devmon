@@ -59,3 +59,14 @@ test('equal() compares in constant time and handles different lengths', () => {
   assert.ok(!A.equal('abc', 'abcd'));
   assert.ok(!A.equal(undefined, 'a'));
 });
+
+test('a new key signs every browser out', () => {
+  const d = tempDir('auth-rotate');
+  A.ensureKeys(d);
+  fs.writeFileSync(path.join(d, 'sessions.json'), '{}');
+  A.ensureKeys(d);
+  assert.ok(fs.existsSync(path.join(d, 'sessions.json')), 'the same key keeps sessions');
+  fs.unlinkSync(path.join(d, 'token'));
+  A.ensureKeys(d);
+  assert.ok(!fs.existsSync(path.join(d, 'sessions.json')), 'a new key drops them');
+});
