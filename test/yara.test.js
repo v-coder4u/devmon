@@ -89,3 +89,12 @@ test('a string matching thousands of times stops counting at the cap', () => {
   assert.ok(m);
   assert.ok(m.count.$a <= Y.MAX_MATCHES);
 });
+
+test('nested repetition is refused however it is wrapped', () => {
+  for (const re of ['((a+))+b', '(?:(?:a)+)+b', '(a|aa)+b', '((ab)*c)*d']) assert.throws(() => Y.compile(`rule a { strings: $a = /${re}/ condition: $a }`), Y.RuleError, re);
+  for (const re of ['(ba|z)?sh', '(-r\\s+)?x', 'a+b+c']) assert.doesNotThrow(() => Y.compile(`rule a { strings: $a = /${re}/ condition: $a }`), re);
+});
+
+test('an out-of-range read is undefined, as in YARA: neither it nor its negation is true', () => {
+  assert.deepStrictEqual(scan('rule a { condition: not (uint32(1000) == 0) } rule b { condition: uint32(1000) == 0 }', 'xx'), []);
+});

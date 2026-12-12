@@ -1787,12 +1787,15 @@ const KNOWN_APPS = {
 const SCAN_KINDS = ['file', 'folder', 'downloads', 'apps', 'quick', 'full'];
 const BORING = /\.(jpe?g|png|gif|heic|webp|tiff?|bmp|svg|ico|mp4|mov|m4v|avi|mkv|webm|mp3|m4a|wav|aac|flac|ogg|txt|md|csv|tsv|json|xml|ya?ml|html?|css|log|pdf|docx?|xlsx?|pptx?|key|numbers|pages|ttf|otf|woff2?|psd|sketch|fig|sqlite|db|lock|map)$/i;
 let SCANJ = { job: null, last: null, worker: null, cache: null };
-let INC_KEYS = null; // "<key>" of incidents still open, so a rescan doesn't add the same one again
+let INC_KEYS = null; // key -> id of incidents still open, so a rescan points at the same incident instead of adding one
 
 function addIncident(f) {
   try {
-    if (f.key) { INC_KEYS = INC_KEYS || new Set(INC.list(INCIDENTS_FILE).filter((i) => !['restored', 'resolved', 'false-positive'].includes(i.status)).map((i) => i.key).filter(Boolean)); if (INC_KEYS.has(f.key)) return null; }
-    const e = INC.add(INCIDENTS_FILE, f); if (f.key && INC_KEYS) INC_KEYS.add(f.key); return e;
+    if (f.key) {
+      INC_KEYS = INC_KEYS || new Map(INC.list(INCIDENTS_FILE).filter((i) => i.key && !['restored', 'resolved', 'false-positive', 'quarantined'].includes(i.status)).reverse().map((i) => [i.key, i.id]));
+      if (INC_KEYS.has(f.key)) return { id: INC_KEYS.get(f.key), existing: true };
+    }
+    const e = INC.add(INCIDENTS_FILE, f); if (f.key && INC_KEYS) INC_KEYS.set(f.key, e.id); return e;
   } catch { return null; }
 }
 const incidentsView = () => { const items = INC.list(INCIDENTS_FILE); return { items: items.slice(0, 500), total: items.length, open: items.filter((i) => i.status === 'open').length, chain: INC.verify(INCIDENTS_FILE) }; };
@@ -1817,14 +1820,16 @@ function incidentAction(id, action, reason) {
 function fileRootProblem(p) {
   const real = (x) => { try { return fs.realpathSync(x); } catch { return null; } };
   const dir = real(path.dirname(p)) || path.dirname(p);
-  const roots = [SEC_HOME, ...(_scanHooks.tempRoots || [os.tmpdir(), '/tmp', '/private/tmp'])].map(real).filter(Boolean);
+  // a shared /tmp is left out: another user could swap a folder there for a link between the check and the move
+  const mine = (d) => { try { const st = fs.statSync(d); return st.uid === process.getuid() && !(st.mode & 0o022); } catch { return false; } };
+  const roots = [SEC_HOME, ...(_scanHooks.tempRoots || [os.tmpdir()]).filter(mine)].map(real).filter(Boolean);
   if ([STATE_DIR, __dirname].map(real).some((r) => r && (dir === r || dir.startsWith(r + '/')))) return "That is part of DevMon itself; reinstall DevMon instead.";
   if (!roots.some((r) => dir === r || dir.startsWith(r + '/'))) return 'DevMon only quarantines files in your home folder (or temporary folders). Move it to the Trash yourself, or ask an admin.';
   return null;
 }
 
 function scanRoots(kind, p) {
-  const H = SEC_HOME, mac = _scanHooks.platform !== 'linux', ex = (xs) => xs.filter((x) => { try { return fs.lstatSync(x).isDirectory(); } catch { return false; } });
+  const H = SEC_HOME, mac = _scanHooks.platform !== 'linux', ex = (xs) => xs.filter((x) => { try { return fs.statSync(x).isDirectory(); } catch { return false; } });
   const sys = (xs) => (_scanHooks.extraRoots ? _scanHooks.extraRoots(kind) : xs);
   if (kind === 'file' || kind === 'folder') return [p];
   if (kind === 'downloads') return ex([path.join(H, 'Downloads')]);
@@ -1955,7 +1960,7 @@ async function osChecks(file, r, job) {
 
 const jobView = (j) => j && ({ id: j.id, kind: j.kind, roots: j.roots.map((r) => (r.startsWith(SEC_HOME + '/') ? '~' + r.slice(SEC_HOME.length) : r)), status: j.status, startedAt: j.startedAt, endedAt: j.endedAt,
   files: j.files, scanned: j.scanned, skipped: j.skipped, cached: j.cached, skippedDirs: j.skippedDirs, current: j.status === 'running' ? j.current : null,
-  found: j.found, errors: j.errors.slice(0, 50), errorCount: j.errors.length, rules: j.rules, depDirs: j.depDirs,
+  found: j.found, foundMore: j.foundMore || 0, errors: j.errors.slice(0, 50), errorCount: j.errors.length, rules: j.rules, depDirs: j.depDirs,
   notChecked: [j.notChecked, j.depDirs ? `${j.depDirs} dependency or build folder${j.depDirs === 1 ? '' : 's'} (node_modules, .m2, build…): scan a project folder to check those` : null, j.kind === 'quick' ? 'Desktop below two folders deep' : null].filter(Boolean).join('; ') || null });
 const fileScanView = () => ({ job: jobView(SCANJ.job || SCANJ.last), engine: { version: ENGINE.bundled().version, rules: ENGINE.bundled().rules.count, hashes: ENGINE.bundled().hashes.size } });
 
@@ -1970,10 +1975,11 @@ async function startFileScan(kind, p) {
     if (kind === 'folder' && !st.isDirectory()) return { ok: false, msg: `${p} is not a folder.` };
     p = path.resolve(p);
   }
-  const roots = scanRoots(kind, p);
+  // a root that is a link (/tmp on macOS, a link you picked) is scanned where it points; inside, links are never followed
+  const roots = scanRoots(kind, p).map((r) => { try { return fs.lstatSync(r).isSymbolicLink() ? fs.realpathSync(r) : r; } catch { return r; } });
   if (!roots.length) return { ok: false, msg: 'Nothing to scan there.' };
   const job = { id: crypto.randomBytes(4).toString('hex'), kind, roots, smart: !['file', 'folder'].includes(kind), status: 'running', startedAt: Date.now(), files: 0, scanned: 0, skipped: 0, cached: 0, skippedDirs: 0,
-    found: [], errors: [], current: null, cancelled: false, bundles: new Map(), depDirs: 0, sinceWorker: 0,
+    found: [], errors: [], current: null, cancelled: false, bundles: new Map(), depDirs: 0, sinceWorker: 0, foundMore: 0,
     depthOf: (r) => (kind === 'quick' && r === path.join(SEC_HOME, 'Desktop') ? 2 : undefined), rules: ENGINE.bundled().version,
     notChecked: _scanHooks.platform !== 'linux' && SEC_HOME === HOME && _diskHooks.mustAsk() ? 'Desktop, Documents, Downloads and other private folders (DevMon needs Full Disk Access to read them)' : null };
   SCANJ.job = job;
@@ -1985,6 +1991,9 @@ async function startFileScan(kind, p) {
 const waitFileScan = async () => { const j = SCANJ.job; if (j) await j.promise; return jobView(SCANJ.last); };
 function cancelFileScan() { if (!SCANJ.job) return { ok: false, msg: 'No scan is running.' }; SCANJ.job.cancelled = true; return { ok: true, msg: 'Stopping the scan…' }; }
 
+// the page polls this list: past MAX_FOUND, findings are counted (they're all in the incident log) but not listed
+const MAX_FOUND = 1000;
+const pushFound = (job, f) => { if (job.found.length < MAX_FOUND) job.found.push(f); else job.foundMore++; };
 async function runFileScan(job) {
   const cache = scanCache();
   for await (const file of walk(job.roots, job)) {
@@ -1995,7 +2004,7 @@ async function runFileScan(job) {
     const key = fp(file, st);
     let r;
     if (cache.clean.has(key)) { r = { path: file, findings: [] }; job.cached++; }
-    else if (cache.skipped.has(key)) { r = { path: file, skipped: 'unchanged' }; job.cached++; }
+    else if (job.smart && cache.skipped.has(key)) { r = { path: file, skipped: 'unchanged' }; job.cached++; } // a scan you aim at a file reads it whatever it is
     else if (cache.flagged.has(key)) { r = { path: file, ...cache.flagged.get(key) }; job.cached++; }
     else {
       if (++job.sinceWorker >= 3000 && SCANJ.worker) { job.sinceWorker = 0; await SCANJ.worker.terminate().catch(() => {}); SCANJ.worker = null; } // hand its memory back
@@ -2003,15 +2012,23 @@ async function runFileScan(job) {
       if (job.cancelled) break;
       if (!r.error) { const extra = await osChecks(file, r, job); r.findings = [...(r.findings || []), ...extra]; if (!r.changed) { if (r.skipped) cache.skipped.add(key); else if (!r.findings.length) cache.clean.add(key); else cache.flagged.set(key, { sha256: r.sha256, findings: r.findings, signature: r.signature }); } }
     }
-    if (r.error) { job.errors.push({ path: file, error: r.error }); continue; }
+    if (r.error) {
+      job.errors.push({ path: file, error: r.error });
+      if (/too long|stopped/.test(r.error)) { // something made the scanner give up on it: that is worth knowing, not just an error line
+        const inc = addIncident({ category: 'malware', source: 'file-scan', severity: 'low', confidence: 'low', rule: 'Could_Not_Scan', title: "DevMon couldn't finish checking this file", path: file, evidence: [r.error], key: `timeout|${file}` });
+        pushFound(job, { incident: inc?.id || null, path: file, rule: 'Could_Not_Scan', title: "DevMon couldn't finish checking this file", severity: 'low', confidence: 'low', evidence: [r.error] });
+      }
+      continue;
+    }
     if (r.skipped) { job.skipped++; continue; }
     job.scanned++;
     for (const f of r.findings || []) {
       const where = f.path || file;
       const inc = addIncident({ category: f.provider === 'signature' ? 'application' : 'malware', source: 'file-scan', severity: f.severity, confidence: f.confidence, rule: f.rule, title: f.title,
         path: where, sha256: where === file ? r.sha256 : undefined, evidence: [...(f.member ? [`inside the archive: ${f.member}`] : []), ...f.evidence], signer: r.signature,
-        recommended: r.changed ? 'Scan again: the file changed while it was read.' : 'Quarantine it unless you know exactly what it is.', key: `${r.sha256}|${f.rule}|${where}` });
-      job.found.push({ incident: inc?.id || null, path: where, rule: f.rule, title: f.title, severity: f.severity, confidence: f.confidence, evidence: f.evidence, member: f.member, sha256: r.sha256, signature: r.signature, changed: !!r.changed, falsePositives: f.falsePositives });
+        recommended: r.changed ? 'Scan again: the file changed while it was read.' : 'Quarantine it unless you know exactly what it is.', key: where === file ? `${r.sha256}|${f.rule}|${where}` : `whole|${f.rule}|${where}` });
+      pushFound(job, { incident: inc?.id || null, path: where, rule: f.rule, title: f.title, severity: f.severity, confidence: f.confidence, evidence: f.evidence, member: f.member,
+        sha256: where === file ? r.sha256 : undefined, signature: r.signature, changed: !!r.changed, falsePositives: f.falsePositives }); // a finding about a whole app has no file hash
     }
   }
 }
@@ -2020,11 +2037,13 @@ async function runFileScan(job) {
 async function quarantineFile(incidentId) {
   const it = INC.list(INCIDENTS_FILE).find((i) => i.id === incidentId);
   if (!it || !it.path) return { ok: false, msg: 'That incident has no file to quarantine.' };
+  if (it.status !== 'open' && it.status !== 'reviewed') return { ok: false, msg: `That incident is ${it.status} already.` };
   if (!it.sha256) return { ok: false, msg: `This finding is about ${it.path} as a whole (an app or installer). Move it to the Trash yourself if you don't want it.` };
   const file = it.path, bad = fileRootProblem(file); if (bad) return { ok: false, msg: bad };
   let st; try { st = fs.lstatSync(file); } catch { INC.setStatus(INCIDENTS_FILE, it.id, 'resolved', 'the file is gone'); INC_KEYS = null; return { ok: true, msg: 'It is already gone.' }; }
   if (!st.isFile()) return { ok: false, msg: `${file} is not a regular file any more. Scan again.` };
   if (st.uid !== process.getuid()) return { ok: false, msg: 'That file belongs to another user, so DevMon won\'t move it.' };
+  if (st.nlink > 1) return { ok: false, msg: `${path.basename(file)} is hard-linked from somewhere else too, so moving it wouldn't remove it. Move it to the Trash yourself, or delete every copy.` };
   let sha; try { sha = fileSha(file); } catch (e) { return { ok: false, msg: `Couldn't read it: ${e.code || e.message}` }; }
   if (sha !== it.sha256) return { ok: false, msg: `${path.basename(file)} changed since the scan. Scan again before quarantining it.` };
   const q = newQuarantine({ kind: 'file', from: file, name: 'item', label: path.basename(file), sha256: sha, mode: st.mode & 0o7777, size: st.size, incident: it.id, rule: it.rule });

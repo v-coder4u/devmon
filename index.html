@@ -1052,6 +1052,7 @@ function drawFileScan(v, inc) {
   const hist = (inc.items || []).slice(0, 30);
   $('fileScan').innerHTML = `${head}
     ${found.length ? `<div class="sec-list">${found.map(row).join('')}</div>` : j && !running ? '<div style="margin-top:8px">Nothing suspicious found in what was checked.</div>' : ''}
+    ${j?.foundMore ? `<div class="sub" style="margin-top:6px">And ${j.foundMore} more, not listed here; they are all in the incident history.</div>` : ''}
     ${notes}
     ${hist.length ? `<details><summary>Incident history (${inc.total}${inc.open ? `, ${inc.open} open` : ''})</summary><div class="sec-fine">${hist.map((i) => `<div><span class="sec-lv ${esc(i.severity)}">${esc(i.severity)}</span> ${esc(i.title || i.rule || i.category)} <span class="sub">· ${esc(short(i.path) || i.source || '')} · ${ago(i.at)}</span></div><div class="sub">${esc(i.status)}</div>`).join('')}</div>
       ${inc.chain && !inc.chain.ok ? `<div class="dm-note">The incident log was changed outside DevMon (line ${inc.chain.brokenAt}). Something may be covering its tracks.</div>` : ''}</details>` : ''}

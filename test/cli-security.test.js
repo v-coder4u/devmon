@@ -52,3 +52,11 @@ test('wrong usage explains itself with exit code 2', async () => {
   assert.strictEqual(r.code, 2);
   assert.match(r.err + r.out, /--file|--folder/);
 });
+
+test('names from scanned files cannot send terminal control codes', async () => {
+  const { zip } = require('./scan-fixtures.js');
+  const d = H.tempDir('esc'); fs.writeFileSync(path.join(d, 'x.zip'), zip([{ name: 'a\x1b[2K\x1b]52;c;aGk=\x07.com', data: EICAR }]));
+  const r = await cli('scan', '--folder', d);
+  assert.match(r.out, /EICAR_Test_File/);
+  assert.ok(!/[\x1b\x07]/.test(r.out), JSON.stringify(r.out));
+});

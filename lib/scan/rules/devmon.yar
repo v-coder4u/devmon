@@ -5,6 +5,7 @@
 // author, and false_positives (when it is known to fire on something harmless).
 // A rule names a *behaviour*, never a malware family: matching one says what the file does, not who wrote it.
 // Rules run in DevMon's own engine (lib/scan/yara.js): no modules, no for-loops, no xor/base64 strings.
+// Keep every repeat in a regex bounded ({0,400}, not *): a long hostile line must not make a rule slow.
 
 rule EICAR_Test_File {
   meta:
@@ -76,7 +77,7 @@ rule Reverse_Shell {
     author = "DevMon"
     false_positives = "security training material"
   strings:
-    $tcp = /(ba)?sh\s+-i\s*[>&0-9 ]*\/dev\/(tcp|udp)\//
+    $tcp = /(ba)?sh\s+-i[>&0-9 ]{0,20}\/dev\/(tcp|udp)\//
     $nc = /\bnc(at)?\s[-\w ]{0,40}-\w*e\s+\/bin\/(ba|z)?sh/
     $pty = "pty.spawn("
     $sock = "socket.socket("
@@ -139,8 +140,8 @@ rule Keychain_Read_And_Send {
     author = "DevMon"
     false_positives = "deploy scripts that read a token and call an API"
   strings:
-    $read = /security\s+find-(generic|internet)-password\s+[^\n]*-w/
-    $send = /curl\s[^\n]*(-F|--form|-d|--data|-T|--upload-file|-X\s*POST)/
+    $read = /security\s+find-(generic|internet)-password\s[^\n]{0,400}-w/
+    $send = /curl\s[^\n]{0,400}(-F|--form|-d|--data|-T|--upload-file|-X\s*POST)/
   condition:
     $read and $send
 }

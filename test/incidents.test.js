@@ -48,7 +48,7 @@ test('a truncated last line is reported, and the log keeps working', () => {
   const f = file();
   INC.add(f, { category: 'malware', severity: 'low' });
   fs.appendFileSync(f, '{"broken":');
-  assert.strictEqual(INC.verify(f).ok, false);
+  assert.strictEqual(INC.verify(f).incomplete, 1, 'a crash mid-write, not tampering');
   INC.add(f, { category: 'malware', severity: 'low' }); // does not throw
   assert.strictEqual(INC.list(f).length, 2);
 });
@@ -65,4 +65,24 @@ test('fields are limited, so a huge path or evidence list cannot bloat the log',
   assert.ok(a.path.length <= 1024);
   assert.ok(a.evidence.length <= 20 && a.evidence.every((e) => e.length <= 300));
   assert.throws(() => INC.add(f, { category: 'malware', severity: 'apocalyptic' }));
+});
+
+test('a line cut short by a crash, chained over by the next entry, is an incomplete write, not tampering', () => {
+  const f = file();
+  INC.add(f, { category: 'malware', severity: 'low' });
+  fs.appendFileSync(f, '{"type":"incident","id":"inc-');
+  INC.add(f, { category: 'malware', severity: 'low' });
+  const v = INC.verify(f);
+  assert.strictEqual(v.ok, true);
+  assert.strictEqual(v.incomplete, 1);
+});
+
+test('removing the newest lines is noticed', () => {
+  const f = file();
+  for (let i = 0; i < 3; i++) INC.add(f, { category: 'malware', severity: 'low' });
+  const lines = fs.readFileSync(f, 'utf8').trim().split('\n');
+  fs.writeFileSync(f, lines.slice(0, 2).join('\n') + '\n');
+  const v = INC.verify(f);
+  assert.strictEqual(v.ok, false);
+  assert.strictEqual(v.truncated, true);
 });

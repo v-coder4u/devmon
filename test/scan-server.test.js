@@ -21,7 +21,7 @@ function freshDownloads(files) {
 const scan = async (kind, p) => { const r = await S.startFileScan(kind, p); assert.ok(r.ok, r.msg); return S.waitFileScan(); };
 const found = (v) => v.found.map((f) => `${path.relative(DL, f.path)}:${f.rule}`).sort();
 
-test.beforeEach(() => { linuxHooks(); S.forgetScanCache(); });
+test.beforeEach(() => { linuxHooks(); S.forgetScanCache(); S.getConfig().scanExclusions = []; }); // one test marks EICAR's hash as a false positive
 
 test("DevMon's state folder is private, and so is the quarantine", () => {
   assert.strictEqual(fs.statSync(S.STATE_DIR).mode & 0o077, 0);
@@ -229,4 +229,63 @@ test('a signed app whose seal is broken is reported as changed after signing', a
   Object.assign(S._scanHooks, { platform: 'darwin', xattr: async () => null, codesign: async () => 'Executable=x\nAuthority=Developer ID Application: Good Corp (GOOD123456)\nTeamIdentifier=GOOD123456\n', verify: async () => ({ ok: false, err: 'Tampered.app: a sealed resource is missing or invalid' }) });
   const v = await scan('downloads');
   assert.ok(v.found.some((f) => f.rule === 'Signature_Broken' && f.path === path.join(DL, 'Tampered.app')));
+});
+
+// ---- fixes from the security review ----
+test('a second scan keeps the incident of a finding that is still open, so its buttons stay', async () => {
+  freshDownloads({ 'k.com': EICAR });
+  const a = (await scan('downloads')).found.find((f) => f.rule === 'EICAR_Test_File').incident;
+  S.forgetScanCache();
+  const b = (await scan('downloads')).found.find((f) => f.rule === 'EICAR_Test_File').incident;
+  assert.ok(a); assert.strictEqual(b, a);
+});
+
+test('a file a quick scan skipped is still read when you scan it on purpose', async () => {
+  freshDownloads({ 'pool.bin': Buffer.concat([Buffer.alloc(300 << 10, 1), Buffer.from('\0stratum+tcp://pool.example:3333\0')]) });
+  const q = await scan('downloads');
+  assert.ok(!found(q).includes('pool.bin:Coin_Miner'));
+  const f = await scan('folder', DL);
+  assert.ok(found(f).includes('pool.bin:Coin_Miner'), JSON.stringify(found(f)));
+});
+
+test('a file that times out becomes a low incident, not just a line in the errors', async () => {
+  freshDownloads({ 'slow.sh': '#!/bin/sh\necho hi\n' });
+  S._scanHooks.timeoutMs = 1;
+  await scan('downloads');
+  const inc = S.incidentsView().items.find((i) => i.rule === 'Could_Not_Scan' && i.path === path.join(DL, 'slow.sh'));
+  assert.ok(inc); assert.strictEqual(inc.severity, 'low');
+});
+
+test('findings about a whole app carry no file hash, so the page offers Move to Trash, not Quarantine', async () => {
+  freshDownloads({ 'Google Chrome.app/Contents/MacOS/Google Chrome': machO('x') });
+  Object.assign(S._scanHooks, { platform: 'darwin', xattr: async () => null, codesign: async () => 'x: code object is not signed at all', verify: async () => ({ ok: true }) });
+  const v = await scan('downloads');
+  const f = v.found.find((x) => x.rule === 'Impersonates_Known_App');
+  assert.strictEqual(f.sha256, undefined);
+});
+
+test('a scan of a link to a folder scans the folder it points to', async () => {
+  freshDownloads({ 'real/e.com': EICAR });
+  const l = path.join(H.tempDir('lnk'), 'to-real'); fs.symlinkSync(path.join(DL, 'real'), l);
+  const v = await scan('folder', l);
+  assert.ok(v.scanned >= 1);
+  assert.ok(v.found.some((f) => f.rule === 'EICAR_Test_File'));
+});
+
+test('quarantine refuses hard-linked files and incidents that are not open', async () => {
+  freshDownloads({ 'h.com': EICAR });
+  fs.linkSync(path.join(DL, 'h.com'), path.join(H.tempDir('hl'), 'other'));
+  await scan('downloads');
+  const r = await S.quarantineFile(incFor('h.com').id);
+  assert.ok(!r.ok); assert.match(r.msg, /linked/);
+  freshDownloads({ 'o.com': EICAR });
+  await scan('downloads');
+  const id = incFor('o.com').id;
+  assert.ok((await S.quarantineFile(id)).ok);
+  assert.ok(!(await S.quarantineFile(id)).ok);
+});
+
+test("DevMon's new state files are git-ignored (older installs keep state in the checkout)", () => {
+  const gi = fs.readFileSync(path.join(H.ROOT, '.gitignore'), 'utf8');
+  for (const f of ['incidents.jsonl', 'incidents.head', 'scan-cache.json', 'quarantine/']) assert.ok(gi.split('\n').some((l) => l.trim() === f || l.trim() === '/' + f), f);
 });

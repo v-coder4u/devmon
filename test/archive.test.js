@@ -93,3 +93,10 @@ test('a big but ordinary member is "too big", not a bomb', () => {
   assert.ok(r.problems.some((p) => /too big/.test(p)));
   assert.ok(!r.problems.some((p) => /bomb/.test(p)));
 });
+
+test('inflating that fails still counts against the total, so repeated oversized members stop early', () => {
+  const many = Array.from({ length: 60 }, (_, i) => ({ name: `m${i}`, data: Buffer.alloc(2 << 20), fakeSize: 10 }));
+  const r = A.unpack('zip', zip(many), LIM);
+  assert.ok(r.problems.length < 10, `${r.problems.length} problems`);
+  assert.match(r.problems.join(), /too big to unpack in full/);
+});

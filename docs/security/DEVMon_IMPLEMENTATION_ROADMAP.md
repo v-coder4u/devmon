@@ -64,12 +64,12 @@ Each phase is its own PR (or a few), built test-first. Every phase follows the s
 | Scan | Files seen / read | Time | Peak memory (process) | Memory 4 s after |
 |---|---|---|---|---|
 | DevMon idle (server loaded, no scan) | n/a | n/a | 52 MB | n/a |
-| Quick (Downloads, Desktop 2 levels, startup folders, /tmp) | 5,061 / 2,248 | 3.6 s | 164 MB | 105 MB |
-| Applications (/Applications + ~/Applications) | 100,392 / 52,586 | 37 s | 230 MB | 85 MB |
+| Quick (Downloads, Desktop 2 levels, startup folders, /tmp; /tmp held 30k temp files that day) | 36,098 / 20,115 | 18 s | 151 MB | ~105 MB |
+| Applications (/Applications + ~/Applications) | 100,392 / 52,586 | 55 s | 194 MB | ~85 MB |
 | Quick again (cache) | 5,061 / 0 | 0.3 s | 99 MB | 73 MB |
 | Applications again (cache) | 100,392 / 0 | 1.0 s | 79 MB | 80 MB |
 
-**Findings on that Mac:**
+Findings on that Mac:**
 - One true finding: a locally created helper app whose Info.plist changed after it was signed. It is reported as medium, with the harmless explanation.
 - The first run found false positives in Chrome's own `install.sh`, the helpers inside Android File Transfer, and Maven `-sources.jar` files. All three were fixed, and each has a regression test.
 

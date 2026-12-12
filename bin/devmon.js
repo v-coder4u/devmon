@@ -110,7 +110,9 @@ async function guard(args) {
 }
 
 // ---------- devmon security: the file scanner, incidents and quarantine from a terminal ----------
-const home = os.homedir(), short = (p) => (p && p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
+// names come from scanned files and archives: control characters would let them drive the terminal (erase lines, set the clipboard)
+const plain = (s) => String(s ?? '').replace(/[\x00-\x1f\x7f-\x9f]/g, '?');
+const home = os.homedir(), short = (p) => plain(p && p.startsWith(home + '/') ? '~' + p.slice(home.length) : p);
 const when = (t) => (t ? new Date(t).toLocaleString() : 'never');
 const SEV_ORDER = ['critical', 'high', 'medium', 'low', 'info'];
 async function security(args) {
@@ -123,7 +125,7 @@ async function security(args) {
     const kind = flags[flag], p = ['file', 'folder'].includes(kind) ? rest[rest.indexOf(flag) + 1] : undefined;
     if (['file', 'folder'].includes(kind) && (!p || p.startsWith('--'))) usage(`${flag} needs a path.`);
     const r = await api('/api/security/scan-files', { kind, path: p ? path.resolve(p) : undefined });
-    if (!r.ok) { console.error(r.msg); process.exit(2); }
+    if (!r.ok) { console.error(plain(r.msg)); process.exit(2); }
     let v;
     for (;;) {
       await new Promise((res) => setTimeout(res, 400));
@@ -136,14 +138,14 @@ async function security(args) {
     else {
       const found = [...v.found].sort((a, b) => SEV_ORDER.indexOf(a.severity) - SEV_ORDER.indexOf(b.severity));
       for (const f of found) {
-        console.log(`${f.severity.toUpperCase().padEnd(8)} ${short(f.path)}${f.member ? ` ▸ ${f.member}` : ''}  ${f.rule}`);
-        console.log(`         ${f.title}`);
-        for (const e of f.evidence.slice(0, 3)) console.log(`         · ${e}`);
+        console.log(`${f.severity.toUpperCase().padEnd(8)} ${short(f.path)}${f.member ? ` ▸ ${plain(f.member)}` : ''}  ${plain(f.rule)}`);
+        console.log(`         ${plain(f.title)}`);
+        for (const e of f.evidence.slice(0, 3)) console.log(`         · ${plain(e)}`);
         if (f.incident) console.log(`         incident ${f.incident}: devmon security quarantine add ${f.incident}`);
       }
       const secs = ((v.endedAt - v.startedAt) / 1000).toFixed(1);
       console.log(`${found.length ? `Found ${found.length} thing${found.length > 1 ? 's' : ''} to look at.` : 'Nothing found.'} Scanned ${v.scanned} file${v.scanned === 1 ? '' : 's'} (${v.skipped} skipped, ${v.cached} unchanged since the last scan) in ${secs} s${v.status === 'cancelled' ? '; the scan was cancelled' : ''}.`);
-      if (v.errorCount) console.log(`${v.errorCount} couldn't be read, e.g. ${short(v.errors[0].path)}: ${v.errors[0].error}`);
+      if (v.errorCount) console.log(`${v.errorCount} couldn't be read, e.g. ${short(v.errors[0].path)}: ${plain(v.errors[0].error)}`);
       if (v.notChecked) console.log(`Not checked: ${v.notChecked}.`);
     }
     process.exit(v.found.length ? 1 : 0);
@@ -152,13 +154,13 @@ async function security(args) {
     const v = await api('/api/security/incidents'), items = rest.includes('--all') ? v.items : v.items.filter((i) => i.status === 'open');
     if (json) { console.log(JSON.stringify({ ...v, items }, null, 2)); return; }
     if (!items.length) console.log(rest.includes('--all') ? 'No incidents yet.' : 'No open incidents. (--all shows reviewed and closed ones too.)');
-    for (const i of items) console.log(`${i.id}  ${when(i.at)}  ${i.severity.padEnd(8)} ${i.status.padEnd(14)} ${i.rule || i.category}  ${short(i.path) || ''}`);
+    for (const i of items) console.log(`${i.id}  ${when(i.at)}  ${i.severity.padEnd(8)} ${i.status.padEnd(14)} ${plain(i.rule || i.category)}  ${short(i.path) || ''}`);
     if (!v.chain.ok) console.log(`Warning: the incident log was changed outside DevMon (line ${v.chain.brokenAt}).`);
     return;
   }
   if (sub === 'incident') {
     const [id, action, ...why] = rest.filter((a) => a !== '--json'); if (!id || !action) usage();
-    const r = await api('/api/security/incident', { id, action, reason: why.join(' ') }); console.log(r.msg); process.exit(r.ok ? 0 : 1);
+    const r = await api('/api/security/incident', { id, action, reason: why.join(' ') }); console.log(plain(r.msg)); process.exit(r.ok ? 0 : 1);
   }
   if (sub === 'quarantine') {
     const [what, id] = rest;
@@ -166,11 +168,11 @@ async function security(args) {
       const q = (await api('/api/security')).quarantine;
       if (json) { console.log(JSON.stringify(q, null, 2)); return; }
       if (!q.length) console.log('Quarantine is empty.');
-      for (const r of q) console.log(`${r.qid}  ${when(r.at)}  ${short(r.from)}${r.rule ? `  (${r.rule})` : ''}`);
+      for (const r of q) console.log(`${r.qid}  ${when(r.at)}  ${short(r.from)}${r.rule ? `  (${plain(r.rule)})` : ''}`);
       return;
     }
-    if (what === 'add' && id) { const r = await api('/api/security/quarantine-file', { id }); console.log(r.msg); process.exit(r.ok ? 0 : 1); }
-    if (what === 'restore' && id) { const r = await api('/api/security/restore', { qid: id }); console.log(r.msg); process.exit(r.ok ? 0 : 1); }
+    if (what === 'add' && id) { const r = await api('/api/security/quarantine-file', { id }); console.log(plain(r.msg)); process.exit(r.ok ? 0 : 1); }
+    if (what === 'restore' && id) { const r = await api('/api/security/restore', { qid: id }); console.log(plain(r.msg)); process.exit(r.ok ? 0 : 1); }
     usage();
   }
   if (sub === 'status' || !sub) {
