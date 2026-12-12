@@ -51,7 +51,33 @@ Click the Disk card to see your home folder as coloured blocks, sized by the spa
 Instructions hidden in a web page, an issue or a package can talk an agent into something harmful. With the hooks connected, DevMon checks every command (and every file read or edit) before Claude Code, Codex or Gemini CLI runs it. It looks for running code downloaded on the spot, reading SSH keys or cloud logins, sending files to another computer, wiping your home folder or the disk, adding something that starts by itself, turning off Gatekeeper, SIP or the firewall, and changing DevMon's own settings or the agent's hooks. Claude Code asks you first, with DevMon's reason. Codex and Gemini CLI can't ask from a hook, so they're stopped and told to leave it to you. Everyday work (`rm -rf node_modules`, `curl localhost`, `ssh`, `git push`) isn't affected. It's a tripwire for the obvious moves, not a sandbox, and it can be turned off on the guard card.
 
 **Helps after a bad link.**
-"I clicked a bad link" on the Security page checks what a malicious link usually leaves on a Mac: browser extensions installed by a policy, in developer mode or by a program; sites allowed to send notifications (the fake "your Mac is infected" pop-ups); recent downloads that are scripts or unsigned apps and installers; commands you were talked into pasting (download-and-run, hidden base64, removing macOS's download warning, fake password prompts); a proxy, hand-set DNS or `/etc/hosts` faking a login site; configuration profiles. Then it lists the steps in order, starting with the one that matters most: change your passwords from another device. It reads only, and checks signatures offline. It isn't an antivirus (macOS's XProtect is), and nothing on a Mac can show a password typed into a fake page.
+"I clicked a bad link" on the Security page checks what a malicious link usually leaves on a Mac: browser extensions installed by a policy, in developer mode or by a program; sites allowed to send notifications (the fake "your Mac is infected" pop-ups); recent downloads that are scripts or unsigned apps and installers; commands you were talked into pasting (download-and-run, hidden base64, removing macOS's download warning, fake password prompts); a proxy, hand-set DNS or `/etc/hosts` faking a login site; configuration profiles. Then it lists the steps in order, starting with the one that matters most: change your passwords from another device. It reads only, and checks signatures offline. Nothing on a Mac can show a password typed into a fake page.
+
+**Scans files for malware, when you ask.**
+"Scan files" on the Security page (or `devmon security scan`) checks Downloads, your Applications, the places malware usually lands (quick scan), a folder or file you pick, or everything (full scan). It recognises files by their contents, not their names, and looks for:
+- files on a list of known bad SHA-256 hashes;
+- what DevMon's bundled rules describe: fake "enter your password" dialogs, downloaded code run on the spot, hidden (base64) commands, remote-control shells, keychain dumps, collectors of browser passwords and crypto wallets, files sent off to Telegram or Discord bots, hidden miners, and switching off Gatekeeper;
+- names that hide what a file is (`invoice.pdf.app`, right-to-left characters);
+- archives, opened in memory: zip, tar, gzip and installer packages (`.pkg`, including their install scripts). Decompression bombs, and members that climb out of their folder or link to your keys, are findings too.
+
+On macOS it also checks code signatures:
+- an app or program from the internet that nobody signed;
+- an app changed after it was signed;
+- an app named like Chrome, Microsoft's apps, 1Password, VLC or Sublime Text that isn't signed by their real developer.
+
+What to do with a finding:
+- **Quarantine** moves the file into a private folder where it can't run. **Restore** checks it is unchanged, then puts it back.
+- **Move to Trash** is offered for whole apps.
+- **Not a problem** stops that rule flagging that exact file again.
+
+Every finding goes into an incident log whose entries are chained together by hashes, so editing or deleting a line shows up. Agent-guard catches go there too. Nothing is ever run, uploaded or deleted. The rules are bundled with DevMon and nothing is downloaded. Files unchanged since the last scan aren't read again, so a second scan takes seconds.
+
+What it doesn't do:
+- It doesn't watch new files as they arrive.
+- It can't catch brand-new malware that no rule describes.
+- Its list of known-bad hashes is tiny until signed rule updates arrive.
+
+macOS's own XProtect keeps running alongside it.
 
 **Checks what starts by itself.**
 The Security card lists everything set to run on its own (launch agents and daemons, systemd services and autostart entries on Linux, crontab, and suspicious lines in shell startup files like `~/.zshrc`) and explains anything that looks like something an attacker left behind: code downloaded and run on the spot, remote-control shells, hidden or temporary folders, unsigned programs, fake `com.apple` names. "Disable" stops it and moves it to a quarantine folder (a shell or crontab line is commented out instead); Restore puts it back, and "Trust" stops it being flagged until it changes. Nothing is ever deleted, nothing leaves your machine, and it only runs when you click Scan. The same Scan also checks every program running right now: one running from a temporary folder or Downloads, named like part of macOS but living elsewhere, kept in a hidden folder, unsigned (outside your home folder, where your own builds live), or whose file was deleted after it started, and one level more serious if it also accepts network connections. You can show it in Finder, quit it (your own programs only; others get the `sudo kill` command) or trust it until it's updated. Every Scan also shows whether the system's own protection is on: the firewall, FileVault, Gatekeeper, System Integrity Protection and automatic security updates (on Linux: disk encryption, ufw/firewalld and unattended upgrades), plus sharing services like Remote Login that are worth knowing about. "Open Settings" takes you to the right page; DevMon never changes these itself.

@@ -30,6 +30,49 @@ Each phase is its own PR (or a few), built test-first. Every phase follows the s
 
 **Done when**: all of the above pass on macOS and Linux CI, and a real-Mac Downloads scan runs read-only with no false highs.
 
+### Phase 1 status (2026-12-12)
+
+**Done**, with tests:
+- Content typing.
+- SHA-256 hashing.
+- The YARA-subset engine (refuses unsupported rules at load).
+- zip, tar, gzip, cpio and xar (`.pkg`) readers with bomb, depth and size limits.
+- 15 bundled rules.
+- The hash list: EICAR only, because DevMon does not invent hashes.
+- Misleading-name checks.
+- macOS signature checks: unsigned downloads, broken seals, impersonated apps (only verified team ids), unsigned `.pkg`.
+- Scan jobs (file, folder, downloads, apps, quick, full) in a worker with a watchdog, cancel and progress.
+- The fingerprint cache.
+- The hash-chained incident log, with agent-guard catches persisted (F-7).
+- File quarantine and restore with hash checks.
+- Record validation (F-2, F-3).
+- The private state dir (F-1).
+- Move to Trash for apps.
+- `devmon security …`.
+- The "Scan files" card.
+
+**Not done in Phase 1:**
+- Path and publisher exclusions (only per-file false positives).
+- Scheduled scans.
+- Notarization checks (`spctl` may go online; `stapler` needs Xcode tools).
+- DMG contents (they are only typed).
+- bzip2, xz and 7z (typed, not unpacked).
+- Rule updates.
+
+**Measured on a real Mac** (M-series, macOS 26.5; read-only, state in a temp folder):
+
+| Scan | Files seen / read | Time | Peak memory (process) | Memory 4 s after |
+|---|---|---|---|---|
+| DevMon idle (server loaded, no scan) | n/a | n/a | 52 MB | n/a |
+| Quick (Downloads, Desktop 2 levels, startup folders, /tmp) | 5,061 / 2,248 | 3.6 s | 164 MB | 105 MB |
+| Applications (/Applications + ~/Applications) | 100,392 / 52,586 | 37 s | 230 MB | 85 MB |
+| Quick again (cache) | 5,061 / 0 | 0.3 s | 99 MB | 73 MB |
+| Applications again (cache) | 100,392 / 0 | 1.0 s | 79 MB | 80 MB |
+
+**Findings on that Mac:**
+- One true finding: a locally created helper app whose Info.plist changed after it was signed. It is reported as medium, with the harmless explanation.
+- The first run found false positives in Chrome's own `install.sh`, the helpers inside Android File Transfer, and Maven `-sources.jar` files. All three were fixed, and each has a regression test.
+
 ## Phase 2: real-time adapters
 - Downloads watch (U) with a settle delay and dedupe via the cache.
 - macOS `eslogger` helper (R + FDA, opt-in, observe only) behind a Unix socket; status `unavailable` until installed.
