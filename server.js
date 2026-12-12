@@ -21,10 +21,14 @@ const HOME = os.homedir();
 const CLAUDE_PROJECTS = process.env.CLAUDE_PROJECTS || path.join(HOME, '.claude/projects');
 // Where settings, logs and history live: DEVMON_HOME, else next to server.js if a config.json is already there (older installs), else ~/.devmon
 const STATE_DIR = process.env.DEVMON_HOME || (fs.existsSync(path.join(__dirname, 'config.json')) ? __dirname : path.join(HOME, '.devmon'));
-fs.mkdirSync(STATE_DIR, { recursive: true });
+fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+// Private to the user: history, logs, quarantine and incidents live here. Older installs keep state in DevMon's own
+// folder (a git checkout): that folder keeps its mode, and only the private parts inside it are locked down.
+const lockDir = (d) => { try { fs.mkdirSync(d, { recursive: true, mode: 0o700 }); if (fs.statSync(d).mode & 0o077) fs.chmodSync(d, 0o700); } catch {} };
+if (STATE_DIR !== __dirname) lockDir(STATE_DIR);
 const CONFIG_FILE = path.join(STATE_DIR, 'config.json');
 const LOG_DIR = path.join(STATE_DIR, 'logs');
-fs.mkdirSync(LOG_DIR, { recursive: true });
+lockDir(LOG_DIR);
 // Optional folder holding your projects: only used to look for .next caches. Without it, DevMon scans the folders of your dev servers.
 const ROOT = process.env.DEVMON_ROOT || (() => { try { return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')).root; } catch { return null; } })() || null;
 const GB = 2 ** 30, MB = 2 ** 20;
@@ -1165,14 +1169,25 @@ function quarantineList() {
   // the id is the folder's own name (checked), never what record.json claims, so it is safe to put in the page
   return dirs.filter((q) => QID.test(q)).map((q) => { try { return { ...JSON.parse(fs.readFileSync(path.join(QUARANTINE, q, 'record.json'), 'utf8')), qid: q }; } catch { return null; } }).filter(Boolean).sort((a, b) => b.at - a.at);
 }
-const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 }, secrets: SECRETS_V.view || { idle: true, items: [] }, system: SYSV.view || { idle: true, items: [], toLookAt: 0 }, afterLink: LINKV.view || { idle: true, items: [], toLookAt: 0 } });
+const securityView = () => ({ ...(SECV.view || { idle: true, items: [] }), quarantine: quarantineList(), programs: PROGV.view || { idle: true, items: [], fine: 0 }, secrets: SECRETS_V.view || { idle: true, items: [] }, system: SYSV.view || { idle: true, items: [], toLookAt: 0 }, afterLink: LINKV.view || { idle: true, items: [], toLookAt: 0 }, files: fileScanView(), incidents: (() => { const v = incidentsView(); return { open: v.open, total: v.total, chainOk: v.chain.ok }; })() });
 const moveFile = (from, to) => { try { fs.renameSync(from, to); } catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(from, to); fs.unlinkSync(from); } };
 const stamp = () => new Date().toISOString().slice(0, 16).replace('T', ' ');
 function newQuarantine(record) {
+  lockDir(QUARANTINE);
   const qid = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`, dir = path.join(QUARANTINE, qid);
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { mode: 0o700 });
   const rec = { ...record, qid, at: Date.now() };
-  return { dir, rec, save: () => fs.writeFileSync(path.join(dir, 'record.json'), JSON.stringify(rec, null, 2)) };
+  return { dir, rec, save: () => fs.writeFileSync(path.join(dir, 'record.json'), JSON.stringify(rec, null, 2), { mode: 0o600 }) };
+}
+const fileSha = (f) => { const h = crypto.createHash('sha256'), fd = fs.openSync(f, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW); try { const b = Buffer.alloc(1 << 20); let n; while ((n = fs.readSync(fd, b, 0, b.length, null))) h.update(b.subarray(0, n)); } finally { fs.closeSync(fd); } return h.digest('hex'); };
+// Restore trusts nothing in record.json it doesn't check: where it goes back to, and under what name.
+function recordProblem(rec) {
+  const clean = (p) => typeof p === 'string' && path.isAbsolute(p) && path.normalize(p) === p && !p.split('/').includes('..');
+  if (rec.kind === 'cron') return null;
+  if (rec.kind === 'shell') return SHELL_FILES.map((n) => path.join(SEC_HOME, n)).includes(rec.from) ? null : 'This quarantine record points at a file DevMon never disables. Nothing was restored.';
+  if (['launchagent', 'systemd', 'autostart'].includes(rec.kind)) return clean(rec.from) && userDirs().includes(path.dirname(rec.from)) && rec.name === path.basename(rec.from) ? null : 'This quarantine record points outside your startup folders. Nothing was restored.';
+  if (rec.kind === 'file') return clean(rec.from) && rec.name === 'item' && /^[0-9a-f]{64}$/.test(rec.sha256 || '') && !fileRootProblem(rec.from) ? null : 'This quarantine record has been changed or points outside your home folder. Nothing was restored.';
+  return 'Unknown kind of quarantine record. Nothing was restored.';
 }
 // Comment out one exact line of text (still where the scan saw it). Returns the new text, null if it changed, or
 // { refused } when it can't be done safely. In a shell file it becomes `true # …`, so an if/then or function body
@@ -1212,7 +1227,8 @@ async function quarantineItem(id) {
   const unit = path.basename(it.file);
   if (it.kind === 'launchagent') await _secHooks.launchctl(['bootout', `gui/${process.getuid()}/${it.label}`]); // may not be loaded: fine
   if (it.kind === 'systemd') await _secHooks.systemctl(['disable', '--now', unit]);
-  const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, name: unit, reasons: it.reasons });
+  let sha = null; try { sha = fileSha(it.file); } catch {}
+  const q = newQuarantine({ kind: it.kind, from: it.file, label: it.label, name: unit, reasons: it.reasons, sha256: sha });
   q.save(); // the record first: if anything after the move fails, it's still listed and can be restored
   try { moveFile(it.file, path.join(q.dir, unit)); } catch (e) { fs.rmSync(q.dir, { recursive: true, force: true }); return { ok: false, msg: `Couldn't move it: ${e.message}` }; }
   gone();
@@ -1222,7 +1238,13 @@ async function quarantineItem(id) {
 async function restoreItem(qid) {
   const rec = quarantineList().find((r) => r.qid === qid);
   if (!rec) return { ok: false, msg: 'Nothing like that in quarantine.' };
+  const bad = recordProblem(rec); if (bad) return { ok: false, msg: bad };
   const dir = path.join(QUARANTINE, rec.qid);
+  if (rec.kind === 'file') return restoreFile(rec, dir);
+  if (rec.sha256 && rec.kind !== 'shell' && rec.kind !== 'cron') {
+    let now = null; try { now = fileSha(path.join(dir, rec.name)); } catch {}
+    if (now !== rec.sha256) return { ok: false, msg: `The quarantined copy of ${rec.label} changed since it was put there, so DevMon won't put it back.` };
+  }
   if (rec.kind === 'shell' || rec.kind === 'cron') {
     let cur;
     if (rec.kind === 'shell') cur = readShell(rec.from);
@@ -1733,6 +1755,275 @@ async function openSettings(id) {
   const r = await _sysHooks.open(url);
   return r.ok ? { ok: true, msg: 'Opened System Settings.' } : { ok: false, msg: r.err.split('\n')[0] || "Couldn't open System Settings." };
 }
+
+// ---------- security, step 7: scanning files ----------
+// On-demand scans of a file, a folder, Downloads, Applications, the usual landing places (quick) or everything (full).
+// Files are read in a worker thread (lib/scan/worker.js: no links followed, FIFOs never opened, bounded memory, a
+// watchdog per file) and judged by lib/scan/engine.js: content type, SHA-256 against the bundled list, the bundled
+// YARA-subset rules, misleading names, and archives (zip/tar/gzip/pkg) looked into. On macOS, programs and installers
+// also get their code signature and download mark checked here (_scanHooks), never by running them. Findings become
+// incidents (lib/security/incidents.js, hash-chained). Quarantine moves a file into <state>/quarantine (700), and
+// restore checks its SHA-256 first. One scan at a time; DevMon's own folders are never scanned.
+const ENGINE = require('./lib/scan/engine.js');
+const INC = require('./lib/security/incidents.js');
+const { Worker } = require('worker_threads');
+const INCIDENTS_FILE = path.join(STATE_DIR, 'incidents.jsonl');
+const SCAN_CACHE_FILE = path.join(STATE_DIR, 'scan-cache.json');
+const _scanHooks = {
+  platform: process.platform, timeoutMs: 15000, extraRoots: null, tempRoots: null,
+  xattr: async (f) => { const r = await run('xattr', ['-p', 'com.apple.quarantine', f], 5000); return r.ok ? r.out.trim() : null; },
+  codesign: async (f) => (await run('codesign', ['-dv', '--verbose=2', f], 15000)).err,
+  verify: async (f) => { const r = await run('codesign', ['--verify', '--strict', f], 30000); return { ok: r.ok, err: r.err }; },
+  pkgSig: async (f) => { const r = await run('pkgutil', ['--check-signature', f], 15000); return r.out + r.err; },
+};
+// Known apps and the developer (team) that signs them. Each one was checked against a real signed copy or a public
+// catalog listing; add more only the same way, because a wrong id would call a real app fake.
+const KNOWN_APPS = {
+  'google chrome': ['EQHXZ8M8AV', 'Google'], 'microsoft teams': ['UBF8T346G9', 'Microsoft'], 'microsoft word': ['UBF8T346G9', 'Microsoft'],
+  'microsoft excel': ['UBF8T346G9', 'Microsoft'], 'microsoft outlook': ['UBF8T346G9', 'Microsoft'], 'microsoft powerpoint': ['UBF8T346G9', 'Microsoft'],
+  'onedrive': ['UBF8T346G9', 'Microsoft'], '1password': ['2BUA8C4S2C', '1Password'], 'vlc': ['75GAHG3SZQ', 'VideoLAN'], 'sublime text': ['Z6D26JE4Y4', 'Sublime HQ'],
+};
+const SCAN_KINDS = ['file', 'folder', 'downloads', 'apps', 'quick', 'full'];
+const BORING = /\.(jpe?g|png|gif|heic|webp|tiff?|bmp|svg|ico|mp4|mov|m4v|avi|mkv|webm|mp3|m4a|wav|aac|flac|ogg|txt|md|csv|tsv|json|xml|ya?ml|html?|css|log|pdf|docx?|xlsx?|pptx?|key|numbers|pages|ttf|otf|woff2?|psd|sketch|fig|sqlite|db|lock|map)$/i;
+let SCANJ = { job: null, last: null, worker: null, cache: null };
+let INC_KEYS = null; // "<key>" of incidents still open, so a rescan doesn't add the same one again
+
+function addIncident(f) {
+  try {
+    if (f.key) { INC_KEYS = INC_KEYS || new Set(INC.list(INCIDENTS_FILE).filter((i) => !['restored', 'resolved', 'false-positive'].includes(i.status)).map((i) => i.key).filter(Boolean)); if (INC_KEYS.has(f.key)) return null; }
+    const e = INC.add(INCIDENTS_FILE, f); if (f.key && INC_KEYS) INC_KEYS.add(f.key); return e;
+  } catch { return null; }
+}
+const incidentsView = () => { const items = INC.list(INCIDENTS_FILE); return { items: items.slice(0, 500), total: items.length, open: items.filter((i) => i.status === 'open').length, chain: INC.verify(INCIDENTS_FILE) }; };
+function incidentAction(id, action, reason) {
+  const it = INC.list(INCIDENTS_FILE).find((i) => i.id === id);
+  if (!it) return { ok: false, msg: 'No such incident.' };
+  if (!['reviewed', 'false-positive', 'ignored', 'resolved'].includes(action)) return { ok: false, msg: 'Unknown action.' };
+  const why = String(reason || '').trim().slice(0, 300);
+  if (action === 'ignored' && !why) return { ok: false, msg: 'Say why you are ignoring it, so the history makes sense later.' };
+  if (action === 'false-positive') {
+    if (!it.sha256 || !it.rule) return { ok: false, msg: "This one isn't tied to a file's contents, so it can't be marked as a false positive. Mark it reviewed instead." };
+    config.scanExclusions = [...(config.scanExclusions || []).filter((x) => !(x.sha256 === it.sha256 && x.rule === it.rule)), { sha256: it.sha256, rule: it.rule, at: Date.now(), reason: why || null, path: it.path }].slice(-2000);
+    saveConfig(); SCANJ.cache = null; try { fs.unlinkSync(SCAN_CACHE_FILE); } catch {}
+    INC.setStatus(INCIDENTS_FILE, id, 'false-positive', why || 'marked by you');
+    addIncident({ category: 'exclusion', severity: 'info', rule: it.rule, sha256: it.sha256, path: it.path, title: `You marked ${it.rule} as a false positive for this file`, source: 'you' });
+  } else INC.setStatus(INCIDENTS_FILE, id, action, why || null);
+  INC_KEYS = null;
+  return { ok: true, msg: { reviewed: 'Marked as reviewed.', 'false-positive': "Marked as a false positive: this rule won't flag this exact file again.", ignored: 'Ignored.', resolved: 'Marked as resolved.' }[action] };
+}
+
+// where a quarantined file may come from or go back to: inside home or the temp folders, never DevMon's own
+function fileRootProblem(p) {
+  const real = (x) => { try { return fs.realpathSync(x); } catch { return null; } };
+  const dir = real(path.dirname(p)) || path.dirname(p);
+  const roots = [SEC_HOME, ...(_scanHooks.tempRoots || [os.tmpdir(), '/tmp', '/private/tmp'])].map(real).filter(Boolean);
+  if ([STATE_DIR, __dirname].map(real).some((r) => r && (dir === r || dir.startsWith(r + '/')))) return "That is part of DevMon itself; reinstall DevMon instead.";
+  if (!roots.some((r) => dir === r || dir.startsWith(r + '/'))) return 'DevMon only quarantines files in your home folder (or temporary folders). Move it to the Trash yourself, or ask an admin.';
+  return null;
+}
+
+function scanRoots(kind, p) {
+  const H = SEC_HOME, mac = _scanHooks.platform !== 'linux', ex = (xs) => xs.filter((x) => { try { return fs.lstatSync(x).isDirectory(); } catch { return false; } });
+  const sys = (xs) => (_scanHooks.extraRoots ? _scanHooks.extraRoots(kind) : xs);
+  if (kind === 'file' || kind === 'folder') return [p];
+  if (kind === 'downloads') return ex([path.join(H, 'Downloads')]);
+  if (kind === 'apps') return ex(mac ? [...sys(['/Applications']), path.join(H, 'Applications')] : [...sys(['/opt']), path.join(H, 'Applications'), path.join(H, '.local/bin')]);
+  if (kind === 'quick') return ex([path.join(H, 'Downloads'), path.join(H, 'Desktop'), ...(mac ? [path.join(H, 'Library/LaunchAgents'), ...sys(['/Library/LaunchAgents', '/Library/LaunchDaemons', '/Users/Shared', '/tmp'])] : [path.join(H, '.config/autostart'), path.join(H, '.local/bin'), ...sys(['/tmp', '/var/tmp', '/dev/shm'])])]);
+  return ex([H, ...sys(mac ? ['/Applications', '/Library/LaunchAgents', '/Library/LaunchDaemons', '/Users/Shared', '/usr/local', '/opt'] : ['/opt', '/usr/local', '/tmp', '/var/tmp', '/dev/shm'])]);
+}
+// folders never walked: DevMon itself, online-only cloud folders (reading them downloads everything), other apps'
+// sandboxes (macOS asks about each), and without Full Disk Access the folders macOS would ask about
+function skipDirs(smart) {
+  const H = SEC_HOME, out = new Set([STATE_DIR, __dirname, '/System', '/proc', '/sys', '/dev', path.join(H, 'Library/Mobile Documents'), path.join(H, 'Library/CloudStorage'), path.join(H, 'Library/Containers'), path.join(H, 'Library/Group Containers'), path.join(H, '.Trash')]);
+  if (smart) out.add(path.join(H, 'Library/Caches'));
+  if (_scanHooks.platform !== 'linux' && SEC_HOME === HOME && _diskHooks.mustAsk()) for (const f of TCC_FOLDERS) out.add(path.join(H, f));
+  return out;
+}
+async function* walk(roots, job) {
+  const skip = skipDirs(job.smart);
+  for (const root of roots) {
+    let st; try { st = fs.lstatSync(root); } catch (e) { job.errors.push({ path: root, error: e.code || e.message }); continue; }
+    if (st.isFile()) { yield root; continue; }
+    if (!st.isDirectory()) continue;
+    const stack = [root];
+    while (stack.length) {
+      if (job.cancelled) return;
+      const dir = stack.pop(); let ents;
+      try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (e) { if (dir === root || job.errors.length < 50) job.errors.push({ path: dir, error: e.code === 'EPERM' || e.code === 'EACCES' ? 'no permission to look inside' : e.code }); continue; }
+      for (const e of ents) {
+        const p = path.join(dir, e.name);
+        if (e.isSymbolicLink()) continue;
+        if (e.isDirectory()) {
+          if (skip.has(p) || e.name === '.git' || (job.smart && e.name === 'node_modules') || /\.photoslibrary$/.test(e.name)) { job.skippedDirs++; continue; }
+          try { if (fs.lstatSync(p).dev !== st.dev) continue; } catch { continue; } // another disk
+          stack.push(p);
+        } else if (e.isFile()) yield p;
+      }
+    }
+  }
+}
+
+function scanCache() {
+  if (SCANJ.cache) return SCANJ.cache;
+  let c = null; try { c = JSON.parse(fs.readFileSync(SCAN_CACHE_FILE, 'utf8')); } catch {}
+  const version = ENGINE.bundled().version;
+  SCANJ.cache = c && c.version === version ? { version, map: new Map(Object.entries(c.entries || {})) } : { version, map: new Map() };
+  return SCANJ.cache;
+}
+function saveScanCache() {
+  const c = SCANJ.cache; if (!c) return;
+  const entries = [...c.map].slice(-50000); // the newest
+  try { const tmp = SCAN_CACHE_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify({ version: c.version, entries: Object.fromEntries(entries) }), { mode: 0o600 }); fs.renameSync(tmp, SCAN_CACHE_FILE); } catch {}
+}
+
+// one file through the worker, with a watchdog: a file that takes too long gets the worker stopped and replaced
+function workerScan(file, smart) {
+  return new Promise((resolve) => {
+    if (!SCANJ.worker) {
+      SCANJ.worker = new Worker(path.join(__dirname, 'lib/scan/worker.js'), { workerData: { exclusions: config.scanExclusions || [] }, resourceLimits: { maxOldGenerationSizeMb: 256 } });
+      SCANJ.worker.unref();
+    }
+    const w = SCANJ.worker, id = crypto.randomBytes(6).toString('hex');
+    const done = (r) => { clearTimeout(t); w.off('message', onMsg); w.off('error', onErr); w.off('exit', onExit); resolve(r); };
+    const kill = (why) => { if (SCANJ.worker === w) SCANJ.worker = null; w.terminate().catch(() => {}); done({ path: file, error: why }); };
+    const t = setTimeout(() => kill(`took too long (over ${Math.round(_scanHooks.timeoutMs / 1000) || 1} s), so it was skipped`), _scanHooks.timeoutMs);
+    const onMsg = (m) => { if (m.id === id) done(m.result); };
+    const onErr = (e) => kill(`the scanner stopped on this file (${e.message})`);
+    const onExit = () => kill('the scanner stopped on this file');
+    w.on('message', onMsg); w.on('error', onErr); w.on('exit', onExit);
+    w.postMessage({ id, file, smart });
+  });
+}
+
+const parseQuarantineAttr = (s) => { if (!s) return null; const [, hex, agent] = s.split(';'); const t = parseInt(hex, 16); return { agent: agent || null, at: Number.isFinite(t) ? t * 1000 : null }; };
+// macOS: what the code signature and the download mark say about a program, an app or an installer
+async function osChecks(file, r, job) {
+  if (_scanHooks.platform === 'linux' || r.skipped || r.error) return [];
+  const out = [], app = /^(.*?\.app)\/Contents\/MacOS\/[^/]+$/.exec(file);
+  const target = app ? app[1] : file;
+  if (r.type === 'macho' || r.type === 'macho-fat') {
+    if (job.signed.has(target)) return [];
+    job.signed.add(target);
+    const q = parseQuarantineAttr(await _scanHooks.xattr(target).catch(() => null));
+    const sig = SEC.parseCodesign(await _scanHooks.codesign(target).catch(() => ''));
+    const dl = q ? `downloaded${q.agent ? ` by ${q.agent}` : ''}${q.at ? ` on ${new Date(q.at).toISOString().slice(0, 10)}` : ''}` : null;
+    r.signature = sig ? (sig.signed ? `${sig.name || 'signed'}${sig.team ? ` (${sig.team})` : ''}` : sig.adhoc ? 'ad hoc (no developer)' : 'not signed') : 'unknown';
+    if (dl && sig && !sig.signed) out.push({ provider: 'signature', rule: 'Unsigned_Downloaded_Program', severity: 'medium', confidence: 'medium', title: "A program from the internet that isn't signed by any developer", path: target,
+      evidence: [dl, sig.adhoc ? 'signed only "ad hoc": no developer identity' : 'not signed at all', 'macOS blocks these the first time unless you are talked into opening them anyway'] });
+    if (sig && sig.signed && !sig.apple) {
+      const v = await _scanHooks.verify(target).catch(() => ({ ok: true }));
+      if (!v.ok && /modified|invalid|sealed resource|does not satisfy|not valid/i.test(v.err || '')) out.push({ provider: 'signature', rule: 'Signature_Broken', severity: 'high', confidence: 'medium', title: 'Changed after it was signed', path: target,
+        evidence: [`signed by ${r.signature}`, `codesign: ${(v.err || '').split('\n').find((l) => l.trim()) || 'verification failed'}`.slice(0, 250)] });
+    }
+    const known = app && KNOWN_APPS[path.basename(app[1], '.app').toLowerCase()];
+    if (known && (!sig || !sig.signed || sig.team !== known[0])) out.push({ provider: 'signature', rule: 'Impersonates_Known_App', severity: 'high', confidence: sig ? 'high' : 'medium', title: `Named like ${known[1]}'s app, but not signed by ${known[1]}`, path: target,
+      evidence: [`the real ${path.basename(app[1])} is signed by team ${known[0]} (${known[1]})`, `this one: ${r.signature}`].concat(dl ? [dl] : []) });
+  } else if (r.type === 'xar' && /\.m?pkg$/i.test(file)) {
+    const q = parseQuarantineAttr(await _scanHooks.xattr(file).catch(() => null));
+    const s = await _scanHooks.pkgSig(file).catch(() => '');
+    r.signature = /Status: signed by a developer certificate issued by Apple|Status: signed Apple Software|Status: signed by a certificate trusted/.test(s) ? 'signed' : /Status: no signature/.test(s) ? 'not signed' : 'unknown';
+    if (q && r.signature === 'not signed') out.push({ provider: 'signature', rule: 'Unsigned_Downloaded_Installer', severity: 'medium', confidence: 'medium', title: "An installer from the internet that isn't signed by any developer", path: file,
+      evidence: [`downloaded${q.agent ? ` by ${q.agent}` : ''}`, 'pkgutil: no signature', 'installers run their scripts as administrator'] });
+  }
+  return out;
+}
+
+const jobView = (j) => j && ({ id: j.id, kind: j.kind, roots: j.roots.map((r) => (r.startsWith(SEC_HOME + '/') ? '~' + r.slice(SEC_HOME.length) : r)), status: j.status, startedAt: j.startedAt, endedAt: j.endedAt,
+  files: j.files, scanned: j.scanned, skipped: j.skipped, cached: j.cached, skippedDirs: j.skippedDirs, current: j.status === 'running' ? j.current : null,
+  found: j.found, errors: j.errors.slice(0, 50), errorCount: j.errors.length, rules: j.rules, notChecked: j.notChecked });
+const fileScanView = () => ({ job: jobView(SCANJ.job || SCANJ.last), engine: { version: ENGINE.bundled().version, rules: ENGINE.bundled().rules.count, hashes: ENGINE.bundled().hashes.size } });
+
+async function startFileScan(kind, p) {
+  if (!SCAN_KINDS.includes(kind)) return { ok: false, msg: `Unknown scan "${kind}". Use one of: ${SCAN_KINDS.join(', ')}.` };
+  if (SCANJ.job) return { ok: false, msg: 'A scan is already running. Wait for it or cancel it.' };
+  if (kind === 'file' || kind === 'folder') {
+    p = typeof p === 'string' ? p.trim().replace(/^~(?=\/|$)/, SEC_HOME) : '';
+    if (!p || !path.isAbsolute(p)) return { ok: false, msg: 'Give the full path of what to scan.' };
+    let st; try { st = fs.statSync(p); } catch { return { ok: false, msg: `Nothing at ${p}.` }; }
+    if (kind === 'file' && !st.isFile()) return { ok: false, msg: `${p} is not a file. Scan it as a folder.` };
+    if (kind === 'folder' && !st.isDirectory()) return { ok: false, msg: `${p} is not a folder.` };
+    p = path.resolve(p);
+  }
+  const roots = scanRoots(kind, p);
+  if (!roots.length) return { ok: false, msg: 'Nothing to scan there.' };
+  const job = { id: crypto.randomBytes(4).toString('hex'), kind, roots, smart: !['file', 'folder'].includes(kind), status: 'running', startedAt: Date.now(), files: 0, scanned: 0, skipped: 0, cached: 0, skippedDirs: 0,
+    found: [], errors: [], current: null, cancelled: false, signed: new Set(), rules: ENGINE.bundled().version,
+    notChecked: _scanHooks.platform !== 'linux' && SEC_HOME === HOME && _diskHooks.mustAsk() ? 'Desktop, Documents, Downloads and other private folders (DevMon needs Full Disk Access to read them)' : null };
+  SCANJ.job = job;
+  job.promise = runFileScan(job).catch((e) => { job.errors.push({ path: '', error: e.message }); job.status = 'error'; })
+    .finally(() => { job.endedAt = Date.now(); if (job.status === 'running') job.status = job.cancelled ? 'cancelled' : 'done'; SCANJ.last = job; SCANJ.job = null; saveScanCache();
+      if (SCANJ.worker) { SCANJ.worker.terminate().catch(() => {}); SCANJ.worker = null; } });
+  return { ok: true, msg: `Scanning ${jobView(job).roots.join(', ')}…`, job: job.id };
+}
+const waitFileScan = async () => { const j = SCANJ.job; if (j) await j.promise; return jobView(SCANJ.last); };
+function cancelFileScan() { if (!SCANJ.job) return { ok: false, msg: 'No scan is running.' }; SCANJ.job.cancelled = true; return { ok: true, msg: 'Stopping the scan…' }; }
+
+async function runFileScan(job) {
+  const cache = scanCache();
+  for await (const file of walk(job.roots, job)) {
+    if (job.cancelled) break;
+    job.files++; job.current = file.startsWith(SEC_HOME + '/') ? '~' + file.slice(SEC_HOME.length) : file;
+    if (job.smart && BORING.test(file)) { job.skipped++; continue; }
+    let st; try { st = fs.lstatSync(file); } catch { continue; }
+    const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`, hit = cache.map.get(file);
+    let r;
+    if (hit && hit.k === key) { r = { path: file, ...hit.r }; job.cached++; }
+    else {
+      r = await workerScan(file, job.smart);
+      if (job.cancelled) break;
+      if (!r.error) { r.findings = [...(r.findings || []), ...(await osChecks(file, r, job))]; if (!r.changed) cache.map.set(file, { k: key, r: { skipped: r.skipped, sha256: r.sha256, type: r.type, findings: r.findings, signature: r.signature } }); }
+    }
+    if (r.error) { job.errors.push({ path: file, error: r.error }); continue; }
+    if (r.skipped) { job.skipped++; continue; }
+    job.scanned++;
+    for (const f of r.findings || []) {
+      const where = f.path || file;
+      const inc = addIncident({ category: f.provider === 'signature' ? 'application' : 'malware', source: 'file-scan', severity: f.severity, confidence: f.confidence, rule: f.rule, title: f.title,
+        path: where, sha256: where === file ? r.sha256 : undefined, evidence: [...(f.member ? [`inside the archive: ${f.member}`] : []), ...f.evidence], signer: r.signature,
+        recommended: r.changed ? 'Scan again: the file changed while it was read.' : 'Quarantine it unless you know exactly what it is.', key: `${r.sha256}|${f.rule}|${where}` });
+      job.found.push({ incident: inc?.id || null, path: where, rule: f.rule, title: f.title, severity: f.severity, confidence: f.confidence, evidence: f.evidence, member: f.member, sha256: r.sha256, signature: r.signature, changed: !!r.changed, falsePositives: f.falsePositives });
+    }
+  }
+}
+
+// quarantine the file an incident points at, if it is still exactly what was scanned
+async function quarantineFile(incidentId) {
+  const it = INC.list(INCIDENTS_FILE).find((i) => i.id === incidentId);
+  if (!it || !it.path) return { ok: false, msg: 'That incident has no file to quarantine.' };
+  if (!it.sha256) return { ok: false, msg: `This finding is about ${it.path} as a whole (an app or installer). Move it to the Trash yourself if you don't want it.` };
+  const file = it.path, bad = fileRootProblem(file); if (bad) return { ok: false, msg: bad };
+  let st; try { st = fs.lstatSync(file); } catch { INC.setStatus(INCIDENTS_FILE, it.id, 'resolved', 'the file is gone'); INC_KEYS = null; return { ok: true, msg: 'It is already gone.' }; }
+  if (!st.isFile()) return { ok: false, msg: `${file} is not a regular file any more. Scan again.` };
+  if (st.uid !== process.getuid()) return { ok: false, msg: 'That file belongs to another user, so DevMon won\'t move it.' };
+  let sha; try { sha = fileSha(file); } catch (e) { return { ok: false, msg: `Couldn't read it: ${e.code || e.message}` }; }
+  if (sha !== it.sha256) return { ok: false, msg: `${path.basename(file)} changed since the scan. Scan again before quarantining it.` };
+  const q = newQuarantine({ kind: 'file', from: file, name: 'item', label: path.basename(file), sha256: sha, mode: st.mode & 0o7777, size: st.size, incident: it.id, rule: it.rule });
+  q.save();
+  const dest = path.join(q.dir, 'item');
+  try {
+    try { fs.renameSync(file, dest); }
+    catch (e) { if (e.code !== 'EXDEV') throw e; fs.copyFileSync(file, dest, fs.constants.COPYFILE_EXCL); if (fileSha(dest) !== sha) throw new Error('the copy did not match'); fs.unlinkSync(file); }
+    fs.chmodSync(dest, 0o600); // can't be run from in here
+  } catch (e) { try { if (!fs.existsSync(file) && fs.existsSync(dest)) fs.renameSync(dest, file); } catch {} fs.rmSync(q.dir, { recursive: true, force: true }); return { ok: false, msg: `Couldn't move it: ${e.message}` }; }
+  INC.setStatus(INCIDENTS_FILE, it.id, 'quarantined', 'moved to DevMon\'s quarantine'); INC_KEYS = null;
+  if (SCANJ.last) SCANJ.last.found = SCANJ.last.found.filter((f) => f.path !== file);
+  return { ok: true, msg: `Quarantined ${path.basename(file)}. It can't run from there; Restore puts it back.` };
+}
+async function restoreFile(rec, dir) {
+  const src = path.join(dir, 'item');
+  let sha = null; try { sha = fileSha(src); } catch {}
+  if (sha !== rec.sha256) return { ok: false, msg: `The quarantined copy of ${rec.label} changed since it was put there, so DevMon won't put it back.` };
+  if (fs.existsSync(rec.from)) return { ok: false, msg: `Something is already at ${rec.from}; nothing was overwritten. Move it away, then restore.` };
+  try { fs.mkdirSync(path.dirname(rec.from), { recursive: true }); fs.renameSync(src, rec.from); }
+  catch (e) { if (e.code !== 'EXDEV') return { ok: false, msg: `Couldn't put it back: ${e.message}` }; fs.copyFileSync(src, rec.from, fs.constants.COPYFILE_EXCL); fs.unlinkSync(src); }
+  try { fs.chmodSync(rec.from, (rec.mode ?? 0o644) & 0o777); } catch {}
+  fs.rmSync(dir, { recursive: true, force: true });
+  if (rec.incident) { try { INC.setStatus(INCIDENTS_FILE, rec.incident, 'restored', 'restored by you'); } catch {} INC_KEYS = null; }
+  addIncident({ category: 'quarantine', severity: 'info', source: 'you', title: `Restored ${rec.label} from quarantine`, path: rec.from, sha256: rec.sha256, rule: rec.rule });
+  SCANJ.cache?.map.delete(rec.from);
+  return { ok: true, msg: `Restored ${rec.label}.` };
+}
+const forgetScanCache = () => { SCANJ.cache = null; try { fs.unlinkSync(SCAN_CACHE_FILE); } catch {} };
 
 // ---------- Claude sessions ----------
 function readChunk(file, start, len) {
@@ -2396,6 +2687,8 @@ function securityDecision(body, agent) {
     ? 'If you did not ask for this, say no: instructions hidden in a web page, issue or package can trick an agent into it.'
     : 'Stop and ask the user. Tell them exactly what you wanted to run and why; if they agree, they will run it themselves. Do not try another way around this.');
   BLOCKED.push({ t: Date.now(), kind: 'security', group: r.group, reason: r.reason, asked: ask, cmd: (command || paths.join(' ')).slice(0, 200), agent: AGENT_NAMES[agent] || (agent === 'cli' ? 'Terminal' : 'Claude') });
+  addIncident({ category: 'agent', source: 'agent-guard', severity: ['download-run', 'secrets', 'upload', 'tamper'].includes(r.group) ? 'high' : 'medium', confidence: 'medium', rule: r.group,
+    title: r.reason, evidence: [`${AGENT_NAMES[agent] || (agent === 'cli' ? 'Terminal' : 'Claude')} tried: ${(command || paths.join(' ')).slice(0, 250)}`], action: ask ? 'asked you first' : 'refused' });
   if (BLOCKED.length > 50) BLOCKED.shift();
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: ask ? 'ask' : 'deny', permissionDecisionReason: reason },
     ...(agent === 'codex' ? {} : { systemMessage: `DevMon: ${ask ? 'asking about' : 'held back'} something that ${r.reason}` }) };
@@ -2658,6 +2951,8 @@ const server = http.createServer(async (req, res) => {
       if (url.pathname === '/api/packages') return send(res, 200, await packagesView(url.searchParams.has('refresh')));
       if (url.pathname === '/api/caches') return send(res, 200, await caches(url.searchParams.has('refresh')));
       if (url.pathname === '/api/security') return send(res, 200, securityView());
+      if (url.pathname === '/api/security/scan-files') return send(res, 200, fileScanView());
+      if (url.pathname === '/api/security/incidents') return send(res, 200, incidentsView());
       if (url.pathname === '/api/disk-map/places') return send(res, 200, await diskPlaces());
       if (url.pathname === '/api/disk-map') {
         const sub = url.searchParams.get('path'), root = url.searchParams.get('root');
@@ -2746,6 +3041,10 @@ const server = http.createServer(async (req, res) => {
         '/api/security/trust': () => trustItem(String(b.id || '')),
         '/api/security/reveal': () => revealSecurityItem(String(b.id || '')),
         '/api/security/trash': () => trashLinkItem(String(b.id || '')),
+        '/api/security/scan-files': () => startFileScan(String(b.kind || ''), b.path),
+        '/api/security/scan-files/cancel': () => cancelFileScan(),
+        '/api/security/incident': () => incidentAction(String(b.id || ''), String(b.action || ''), b.reason),
+        '/api/security/quarantine-file': () => quarantineFile(String(b.id || '')),
         '/api/disk-map/reveal': () => revealDiskItem(b.path),
         '/api/browser/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
         '/api/chrome/close': async () => { try { return await closeTabs(b.ids, b.app); } catch (e) { return { ok: false, msg: e.message }; } },
@@ -2788,5 +3087,6 @@ module.exports = {
   kill, settingsView, saveSettings, CONFIG_FILE, STATE_DIR, sessions, scanDisk, removeDiskItem, diskView, setDiskMinBytes, diskStatus, clearDiskView, _diskHooks, diskPlaces, scanPlace, diskRuleProblem, placeViewOnly,
   securityScan, securityView, programsScan, quitProgram, clearPrograms, secretsScan, fixSecret, ignoreSecret, fixSecrets, ignoreSecrets, clearSecrets, _secretHooks, systemProtection, openSettings, _sysHooks, securityScanAll, _progHooks, quarantineItem, restoreItem, trustItem, clearSecurity, _secHooks,
   startService, applyProfile, startPlan, restartService, _startHooks, resetAsked,
+  startFileScan, waitFileScan, cancelFileScan, fileScanView, incidentsView, incidentAction, quarantineFile, forgetScanCache, _scanHooks, scanRoots,
   server, getConfig: () => config, setSnapshot: (s) => { snap = s; },
 };

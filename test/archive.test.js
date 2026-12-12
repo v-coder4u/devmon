@@ -65,3 +65,31 @@ test('malformed archives give problems, never exceptions', () => {
     assert.ok(r.problems.length, t);
   }
 });
+
+const { cpio, xar } = require('./scan-fixtures.js');
+
+test('cpio (odc) members are read; links are listed', () => {
+  const r = A.unpack('cpio', cpio([{ name: './postinstall', data: '#!/bin/sh\necho hi\n' }, { name: './k', link: '/Users/me/.ssh/id_rsa' }, { name: './d', dir: true }]), LIM);
+  assert.deepStrictEqual(r.members.map((m) => [m.name, String(m.data)]), [['./postinstall', '#!/bin/sh\necho hi\n']]);
+  assert.deepStrictEqual(r.links, [{ name: './k', target: '/Users/me/.ssh/id_rsa' }]);
+});
+
+test('a xar package is read through its table of contents, nested folders included', () => {
+  const pkg = xar([{ path: 'Distribution', data: '<installer-gui-script/>' }, { path: 'app.pkg/Scripts', data: 'scripts-here', gzip: true }, { path: 'app.pkg/Bom', data: 'x' }]);
+  const r = A.unpack('xar', pkg, LIM);
+  assert.deepStrictEqual(r.members.map((m) => [m.name, String(m.data)]).sort(), [['Distribution', '<installer-gui-script/>'], ['app.pkg/Bom', 'x'], ['app.pkg/Scripts', 'scripts-here']]);
+  assert.deepStrictEqual(r.problems, []);
+});
+
+test('a damaged xar gives a problem, not an exception', () => {
+  const pkg = xar([{ path: 'a', data: 'b' }]);
+  assert.ok(A.unpack('xar', pkg.subarray(0, 30), LIM).problems.length);
+  assert.ok(A.unpack('xar', Buffer.from('xar!\0\x1c\0\x01' + '\xff'.repeat(20), 'latin1'), LIM).problems.length);
+});
+
+test('a big but ordinary member is "too big", not a bomb', () => {
+  const big = require('crypto').randomBytes(2 << 20); // random data barely compresses
+  const r = A.unpack('zip', zip([{ name: 'big.bin', data: big }]), LIM);
+  assert.ok(r.problems.some((p) => /too big/.test(p)));
+  assert.ok(!r.problems.some((p) => /bomb/.test(p)));
+});

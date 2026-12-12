@@ -41,3 +41,35 @@ const machO = (extra = '') => Buffer.concat([Buffer.from([0xcf, 0xfa, 0xed, 0xfe
 const elf = (extra = '') => Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1]), Buffer.alloc(57), Buffer.from(extra)]);
 
 module.exports = { EICAR, zip, tar, machO, elf };
+
+// an odc cpio archive (what macOS packages use inside Scripts and Payload)
+function cpio(entries) {
+  const out = [], o = (n, w) => n.toString(8).padStart(w, '0');
+  for (const e of [...entries, { name: 'TRAILER!!!', data: '' }]) {
+    const name = Buffer.from(e.name + '\0'), data = Buffer.from(e.data || '');
+    const mode = e.name === 'TRAILER!!!' ? 0 : e.link ? 0o120777 : e.dir ? 0o40755 : 0o100755;
+    const body = e.link ? Buffer.from(e.link) : data;
+    out.push(Buffer.from('070707' + o(0, 6) + o(0, 6) + o(mode, 6) + o(0, 6) + o(0, 6) + o(1, 6) + o(0, 6) + o(0, 11) + o(name.length, 6) + o(body.length, 11)), name, body);
+  }
+  return Buffer.concat(out);
+}
+
+// a xar archive (a .pkg): files [{ path: 'Scripts', data, gzip? }]; nested paths become nested <file> elements
+function xar(files) {
+  const heap = [], parts = []; let off = 0;
+  const tree = {};
+  for (const f of files) { let node = tree; const segs = f.path.split('/'); segs.slice(0, -1).forEach((s) => { node[s] = node[s] || {}; node = node[s]; }); node[segs.at(-1)] = f; }
+  let id = 1;
+  const emit = (node) => Object.entries(node).map(([name, v]) => {
+    if (v.path === undefined) return `<file id="${id++}"><name>${name}</name><type>directory</type>${emit(v)}</file>`;
+    const raw = Buffer.from(v.data), stored = v.gzip ? zlib.deflateSync(raw) : raw; heap.push(stored);
+    const x = `<file id="${id++}"><name>${name}</name><type>file</type><data><offset>${off}</offset><length>${stored.length}</length><size>${raw.length}</size><encoding style="${v.gzip ? 'application/x-gzip' : 'application/octet-stream'}"/></data></file>`;
+    off += stored.length; return x;
+  }).join('');
+  const toc = Buffer.from(`<?xml version="1.0" encoding="UTF-8"?><xar><toc>${emit(tree)}</toc></xar>`), z = zlib.deflateSync(toc);
+  const h = Buffer.alloc(28); h.write('xar!', 0); h.writeUInt16BE(28, 4); h.writeUInt16BE(1, 6); h.writeBigUInt64BE(BigInt(z.length), 8); h.writeBigUInt64BE(BigInt(toc.length), 16); h.writeUInt32BE(0, 24);
+  parts.push(h, z, ...heap);
+  return Buffer.concat(parts);
+}
+module.exports.cpio = cpio;
+module.exports.xar = xar;
