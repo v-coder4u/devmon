@@ -1,14 +1,14 @@
 {
   "name": "brynfort",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Brynfort: autonomous security for developers and AI agents. Guards AI coding agents, watches memory, dev servers and your whole stack: live memory forecast, dev-server manager with memory limits, crash explanations, and Claude Code hooks that hold back builds before they freeze your Mac.",
-  "homepage": "https://github.com/v-coder4u/devmon#readme",
+  "homepage": "https://github.com/v-coder4u/brynfort#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/v-coder4u/devmon.git"
+    "url": "git+https://github.com/v-coder4u/brynfort.git"
   },
   "bugs": {
-    "url": "https://github.com/v-coder4u/devmon/issues"
+    "url": "https://github.com/v-coder4u/brynfort/issues"
   },
   "bin": {
     "brynfort": "bin/devmon.js",

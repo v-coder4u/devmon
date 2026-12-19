@@ -3509,7 +3509,7 @@ function checkForUpdate() {
   if (config.checkUpdates === false) { updateInfo = null; return; }
   let repo; try { repo = (require('./package.json').repository.url.match(/github\.com\/([^/]+\/[^/.]+)/) || [])[1]; } catch {}
   if (!repo) return;
-  require('https').get({ host: 'api.github.com', path: `/repos/${repo}/releases/latest`, headers: { 'User-Agent': 'devmon-update-check', Accept: 'application/vnd.github+json' }, timeout: 10000 }, (res) => {
+  require('https').get({ host: 'api.github.com', path: `/repos/${repo}/releases/latest`, headers: { 'User-Agent': 'brynfort-update-check', Accept: 'application/vnd.github+json' }, timeout: 10000 }, (res) => {
     let body = ''; res.on('data', (c) => (body += c)); res.on('end', () => {
       try { const r = JSON.parse(body); const v = String(r.tag_name || '').replace(/^v/, ''); updateInfo = /^\d+\.\d+\.\d+$/.test(v) && newer(v, VERSION) ? { version: v, url: r.html_url } : null; } catch {}
     });

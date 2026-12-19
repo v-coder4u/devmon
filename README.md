@@ -2,7 +2,7 @@
 
 **Autonomous security for developers and AI agents.** Formerly DevMon.
 
-[![test](https://github.com/v-coder4u/devmon/actions/workflows/test.yml/badge.svg)](https://github.com/v-coder4u/devmon/actions/workflows/test.yml)
+[![test](https://github.com/v-coder4u/brynfort/actions/workflows/test.yml/badge.svg)](https://github.com/v-coder4u/brynfort/actions/workflows/test.yml)
 
 **Keep a Mac or Linux machine with 8–16 GB of memory usable while it runs dev servers and AI coding agents.**
 
@@ -156,7 +156,7 @@ npx brynfort install     # start at login, and choose which coding agents to con
 Or from a clone:
 
 ```sh
-git clone https://github.com/v-coder4u/devmon.git && cd devmon
+git clone https://github.com/v-coder4u/brynfort.git && cd devmon
 node bin/devmon.js         # run it now (opens the dashboard, signed in)
 ./install.sh               # start at login, then opens the dashboard
 ```
@@ -251,8 +251,8 @@ No. Every action needs an `X-DevMon` header that other sites can't send, and req
 **Windows?**
 Not yet.
 
-**Why is it called `devmon-mac` if it runs on Linux?**
-It started on the Mac. The package name stays so existing installs keep working.
+**What happened to DevMon?**
+It is the same tool, renamed Brynfort in 0.9.0. The old `devmon-mac` package points here, the `devmon` command still works, and your settings in `~/.devmon` carry over.
 
 ## Configuration
 
